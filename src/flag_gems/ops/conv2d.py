@@ -738,7 +738,31 @@ class Conv2d(torch.autograd.Function):
 
 
 # todo test SymInt[2] of stride or padding
+def _px1_train_route(input, weight, bias, stride, padding, dilation, groups):
+    """wave104: 1-pixel 1x1 conv on the training path, or None.
+
+    The call has to be made here, not inside Conv2d.forward: a nested
+    autograd.Function is invisible to the engine (probe w104 - the graph node
+    came out as Conv2dBackward with no saved tensors), so the fast Function
+    only works when it is the thing conv2d() returns.
+    """
+    if not torch.is_grad_enabled():
+        return None
+    try:
+        from flag_gems.runtime.backend._spacemit.ops.conv2d_fast import (
+            conv1x1_px_train,
+        )
+    except ImportError:
+        return None
+    return conv1x1_px_train(input, weight, bias, stride, padding, dilation, groups)
+
+
 def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    fast_train_y = _px1_train_route(
+        input, weight, bias, stride, padding, dilation, groups
+    )
+    if fast_train_y is not None:
+        return fast_train_y
     if isinstance(padding, str):
         if padding == "same":
             assert stride == 1, "Doesn't support any stride values other than 1 \
@@ -787,6 +811,11 @@ def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
                 if oh == ih and ow == iw:
                     return fast_y
                 return fast_y[..., (oh - ih) :, (ow - iw) :]
+            fast_train_y = _px1_train_route(
+                input, weight, bias, stride, padding, dilation, groups
+            )
+            if fast_train_y is not None:
+                return fast_train_y
             return Conv2d.apply(input, weight, bias, stride, padding, dilation, groups)[
                 ..., (oh - ih) :, (ow - iw) :
             ]
@@ -808,6 +837,11 @@ def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
                 fast_y = None
             if fast_y is not None:
                 return fast_y
+            fast_train_y = _px1_train_route(
+                input, weight, bias, stride, 0, dilation, groups
+            )
+            if fast_train_y is not None:
+                return fast_train_y
             return Conv2d.apply(input, weight, bias, stride, 0, dilation, groups)
         else:
             raise ValueError(
