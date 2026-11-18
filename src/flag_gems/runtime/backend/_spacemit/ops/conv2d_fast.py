@@ -1873,8 +1873,13 @@ def _px1_kpad(C):
             cands.append((cpad, kch))
     if not cands:
         return 0
-    wide = [c for c in cands if c[1] >= 256]
-    return min(wide)[0] if wide else min(cands)[0]
+    # wave104: rank by slab width first, pad second.  wave103's "smallest pad,
+    # but prefer a slab >= 256" returned C itself once the caller started
+    # asking about 32-aligned C (864 -> candidates (864,32) and (896,128), and
+    # min() picks 864), which would silently disable the aligned-C rule.  For
+    # the unaligned C this replaces, the answer is unchanged: 1000 -> 1024
+    # (1024), 1500 -> 1536 (512), 700 -> 768 (256), 2000 -> 2048 (1024).
+    return min(cands, key=lambda c: (-c[1], c[0]))[0]
 
 
 _PX1_KW = {}
@@ -1995,8 +2000,27 @@ def _conv1x1_px(input, weight, bias, groups=1):
         # weight copy is cached per tensor identity+_version, so only the first
         # call of a layer pays it; the input pad is a zeros() every call, which
         # the transposed staging already pays for a batch that is not 32-wide.
-        cpad = C if C % 32 == 0 else _px1_kpad(C)
-        kch = _px1_kchunk(cpad) if cpad else 0
+        # wave104: a 32-aligned C can still land on a narrow slab - C=960
+        # gives kch 64 (15 descriptor loads), C=992/864/480 give 32
+        # (31/27/15).  The pad rule now also looks at aligned C and keeps a
+        # pad only when it buys a slab at least 4x wider: 960 -> 1024 (f16
+        # 1.064 -> 0.942, f32 2.649 -> 2.579), 992 -> 1024 (0.954 -> 0.567
+        # f16, 1.641 -> 1.403 f32), 864 -> 896 kch 128 (0.869 -> 0.532 f16,
+        # 1.463 -> 1.165 f32), 480 -> 512 (0.488 -> 0.358 f16, 0.620 ->
+        # 0.558 f32).  The 4x floor is why C=96 (32 -> 128, a 33% pad for one
+        # slab) and C=224 (32 -> 256, 14%) do not move until measured.
+        kch = _px1_kchunk(C)
+        cpad = C if kch else 0
+        # f16 tolerates a 1024-wide slab (C960 -> 1024 measures 1.06x) but f32
+        # does not (0.93x at the same shape, while 32 -> 1024 measures 1.19x at
+        # C992), so the trigger is kch <= 64 for f16 and <= 32 for f32.  The
+        # pad itself must stay within 1/8 of C: C=96 (32 -> 128) and C=224
+        # (32 -> 256) are 33%/14% zero work and measure 0.976x / 1.025x.
+        if kch <= (64 if input.dtype == torch.float16 else 32):
+            kp = _px1_kpad(C)
+            k2 = _px1_kchunk(kp) if kp else 0
+            if kp and kp - C <= C // 8 and k2 >= 4 * max(kch, 1):
+                cpad, kch = kp, k2
         if kch:
             # the cache key must be the 4-D weight: a reshaped view is a
             # fresh object every call, so a view key is a dead weakref
@@ -2041,6 +2065,89 @@ def _conv1x1_px(input, weight, bias, groups=1):
         HAS_BIAS=(bias is not None), NOMASK=nomask,
     )
     return y.view(N, OC, 1, 1)
+
+
+class _Px1Train(torch.autograd.Function):
+    """wave104: 1-pixel 1x1 conv with an analytic backward.
+
+    A 1-pixel 1x1 conv is y(n, oc) = sum_c w(oc, c) x(n, c) + b(oc), i.e. the
+    GEMM W @ x with the batch on its N axis, so the gradients are two more
+    GEMMs and one row sum:
+
+        dx = g @ W        (N, C)     g = dL/dy (N, OC)
+        dw = g^T @ x      (OC, C)
+        db = sum_n g      (OC,)
+
+    The forward reuses _conv1x1_px (the descriptor routes: 0.36-5 ms on the
+    1-pixel cells) and the two backward GEMMs go through mm on the same board;
+    neither operand is transposed except g, which is (N, OC) and tiny.  The
+    generic im2col path needed more than six minutes of compilation for a
+    single 1-pixel shape (probe w104) and its backward kernels are the same
+    story, so this is a usability fix as much as a speed one.
+    """
+
+    @staticmethod
+    def forward(ctx, input, weight, bias):
+        ctx.save_for_backward(input, weight, bias)
+        return _conv1x1_px(input, weight, bias)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        input, weight, bias = ctx.saved_tensors
+        n, c = input.shape[0], input.shape[1]
+        oc = weight.shape[0]
+        g = grad_out.reshape(n, oc)
+        x = input.reshape(n, c)
+        w2 = weight.reshape(oc, c)
+        if not g.is_contiguous():
+            g = g.contiguous()
+        dx = torch.matmul(g, w2).view(n, c, 1, 1)
+        dw = torch.matmul(g.t().contiguous(), x).view(oc, c, 1, 1)
+        db = g.sum(0) if bias is not None else None
+        return dx, dw, db
+
+
+def conv1x1_px_train(input, weight, bias, stride=1, padding=0,
+                       dilation=1, groups=1):
+    """wave104: gate for the 1-pixel training route; None means "not here".
+
+    Only the shape family the px1 kernels own: 1x1 weight, H = W = 1,
+    stride 1, no padding, no dilation, groups 1, f16/f32, contiguous, and a
+    channel count the px1 route can carry (C >= 32).  Everything else keeps
+    the generic autograd path unchanged.
+    """
+    if isinstance(padding, str):
+        return None
+
+    def _pair(v):
+        if isinstance(v, (tuple, list)):
+            return v[0], v[1]
+        return v, v
+
+    if _pair(stride) != (1, 1) or _pair(dilation) != (1, 1):
+        return None
+    if _pair(padding) != (0, 0) or groups != 1:
+        return None
+    if input.ndim != 4 or weight.ndim != 4:
+        return None
+    n, c, h, ww = input.shape
+    oc, cg, kh, kw = weight.shape
+    if kh != 1 or kw != 1 or h != 1 or ww != 1 or cg != c or c < 32 or oc < 16:
+        return None
+    # f32 only: mm_spacemit aborts in spine-opt on the f16 backward GEMMs
+    # (exit 134 after the config pre-hook rewrites MICRO_K 32 -> 8), so an f16
+    # 1-pixel training step keeps the generic path.
+    if input.dtype != torch.float32 or weight.dtype != torch.float32:
+        return None
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return None
+    env = getattr(os.environ, "_data", os.environ)
+    v = env.get("FLAGGEMS_SPACEMIT_CONV_PX1TRAIN")
+    if v is None:
+        v = env.get(b"FLAGGEMS_SPACEMIT_CONV_PX1TRAIN")
+    if v in ("0", b"0"):
+        return None
+    return _Px1Train.apply(input, weight, bias)
 
 
 def _pick_1x1_tiles(C, M, OC):
