@@ -2081,18 +2081,25 @@ def _px1_bwd_plan(m, n, k, dtype):
 
     micro: f32 (8,32,32) is wave103's recipe, f16 (16,32,8) the only one that
     compiles - MICRO_K 16/32 abort spine-opt (``kb == cbSz.k``) on f16, which
-    is the same wall mm_spacemit hits.  Pad regimes: M/K go up to the next
-    exact multiple of the micro tile (zeros only add zeros), and a K that
-    lands just under a power of two is rounded to it so the sweep stays one
-    descriptor block instead of a dozen slabs.
+    is the same wall mm_spacemit hits.  Only K is padded, to the next exact
+    multiple of the micro tile (zero K columns only add zeros to the
+    accumulator).  M and N need no padding: the descriptor load zero-fills the
+    rows and columns past the operand and the store carries
+    boundary_check=(0, 1).
+
+    wave107: N alignment was never required, only assumed.  wave106 padded the
+    N axis (= C for both gradients) and paid a 4 MB W copy per training step,
+    which is why its on arm lost to mm although the kernel itself was 3.7x
+    faster.  Reading the operands in place keeps C = 1000 / 1500 exact
+    (f32 err 0.0e+00 against mm) and copy-free.
 
     Returns (micro_m, bm, bn, mk, mpad, kpad, kch); kch == 0 means the single
     block sweep, otherwise K is swept kch-wide (kch >= 32).  None = off route.
     """
     if dtype == torch.float32:
-        micro_m, mk0 = 8, 32
+        micro_m, mk0, bn_cap = 8, 32, 256
     elif dtype == torch.float16:
-        micro_m, mk0 = 16, 8
+        micro_m, mk0, bn_cap = 16, 8, 64
     else:
         return None
     if m < 8 or n < 32 or k < 8:
@@ -2102,15 +2109,16 @@ def _px1_bwd_plan(m, n, k, dtype):
     # B16 C128 OC256 1.29x), so small GEMMs stay on mm.
     if m * n * k < (1 << 18):
         return None
-    bm = 64 if m >= 64 else max(micro_m, triton.next_power_of_2(m))
-    if n % 128 == 0:
-        bn = 128
-    elif n % 64 == 0:
-        bn = 64
-    elif n % 32 == 0:
-        bn = 32
-    else:
-        return None
+    # wave107 tiles (probes w107, ms): the N tile decides most of it on the
+    # unaligned cells - dw (1024, C1000, K32) runs 2.28 / 1.36 / 0.70 / 0.52 at
+    # bn 32 / 64 / 128 / 256 - and an M tile wider than M is free (the tail
+    # block is zero-filled), so bm 64 beats 8 on a batch of 8 (1.30 vs 2.04).
+    # f16 caps bn at 64: B8 C1000 is 0.61 at 64 against 0.73 at 256, its
+    # (16,32,8) micro tile spilling TCM where the f32 shape fits.
+    bn = bn_cap
+    while bn > 32 and n < bn:
+        bn //= 2
+    bm = 256 if m >= 256 else 64
     mk = min(mk0, triton.next_power_of_2(k)) if k < mk0 else mk0
     kpad = -(-k // mk) * mk
     if (kpad & (kpad - 1)) != 0 or kpad > 1024:
@@ -2123,7 +2131,7 @@ def _px1_bwd_plan(m, n, k, dtype):
         kch = _px1_kchunk(kpad)
         if kch < 32:
             return None
-    mpad = -(-m // bm) * bm
+    mpad = m
     return micro_m, bm, bn, mk, mpad, kpad, kch
 
 
@@ -2142,7 +2150,13 @@ def _px1_pad2(t, rows, cols):
 
 
 def _px1_bwd_gemm(a, b, m, n, k):
-    """wave105: Y(m,n) = A(m,k) @ B(k,n) on the px1 descriptor kernels."""
+    """wave105: Y(m,n) = A(m,k) @ B(k,n) on the px1 descriptor kernels.
+
+    wave107: both operands are read in place.  Only K is ever copied (padded to
+    the micro tile), so the training step pays no 4 MB operand copy; N is free
+    to be C = 1000 / 1500 and the grid is a cdiv on both axes because the tail
+    block is zero-filled and the store is boundary-checked.
+    """
     if not a.is_contiguous() or not b.is_contiguous():
         return None
     plan = _px1_bwd_plan(m, n, k, a.dtype)
@@ -2152,7 +2166,7 @@ def _px1_bwd_gemm(a, b, m, n, k):
     aa = _px1_pad2(a, mpad, kpad)
     bb = _px1_pad2(b, kpad, n)
     out = torch.empty((mpad, n), dtype=a.dtype, device=a.device)
-    grid = (mpad // bm, n // bn)
+    grid = (triton.cdiv(mpad, bm), triton.cdiv(n, bn))
     if kch == 0:
         _px1_launch(
             ("bwd", mpad, n, kpad, bm, bn),
@@ -2216,8 +2230,9 @@ class _Px1Train(torch.autograd.Function):
         dx = dw = None
         if _env_str("FLAGGEMS_SPACEMIT_CONV_PX1BWD", "1") != "0":
             # wave105: mm measured 21.9 + 24.5 ms on the two B32 C1024 GEMMs
-            # while the same shapes on the descriptor path are 3.5 + 0.9; the
-            # shapes off the route (C not 32-aligned) keep mm.
+            # while the same shapes on the descriptor path are 3.5 + 0.9.
+            # wave107: C no longer has to be 32-aligned - the route reads both
+            # operands in place, so C = 1000 / 1500 is exact and copy-free.
             dx = _px1_bwd_gemm(g, w2, n, c, oc)
             dw = _px1_bwd_gemm(gt, x, oc, c, n)
         if dx is None:
