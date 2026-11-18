@@ -2019,7 +2019,12 @@ def _conv1x1_px(input, weight, bias, groups=1):
         if kch <= (64 if input.dtype == torch.float16 else 32):
             kp = _px1_kpad(C)
             k2 = _px1_kchunk(kp) if kp else 0
-            if kp and kp - C <= C // 8 and k2 >= 4 * max(kch, 1):
+            # wave105: f16 gets a 32-column floor on the cap - C=224
+            # (pad 32, 14%) was blocked by C//8 = 28 and the 256-wide slab
+            # is 1.18x on the entry.  f32 keeps C//8: the same route is
+            # 0.97x there, and every other cell is unchanged either way.
+            cap = max(32, C // 8) if input.dtype == torch.float16 else C // 8
+            if kp and kp - C <= cap and k2 >= 4 * max(kch, 1):
                 cpad, kch = kp, k2
         if kch:
             # the cache key must be the 4-D weight: a reshaped view is a
@@ -2067,7 +2072,110 @@ def _conv1x1_px(input, weight, bias, groups=1):
     return y.view(N, OC, 1, 1)
 
 
+def _px1_bwd_plan(m, n, k, dtype):
+    """wave105: tiles + padding for a backward GEMM A(m,k) @ B(k,n).
+
+    The px1 kernels are plain row-major GEMMs (A (M,K), B (K,N), Y (M,N)), so
+    both gradients reuse them with no operand transpose beyond the batch-sized
+    g^T: dx = g @ W rides A = g, dw = g^T @ x rides A = g^T.
+
+    micro: f32 (8,32,32) is wave103's recipe, f16 (16,32,8) the only one that
+    compiles - MICRO_K 16/32 abort spine-opt (``kb == cbSz.k``) on f16, which
+    is the same wall mm_spacemit hits.  Pad regimes: M/K go up to the next
+    exact multiple of the micro tile (zeros only add zeros), and a K that
+    lands just under a power of two is rounded to it so the sweep stays one
+    descriptor block instead of a dozen slabs.
+
+    Returns (micro_m, bm, bn, mk, mpad, kpad, kch); kch == 0 means the single
+    block sweep, otherwise K is swept kch-wide (kch >= 32).  None = off route.
+    """
+    if dtype == torch.float32:
+        micro_m, mk0 = 8, 32
+    elif dtype == torch.float16:
+        micro_m, mk0 = 16, 8
+    else:
+        return None
+    if m < 8 or n < 32 or k < 8:
+        return None
+    # wave105 sweep: the crossover against mm sits between 196K and 393K
+    # multiply-accumulates (B16 C96 OC128 0.94x, B32 C96 OC128 1.12x,
+    # B16 C128 OC256 1.29x), so small GEMMs stay on mm.
+    if m * n * k < (1 << 18):
+        return None
+    bm = 64 if m >= 64 else max(micro_m, triton.next_power_of_2(m))
+    if n % 128 == 0:
+        bn = 128
+    elif n % 64 == 0:
+        bn = 64
+    elif n % 32 == 0:
+        bn = 32
+    else:
+        return None
+    mk = min(mk0, triton.next_power_of_2(k)) if k < mk0 else mk0
+    kpad = -(-k // mk) * mk
+    if (kpad & (kpad - 1)) != 0 or kpad > 1024:
+        nxt = triton.next_power_of_2(kpad)
+        if nxt <= 1024 and nxt - kpad <= max(8, kpad // 4):
+            kpad = nxt
+    if (kpad & (kpad - 1)) == 0 and kpad <= 1024:
+        kch = 0
+    else:
+        kch = _px1_kchunk(kpad)
+        if kch < 32:
+            return None
+    mpad = -(-m // bm) * bm
+    return micro_m, bm, bn, mk, mpad, kpad, kch
+
+
+def _px1_pad2(t, rows, cols):
+    """wave105: zero-pad a 2-D operand to (rows, cols); the pad is exact.
+
+    Zero rows in A or in K only add zeros to the accumulator, so an odd batch
+    (100, 50, 7) still rides the descriptor route instead of falling back to
+    mm.  The copy is batch-sized (<= 1 MB for the cells this route sees).
+    """
+    if t.shape[0] == rows and t.shape[1] == cols:
+        return t
+    z = torch.zeros((rows, cols), dtype=t.dtype, device=t.device)
+    z[: t.shape[0], : t.shape[1]].copy_(t)
+    return z
+
+
+def _px1_bwd_gemm(a, b, m, n, k):
+    """wave105: Y(m,n) = A(m,k) @ B(k,n) on the px1 descriptor kernels."""
+    if not a.is_contiguous() or not b.is_contiguous():
+        return None
+    plan = _px1_bwd_plan(m, n, k, a.dtype)
+    if plan is None:
+        return None
+    micro_m, bm, bn, mk, mpad, kpad, kch = plan
+    aa = _px1_pad2(a, mpad, kpad)
+    bb = _px1_pad2(b, kpad, n)
+    out = torch.empty((mpad, n), dtype=a.dtype, device=a.device)
+    grid = (mpad // bm, n // bn)
+    if kch == 0:
+        _px1_launch(
+            ("bwd", mpad, n, kpad, bm, bn),
+            lambda: _conv1x1_smt_kernel[grid](
+                aa, bb, aa, out, mpad, n, kpad,
+                BLOCK_M=bm, BLOCK_N=bn,
+                MICRO_M=micro_m, MICRO_N=32, MICRO_K=mk, HAS_BIAS=False,
+            ),
+        )
+    else:
+        _px1_launch(
+            ("bwdk", mpad, n, kpad, kch, bm, bn),
+            lambda: _conv1x1_px_kchunk_kernel[grid](
+                aa, bb, aa, out, mpad, n, kpad,
+                KCH=kch, BLOCK_M=bm, BLOCK_N=bn,
+                MICRO_M=micro_m, MICRO_N=32, MICRO_K=mk, HAS_BIAS=False,
+            ),
+        )
+    return out if mpad == m else out[:m]
+
+
 class _Px1Train(torch.autograd.Function):
+
     """wave104: 1-pixel 1x1 conv with an analytic backward.
 
     A 1-pixel 1x1 conv is y(n, oc) = sum_c w(oc, c) x(n, c) + b(oc), i.e. the
@@ -2079,11 +2187,14 @@ class _Px1Train(torch.autograd.Function):
         db = sum_n g      (OC,)
 
     The forward reuses _conv1x1_px (the descriptor routes: 0.36-5 ms on the
-    1-pixel cells) and the two backward GEMMs go through mm on the same board;
-    neither operand is transposed except g, which is (N, OC) and tiny.  The
-    generic im2col path needed more than six minutes of compilation for a
-    single 1-pixel shape (probe w104) and its backward kernels are the same
-    story, so this is a usability fix as much as a speed one.
+    1-pixel cells).  wave105 moved the two backward GEMMs onto the same
+    descriptor kernels: mm was 21.9 + 24.5 ms on B32 C1024 while dx = 3.5 and
+    dw = 0.9 on the px1 recipe, and the results are bit-identical (same
+    accumulation order).  Neither operand is transposed except g, which is
+    (N, OC) and tiny.  The generic im2col path needed more than six minutes of
+    compilation for a single 1-pixel shape (probe w104) and its backward
+    kernels are the same story, so this is a usability fix as much as a speed
+    one.
     """
 
     @staticmethod
@@ -2101,10 +2212,20 @@ class _Px1Train(torch.autograd.Function):
         w2 = weight.reshape(oc, c)
         if not g.is_contiguous():
             g = g.contiguous()
-        dx = torch.matmul(g, w2).view(n, c, 1, 1)
-        dw = torch.matmul(g.t().contiguous(), x).view(oc, c, 1, 1)
+        gt = g.t().contiguous()
+        dx = dw = None
+        if _env_str("FLAGGEMS_SPACEMIT_CONV_PX1BWD", "1") != "0":
+            # wave105: mm measured 21.9 + 24.5 ms on the two B32 C1024 GEMMs
+            # while the same shapes on the descriptor path are 3.5 + 0.9; the
+            # shapes off the route (C not 32-aligned) keep mm.
+            dx = _px1_bwd_gemm(g, w2, n, c, oc)
+            dw = _px1_bwd_gemm(gt, x, oc, c, n)
+        if dx is None:
+            dx = torch.matmul(g, w2)
+        if dw is None:
+            dw = torch.matmul(gt, x)
         db = g.sum(0) if bias is not None else None
-        return dx, dw, db
+        return dx.view(n, c, 1, 1), dw.view(oc, c, 1, 1), db
 
 
 def conv1x1_px_train(input, weight, bias, stride=1, padding=0,
@@ -2134,11 +2255,19 @@ def conv1x1_px_train(input, weight, bias, stride=1, padding=0,
     oc, cg, kh, kw = weight.shape
     if kh != 1 or kw != 1 or h != 1 or ww != 1 or cg != c or c < 32 or oc < 16:
         return None
-    # f32 only: mm_spacemit aborts in spine-opt on the f16 backward GEMMs
-    # (exit 134 after the config pre-hook rewrites MICRO_K 32 -> 8), so an f16
-    # 1-pixel training step keeps the generic path.
-    if input.dtype != torch.float32 or weight.dtype != torch.float32:
+    # wave105: f32 rides the descriptor backward outright.  f16 only when both
+    # backward GEMMs are on that route: mm_spacemit aborts in spine-opt on f16
+    # backward GEMMs (exit 134), so an mm fallback would crash the step rather
+    # than slow it down.  MICRO (16,32,8) carries f16 (probe w105); the old
+    # "no f16 training" note came from mm's own kernel, not this one.
+    if input.dtype not in (torch.float32, torch.float16):
         return None
+    if input.dtype != weight.dtype:
+        return None
+    if input.dtype == torch.float16:
+        if (_px1_bwd_plan(n, c, oc, torch.float16) is None
+                or _px1_bwd_plan(oc, c, n, torch.float16) is None):
+            return None
     if not input.is_contiguous() or not weight.is_contiguous():
         return None
     env = getattr(os.environ, "_data", os.environ)
