@@ -1943,7 +1943,9 @@ def _conv1x1_px(input, weight, bias, groups=1):
     # 2.043, C640 1.024 -> 0.734, C320 0.654 -> 0.481, C96 0.160 -> 0.120).
     # f16 keeps (16, 32, 8): other micro shapes abort spine-opt in
     # vector::ScalableInsertOp (assert j < ins.size) on the descriptor dot.
-    micro = (16, 32, 8) if x.dtype == torch.float16 else (8, 32, 32)
+    # wave108 moved the f32 MICRO_K from 32 to 16 (see _PX1_MICRO).
+    micro = (_PX1_MICRO[torch.float16] if x.dtype == torch.float16
+             else _PX1_MICRO[torch.float32])
     if groups > 1:
         CG, OCG = C // groups, OC // groups
         if not (smt_on and CG % 32 == 0 and CG <= 1024
@@ -2072,6 +2074,22 @@ def _conv1x1_px(input, weight, bias, groups=1):
     return y.view(N, OC, 1, 1)
 
 
+# wave108: f32 micro recipe.  MICRO_K 16 beats wave103's 32 on every f32
+# forward cell (public entry 1.09-1.13x at C1000-1500, 1.06x at C512; kernel
+# 1.13-1.17x) and on dx (1.08-1.43x), while dw is neutral (0.98-1.06x); output
+# is bit-identical because the dot still sums K in ascending order.  f16 keeps
+# (16,32,8), the only f16 recipe spine-opt compiles - MICRO_K 32 aborts it.
+_PX1_MICRO = {
+    torch.float32: (8, 32, 16),
+    torch.float16: (16, 32, 8),
+}
+# K padding stays 32-wide for f32 even though the dot runs MICRO_K 16: the pad
+# rule rounds K up to a power of two when it can (that is what keeps C=1000 on
+# the single-sweep route), and a 16-wide pad grid would turn k = 40 into a 48
+# chunked route instead of the 64 single sweep.  f16 keeps its 8.
+_PX1_KPAD_GRAN = {torch.float32: 32, torch.float16: 8}
+
+
 def _px1_bwd_plan(m, n, k, dtype):
     """wave105: tiles + padding for a backward GEMM A(m,k) @ B(k,n).
 
@@ -2079,10 +2097,11 @@ def _px1_bwd_plan(m, n, k, dtype):
     both gradients reuse them with no operand transpose beyond the batch-sized
     g^T: dx = g @ W rides A = g, dw = g^T @ x rides A = g^T.
 
-    micro: f32 (8,32,32) is wave103's recipe, f16 (16,32,8) the only one that
+    micro: f32 (8,32,16) (wave108; (8,32,32) was wave103's recipe and is 1.13-
+    1.17x slower on every f32 cell), f16 (16,32,8) the only one that
     compiles - MICRO_K 16/32 abort spine-opt (``kb == cbSz.k``) on f16, which
     is the same wall mm_spacemit hits.  Only K is padded, to the next exact
-    multiple of the micro tile (zero K columns only add zeros to the
+    multiple of the pad grid (zero K columns only add zeros to the
     accumulator).  M and N need no padding: the descriptor load zero-fills the
     rows and columns past the operand and the store carries
     boundary_check=(0, 1).
@@ -2096,17 +2115,17 @@ def _px1_bwd_plan(m, n, k, dtype):
     Returns (micro_m, bm, bn, mk, mpad, kpad, kch); kch == 0 means the single
     block sweep, otherwise K is swept kch-wide (kch >= 32).  None = off route.
     """
-    if dtype == torch.float32:
-        micro_m, mk0, bn_cap = 8, 32, 256
-    elif dtype == torch.float16:
-        micro_m, mk0, bn_cap = 16, 8, 64
-    else:
+    micro = _PX1_MICRO.get(dtype)
+    if micro is None:
         return None
+    micro_m, mk0 = micro[0], micro[2]
+    bn_cap = 256 if dtype == torch.float32 else 64
     if m < 8 or n < 32 or k < 8:
         return None
     # wave105 sweep: the crossover against mm sits between 196K and 393K
     # multiply-accumulates (B16 C96 OC128 0.94x, B32 C96 OC128 1.12x,
-    # B16 C128 OC256 1.29x), so small GEMMs stay on mm.
+    # B16 C128 OC256 1.29x), so small GEMMs stay on mm.  wave108 re-checked it
+    # per role in a real step; nothing below 2^18 moved.
     if m * n * k < (1 << 18):
         return None
     # wave107 tiles (probes w107, ms): the N tile decides most of it on the
@@ -2120,7 +2139,8 @@ def _px1_bwd_plan(m, n, k, dtype):
         bn //= 2
     bm = 256 if m >= 256 else 64
     mk = min(mk0, triton.next_power_of_2(k)) if k < mk0 else mk0
-    kpad = -(-k // mk) * mk
+    gran = _PX1_KPAD_GRAN[dtype]
+    kpad = -(-k // gran) * gran
     if (kpad & (kpad - 1)) != 0 or kpad > 1024:
         nxt = triton.next_power_of_2(kpad)
         if nxt <= 1024 and nxt - kpad <= max(8, kpad // 4):
