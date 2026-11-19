@@ -1432,6 +1432,52 @@ def _sdpa_native(query, key, value, attn_mask, dropout_p, is_causal, scale):
     )[0]
 
 
+def _grad_math_applies(query, key, value, dropout_p):
+    """Can the differentiable math route serve this grad call?
+
+    The alternative is spine-torch's native CPU flash kernel, and it is not a
+    safe default here: 8.3 s at 1x1x4096x64 (37x the math kernel) and its
+    backward is numerically wrong (wave110: abs err 2.4 against a
+    finite-difference calibrated reference, with or without flag_gems).
+    Memory is this route's only cost -- B*H*Lq*Lk fp32 scores -- so cap it at
+    256 MB and leave the rest on the native path.
+    """
+    if os.environ.get("FLAGGEMS_SPACEMIT_ATTN_GRAD", "math") == "native":
+        return False
+    if dropout_p not in (0, 0.0):
+        return False
+    if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
+        return False
+    b, h, lq, _ = query.shape
+    lk = key.shape[2]
+    return b * h * lq * lk * 4 <= (256 << 20)
+
+
+def _sdpa_math_autograd(query, key, value, attn_mask, is_causal, scale):
+    """Differentiable SDPA on flag_gems primitives, f32 carrier.
+
+    f16 is cast to f32 because half-precision matmul is unusable on this stack:
+    every `flag_gems.mm` f16 forward shape tried aborts spine-opt (exit 134),
+    while f32 matmul and softmax backward are exact (1.3e-07 / 1.3e-06 rel).
+    Autograd then differentiates the same textbook ops, so the gradient is the
+    analytic one instead of the native kernel's.
+    """
+    dt = query.dtype
+    qf, kf, vf = query.float(), key.float(), value.float()
+    if scale is None:
+        scale = 1.0 / math.sqrt(query.shape[-1])
+    scores = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+    if is_causal:
+        lq, lk = scores.shape[-2], scores.shape[-1]
+        rows = torch.arange(lq).unsqueeze(1)
+        cols = torch.arange(lk).unsqueeze(0)
+        scores = scores.masked_fill(cols > rows, float("-inf"))
+    if attn_mask is not None:
+        scores = scores + attn_mask
+    p = torch.softmax(scores, dim=-1)
+    return torch.matmul(p, vf).to(dt)
+
+
 def _sdpa_math(query, key, value, attn_mask, dropout_p, is_causal, scale):
     """at::_scaled_dot_product_attention_math, which the composite SDPA body
     calls and flag_gems has already replaced with its own Triton kernel.  This
@@ -1502,6 +1548,37 @@ def scaled_dot_product_attention(
             scale,
             False,
         ).squeeze(1)
+
+    if query.dim() > 4 and query.dim() == key.dim() == value.dim():
+        # torch reads any rank >= 3 as (..., H, L, E): every leading dim is a
+        # batch dim.  The three routes downstream are 4-D only, so fold the
+        # leading dims into one batch axis, run the 4-D logic, unfold.
+        lead = tuple(int(s) for s in query.shape[:-3])
+        nb = 1
+        for s in lead:
+            nb *= s
+        hq, lq = int(query.shape[-3]), int(query.shape[-2])
+        mask = attn_mask
+        if isinstance(mask, torch.Tensor):
+            if mask.dim() == 2:
+                mask = mask.unsqueeze(0).unsqueeze(0)
+            elif mask.dim() > 2:
+                # torch broadcasting is right-aligned, so a mask of any rank
+                # broadcasts against (..., H, L, S); the fold needs the same
+                # order flattened into the leading axis.
+                mask = mask.expand(
+                    *query.shape[:-2], lq, int(key.shape[-2])
+                ).reshape(nb, hq, lq, int(key.shape[-2]))
+        q4 = query.reshape(nb, hq, lq, int(query.shape[-1]))
+        k4 = key.reshape(nb, int(key.shape[-3]), int(key.shape[-2]), int(key.shape[-1]))
+        v4 = value.reshape(
+            nb, int(value.shape[-3]), int(value.shape[-2]), int(value.shape[-1])
+        )
+        # enable_gqa is a 4-D concept here (H_Q % H_KV on the head axis), and
+        # the fold leaves the head axis in place, so hand it straight on.
+        out = _sdpa_4d(q4, k4, v4, mask, dropout_p, is_causal, scale, enable_gqa)
+        return out.reshape(*lead, hq, lq, out.shape[-1])
+
     return _sdpa_4d(
         query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa
     )
@@ -1535,6 +1612,8 @@ def _sdpa_4d(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_g
             attn_mask.shape, dtype=query.dtype, device=attn_mask.device
         ).masked_fill(~attn_mask, float("-inf"))
     key_x, value_x = _sdpa_expand_gqa(key, value, query)
+    if needs_grad and _grad_math_applies(query, key, value, dropout_p):
+        return _sdpa_math_autograd(query, key_x, value_x, attn_mask, is_causal, scale)
     if needs_grad or plain:
         if attn_mask is not None and attn_mask.dtype == query.dtype:
             # the native kernel insists on a mask dtype different from the
