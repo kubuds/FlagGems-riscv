@@ -1470,7 +1470,44 @@ def scaled_dot_product_attention(
     today -- grad and plain-but-not-fast calls go to the native CPU kernel,
     mask/dropout calls go to the math kernel -- so no shape changes behaviour
     by being registered.  Switch: FLAGGEMS_SPACEMIT_ATTN_SDPA=0 skips the
-    registration itself (see flag_gems/__init__.py)."""
+    registration itself (see flag_gems/__init__.py).
+
+    wave110: torch reads a 3-D query as (N, L, E), i.e. one head per batch,
+    but all three routes here are 4-D only (the math kernel asserts "expected
+    4D (batch, heads, seq_len, head_dim)" and the native kernel wants 4-D as
+    well), so any 3-D call raised under enable() -- 3-D was unusable, not just
+    slow.  Lift it to (N, 1, L, E), let the 4-D logic run, drop the head axis.
+    A 2-D mask (L, S) becomes (1, 1, L, S) and a 3-D one (N, L, S) becomes
+    (N, 1, L, S), which is exactly the broadcast torch defines for 3-D.
+    """
+    if (
+        query.dim() == 3
+        and key.dim() == 3
+        and value.dim() == 3
+        and not enable_gqa
+    ):
+        mask = attn_mask
+        if isinstance(mask, torch.Tensor):
+            if mask.dim() == 2:
+                mask = mask.unsqueeze(0).unsqueeze(0)
+            elif mask.dim() == 3:
+                mask = mask.unsqueeze(1)
+        return _sdpa_4d(
+            query.unsqueeze(1),
+            key.unsqueeze(1),
+            value.unsqueeze(1),
+            mask,
+            dropout_p,
+            is_causal,
+            scale,
+            False,
+        ).squeeze(1)
+    return _sdpa_4d(
+        query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa
+    )
+
+
+def _sdpa_4d(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa):
     if _fast_applies(query, key, value, attn_mask, dropout_p):
         return Attention.apply(
             query.contiguous(),
