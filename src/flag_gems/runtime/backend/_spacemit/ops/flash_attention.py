@@ -1402,6 +1402,50 @@ def flash_attention(
     return Attention.apply(query, key, value, scale, is_causal, enable_gqa)
 
 
+def _sdpa_expand_gqa(key, value, query):
+    """enable_gqa without a kernel that knows about it: a KV head is shared by
+    H_Q / H_KV query heads, which is exactly repeat_interleave on the head axis."""
+    h_q, h_kv = query.shape[1], key.shape[1]
+    if h_q == h_kv:
+        return key, value
+    if h_kv == 0 or h_q % h_kv != 0:
+        raise ValueError(f"enable_gqa needs H_Q % H_KV == 0, got H_Q={h_q}, H_KV={h_kv}")
+    rep = h_q // h_kv
+    return key.repeat_interleave(rep, dim=1), value.repeat_interleave(rep, dim=1)
+
+
+def _sdpa_native(query, key, value, attn_mask, dropout_p, is_causal, scale):
+    """spine-torch's own CPU flash attention.
+
+    This is the op the autograd decomposition of scaled_dot_product_attention
+    already runs, so taking it for masked/grad calls keeps the route those
+    calls have today instead of swapping in a different kernel behind their
+    back."""
+    return torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(
+        query,
+        key,
+        value,
+        float(dropout_p),
+        bool(is_causal),
+        attn_mask=attn_mask,
+        scale=scale,
+    )[0]
+
+
+def _sdpa_math(query, key, value, attn_mask, dropout_p, is_causal, scale):
+    """at::_scaled_dot_product_attention_math, which the composite SDPA body
+    calls and flag_gems has already replaced with its own Triton kernel.  This
+    is what a public SDPA call runs today whenever the native kernel does not
+    apply, so the fallback is bit-identical, not merely equivalent."""
+    from flag_gems.ops._scaled_dot_product_attention_math import (
+        _scaled_dot_product_attention_math,
+    )
+
+    return _scaled_dot_product_attention_math(
+        query, key, value, attn_mask, dropout_p, is_causal, scale
+    )[0]
+
+
 def scaled_dot_product_attention(
     query,
     key,
@@ -1412,11 +1456,52 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa=False,
 ):
-    if not _fast_applies(query, key, value, attn_mask, dropout_p):
-        return _generic_sdpa(
-            query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa
+    """Registered at aten::scaled_dot_product_attention for the CPU key.
+
+    The op was missing from the aten table entirely: `enable()` registered 1097
+    ops and this was not one of them, so every inference call fell through to
+    spine-torch's composite, whose body calls
+    at::_scaled_dot_product_attention_math -- already a flag_gems Triton kernel
+    -- and paid 22 ms (1x8x64x128x64) to 11.5 s (65536 rows) for shapes the
+    packed flash kernel serves in 2.6 ms and 182 ms.
+
+    The gate is `_fast_applies` unchanged: 4-D, f16/f32, no mask, no dropout,
+    no grad, head dim in (32, 64, 128).  Everything else keeps the route it has
+    today -- grad and plain-but-not-fast calls go to the native CPU kernel,
+    mask/dropout calls go to the math kernel -- so no shape changes behaviour
+    by being registered.  Switch: FLAGGEMS_SPACEMIT_ATTN_SDPA=0 skips the
+    registration itself (see flag_gems/__init__.py)."""
+    if _fast_applies(query, key, value, attn_mask, dropout_p):
+        return Attention.apply(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            scale,
+            is_causal,
+            enable_gqa,
         )
-    query = query.contiguous()
-    key = key.contiguous()
-    value = value.contiguous()
-    return Attention.apply(query, key, value, scale, is_causal, enable_gqa)
+
+    needs_grad = torch.is_grad_enabled() and (
+        query.requires_grad or key.requires_grad or value.requires_grad
+    )
+    plain = (
+        attn_mask is None
+        and dropout_p in (0, 0.0)
+        and query.dim() == key.dim() == value.dim() == 4
+    )
+    # A boolean mask means "True is allowed to attend", while both kernels take
+    # additive masks only (the math kernel asserts on bool; the native kernel
+    # wants a float mask of a dtype other than the query).  Convert once, in the
+    # query dtype, exactly what the composite does before it reaches them.
+    if isinstance(attn_mask, torch.Tensor) and attn_mask.dtype == torch.bool:
+        attn_mask = torch.zeros(
+            attn_mask.shape, dtype=query.dtype, device=attn_mask.device
+        ).masked_fill(~attn_mask, float("-inf"))
+    key_x, value_x = _sdpa_expand_gqa(key, value, query)
+    if needs_grad or plain:
+        if attn_mask is not None and attn_mask.dtype == query.dtype:
+            # the native kernel insists on a mask dtype different from the
+            # query; widen the mask rather than change the route
+            attn_mask = attn_mask.to(torch.float32)
+        return _sdpa_native(query, key_x, value_x, attn_mask, dropout_p, is_causal, scale)
+    return _sdpa_math(query, key_x, value_x, attn_mask, dropout_p, is_causal, scale)

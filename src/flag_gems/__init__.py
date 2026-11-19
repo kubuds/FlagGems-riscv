@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # ruff: noqa: F405
+import os
 import warnings
 
 import torch
@@ -220,6 +221,15 @@ _FULL_CONFIG = (
     (
         "_scaled_dot_product_attention_math",
         _scaled_dot_product_attention_math,
+    ),
+    # wave109: the op is absent from the table otherwise -- see the docstring
+    # of the spacemit wrapper.  Condition keeps it to this backend and gives
+    # the campaign a clean off switch.
+    (
+        "scaled_dot_product_attention",
+        scaled_dot_product_attention,
+        lambda: os.environ.get("FLAGGEMS_SPACEMIT_ATTN_SDPA", "1") != "0"
+        and vendor_name == "spacemit",
     ),
     ("_scaled_dot_product_cudnn_attention", _scaled_dot_product_cudnn_attention),
     (
