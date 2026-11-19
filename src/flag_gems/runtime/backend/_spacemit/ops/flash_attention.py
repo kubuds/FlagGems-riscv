@@ -1432,25 +1432,147 @@ def _sdpa_native(query, key, value, attn_mask, dropout_p, is_causal, scale):
     )[0]
 
 
-def _grad_math_applies(query, key, value, dropout_p):
-    """Can the differentiable math route serve this grad call?
+_FULL_SCORE_BYTES = 256 << 20
+# 32 MB of scores per chunk: at h8/kv512 that is 2048 rows, which measured
+# within 1-2% of 4096-row chunks (q16384: 9.78 s vs 9.68 s) at 20% less peak
+# memory (1.0 GB vs 1.25 GB).
+_CHUNK_SCORE_BYTES = 32 << 20
+# The spacemit bmm kernel builds block pointers of (TILE_M, next_pow2(K)) and
+# its autotune table includes TILE_M=256; a block may not exceed triton's 1M
+# element limit, so any GEMM with K >= 8192 aborts (256*8192 = 2M) and K=4096
+# only fits exactly (256*4096 = 1M).  dK/dV are GEMMs with K = Lq (or the chunk
+# size), so both routes have to keep that side <= 4096.
+_GRAD_K_MAX = 4096
+
+
+def _grad_math_plan(query, key, value, dropout_p):
+    """Which differentiable route serves this grad call, and with what chunk.
 
     The alternative is spine-torch's native CPU flash kernel, and it is not a
     safe default here: 8.3 s at 1x1x4096x64 (37x the math kernel) and its
     backward is numerically wrong (wave110: abs err 2.4 against a
     finite-difference calibrated reference, with or without flag_gems).
-    Memory is this route's only cost -- B*H*Lq*Lk fp32 scores -- so cap it at
-    256 MB and leave the rest on the native path.
+
+    Up to 256 MB of B*H*Lq*Lk fp32 scores the full matrix is cheapest (one
+    autograd graph, no recompute).  Past that, wave111 used to fall back to
+    the broken native kernel; the chunked route below streams query rows
+    instead, so the route is `(mode, rows_per_chunk)` and "chunk" never has
+    to be refused for a large Lq.  A single row that alone exceeds the chunk
+    budget means the KV side is enormous; that stays on native rather than
+    pretending.
     """
     if os.environ.get("FLAGGEMS_SPACEMIT_ATTN_GRAD", "math") == "native":
-        return False
+        return None, 0
     if dropout_p not in (0, 0.0):
-        return False
+        return None, 0
     if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
-        return False
+        return None, 0
     b, h, lq, _ = query.shape
     lk = key.shape[2]
-    return b * h * lq * lk * 4 <= (256 << 20)
+    per_row = b * h * lk * 4
+    full_cap = int(os.environ.get(
+        "FLAGGEMS_SPACEMIT_ATTN_FULL_MB", str(_FULL_SCORE_BYTES >> 20)
+    )) << 20
+    if per_row * lq <= full_cap and lq <= _GRAD_K_MAX and lk <= _GRAD_K_MAX:
+        return "full", lq
+    budget = int(os.environ.get(
+        "FLAGGEMS_SPACEMIT_ATTN_CHUNK_MB", str(_CHUNK_SCORE_BYTES >> 20)
+    )) << 20
+    rows = int(os.environ.get("FLAGGEMS_SPACEMIT_ATTN_CHUNK_ROWS", "0"))
+    chunk = rows if rows > 0 else budget // max(per_row, 1)
+    # lk > _GRAD_K_MAX has no math route at all: dQ's GEMM would have K = lk.
+    if chunk < 1 or lk > _GRAD_K_MAX:
+        return None, 0
+    return "chunk", min(chunk, lq, _GRAD_K_MAX)
+
+
+def _sdpa_chunk_p(qc, kf, attn_mask, is_causal, scale, start, stop, lq_total):
+    """Softmax probabilities for query rows [start, stop) of the full matrix.
+
+    Rows are absolute: a causal chunk starting at row 3000 must still mask by
+    column > row, not by the offset inside the chunk.
+    """
+    scores = torch.matmul(qc, kf.transpose(-1, -2)) * scale
+    if is_causal:
+        rows = torch.arange(start, stop).unsqueeze(1)
+        cols = torch.arange(scores.shape[-1]).unsqueeze(0)
+        scores = scores.masked_fill(cols > rows, float("-inf"))
+    if attn_mask is not None:
+        m = attn_mask
+        if m.dim() >= 2 and m.shape[-2] == lq_total:
+            m = m[..., start:stop, :]
+        scores = scores + m
+    return torch.softmax(scores, dim=-1)
+
+
+class _SdpaMathChunked(torch.autograd.Function):
+    """Row-chunked differentiable SDPA, recomputing probabilities in backward.
+
+    Forward peak is one chunk of B*H*chunk*Lk fp32 scores instead of the whole
+    B*H*Lq*Lk matrix (1 GB at 65536 rows, h8, kv512).  Backward keeps the same
+    bound: each chunk's graph is rebuilt, its dQ copied out, and dK/dV summed
+    across chunks.  Cost is one extra forward pass, which is the price of not
+    needing the full score matrix.
+    """
+
+    @staticmethod
+    def forward(ctx, qf, kf, vf, attn_mask, is_causal, scale, chunk):
+        b, h, lq, _ = qf.shape
+        # torch.cat is unusable here: flag_gems' cat kernel fails spine-opt on
+        # these shapes ("failed to legalize cf.br"), and slice assignment
+        # `out[:, :, a:b] = x` goes through a path that returns NaN.  An
+        # explicit narrow().copy_() is the one form measured correct.
+        out = qf.new_empty((b, h, lq, vf.shape[-1]))
+        with torch.no_grad():
+            for start in range(0, lq, chunk):
+                stop = min(start + chunk, lq)
+                p = _sdpa_chunk_p(
+                    qf[:, :, start:stop], kf, attn_mask, is_causal, scale,
+                    start, stop, lq,
+                )
+                out.narrow(2, start, stop - start).copy_(torch.matmul(p, vf))
+        ctx.save_for_backward(qf, kf, vf, attn_mask)
+        ctx.is_causal = bool(is_causal)
+        ctx.scale = float(scale)
+        ctx.chunk = int(chunk)
+        return out
+
+    @staticmethod
+    def backward(ctx, do):
+        qf, kf, vf, attn_mask = ctx.saved_tensors
+        dq = torch.zeros_like(qf)
+        dk = torch.zeros_like(kf)
+        dv = torch.zeros_like(vf)
+        lq = qf.shape[2]
+        for start in range(0, lq, ctx.chunk):
+            stop = min(start + ctx.chunk, lq)
+            qc = qf[:, :, start:stop].detach().requires_grad_(True)
+            kc = kf.detach().requires_grad_(True)
+            vc = vf.detach().requires_grad_(True)
+            with torch.enable_grad():
+                p = _sdpa_chunk_p(
+                    qc, kc, attn_mask, ctx.is_causal, ctx.scale,
+                    start, stop, lq,
+                )
+                oc = torch.matmul(p, vc)
+            oc.backward(do[:, :, start:stop])
+            dq.narrow(2, start, stop - start).copy_(qc.grad)
+            dk += kc.grad
+            dv += vc.grad
+        return dq, dk, dv, None, None, None, None
+
+
+def _sdpa_math_chunked(query, key, value, attn_mask, is_causal, scale, chunk):
+    """Entry point of the chunked math route; same f32 carrier rules as the
+    full route (f16 matmul aborts spine-opt, f32 is exact)."""
+    dt = query.dtype
+    qf, kf, vf = query.float(), key.float(), value.float()
+    if scale is None:
+        scale = 1.0 / math.sqrt(query.shape[-1])
+    out = _SdpaMathChunked.apply(
+        qf, kf, vf, attn_mask, bool(is_causal), float(scale), int(chunk)
+    )
+    return out.to(dt)
 
 
 def _sdpa_math_autograd(query, key, value, attn_mask, is_causal, scale):
@@ -1612,8 +1734,23 @@ def _sdpa_4d(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_g
             attn_mask.shape, dtype=query.dtype, device=attn_mask.device
         ).masked_fill(~attn_mask, float("-inf"))
     key_x, value_x = _sdpa_expand_gqa(key, value, query)
-    if needs_grad and _grad_math_applies(query, key, value, dropout_p):
-        return _sdpa_math_autograd(query, key_x, value_x, attn_mask, is_causal, scale)
+    if needs_grad:
+        mode, chunk = _grad_math_plan(query, key, value, dropout_p)
+        if mode == "chunk" and isinstance(attn_mask, torch.Tensor) and attn_mask.requires_grad:
+            # The chunked Function returns no mask gradient; the full route
+            # differentiates the add.  Refuse rather than silently drop it.
+            raise RuntimeError(
+                "chunked SDPA gradient route does not support an attn_mask "
+                "that requires grad (score matrix over 256 MB or Lq > 4096)"
+            )
+        if mode == "full":
+            return _sdpa_math_autograd(
+                query, key_x, value_x, attn_mask, is_causal, scale
+            )
+        if mode == "chunk":
+            return _sdpa_math_chunked(
+                query, key_x, value_x, attn_mask, is_causal, scale, chunk
+            )
     if needs_grad or plain:
         if attn_mask is not None and attn_mask.dtype == query.dtype:
             # the native kernel insists on a mask dtype different from the
