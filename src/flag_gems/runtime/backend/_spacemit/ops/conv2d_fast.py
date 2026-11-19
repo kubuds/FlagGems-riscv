@@ -2169,13 +2169,19 @@ def _px1_pad2(t, rows, cols):
     return z
 
 
-def _px1_bwd_gemm(a, b, m, n, k):
+def _px1_bwd_gemm(a, b, m, n, k, role=None):
     """wave105: Y(m,n) = A(m,k) @ B(k,n) on the px1 descriptor kernels.
 
     wave107: both operands are read in place.  Only K is ever copied (padded to
     the micro tile), so the training step pays no 4 MB operand copy; N is free
     to be C = 1000 / 1500 and the grid is a cdiv on both axes because the tail
     block is zero-filled and the store is boundary-checked.
+
+    wave110: the N micro tile is per role.  dw (m=OC, n=C, k=batch) runs
+    1.12-1.39x faster at MICRO_N 64 on f32 (B8 C512 0.336 -> 0.267, B32 C1024
+    0.504 -> 0.450, B8 C2048 2.167 -> 1.560, output bit-identical) while dx
+    (n=C, k=OC) loses 0.93-0.99x, and f16 cannot compile 64 at all (spine-opt
+    exit 134), so only f32 dw takes it.
     """
     if not a.is_contiguous() or not b.is_contiguous():
         return None
@@ -2183,26 +2189,29 @@ def _px1_bwd_gemm(a, b, m, n, k):
     if plan is None:
         return None
     micro_m, bm, bn, mk, mpad, kpad, kch = plan
+    micro_n = 32
+    if role == "dw" and a.dtype == torch.float32 and bn >= 64:
+        micro_n = 64
     aa = _px1_pad2(a, mpad, kpad)
     bb = _px1_pad2(b, kpad, n)
     out = torch.empty((mpad, n), dtype=a.dtype, device=a.device)
     grid = (triton.cdiv(mpad, bm), triton.cdiv(n, bn))
     if kch == 0:
         _px1_launch(
-            ("bwd", mpad, n, kpad, bm, bn),
+            ("bwd", mpad, n, kpad, bm, bn, micro_n),
             lambda: _conv1x1_smt_kernel[grid](
                 aa, bb, aa, out, mpad, n, kpad,
                 BLOCK_M=bm, BLOCK_N=bn,
-                MICRO_M=micro_m, MICRO_N=32, MICRO_K=mk, HAS_BIAS=False,
+                MICRO_M=micro_m, MICRO_N=micro_n, MICRO_K=mk, HAS_BIAS=False,
             ),
         )
     else:
         _px1_launch(
-            ("bwdk", mpad, n, kpad, kch, bm, bn),
+            ("bwdk", mpad, n, kpad, kch, bm, bn, micro_n),
             lambda: _conv1x1_px_kchunk_kernel[grid](
                 aa, bb, aa, out, mpad, n, kpad,
                 KCH=kch, BLOCK_M=bm, BLOCK_N=bn,
-                MICRO_M=micro_m, MICRO_N=32, MICRO_K=mk, HAS_BIAS=False,
+                MICRO_M=micro_m, MICRO_N=micro_n, MICRO_K=mk, HAS_BIAS=False,
             ),
         )
     return out if mpad == m else out[:m]
@@ -2253,8 +2262,8 @@ class _Px1Train(torch.autograd.Function):
             # while the same shapes on the descriptor path are 3.5 + 0.9.
             # wave107: C no longer has to be 32-aligned - the route reads both
             # operands in place, so C = 1000 / 1500 is exact and copy-free.
-            dx = _px1_bwd_gemm(g, w2, n, c, oc)
-            dw = _px1_bwd_gemm(gt, x, oc, c, n)
+            dx = _px1_bwd_gemm(g, w2, n, c, oc, role="dx")
+            dw = _px1_bwd_gemm(gt, x, oc, c, n, role="dw")
         if dx is None:
             dx = torch.matmul(g, w2)
         if dw is None:
