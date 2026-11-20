@@ -148,11 +148,21 @@ def get_tuned_config(func):
         # Remove _spacemit suffix for config lookup
         op_key = _strip_spacemit_suffix(op_name)
 
-        if op_key in SUPPORTED_OPS and configs and len(configs) > 0:
+        has_micro = any(
+            "MICRO_M" in (getattr(c, "kwargs", None) or {}) for c in configs
+        )
+        if op_key in SUPPORTED_OPS and configs and has_micro:
             arch_id = get_current_arch_id()
 
             def make_pre_hook(config_obj):
                 def pre_hook(nargs):
+                    # Only repair an existing MICRO triple: injecting one into a
+                    # kernel without those constexprs (generic mm/bmm) raised
+                    # KeyError: MICRO_M on every direct call.
+                    if "MICRO_M" not in nargs and "MICRO_M" not in (
+                        getattr(config_obj, "kwargs", None) or {}
+                    ):
+                        return
                     # nargs is a dict mapping kernel arg names to values
                     dtype = None
                     for value in nargs.values():
@@ -211,9 +221,12 @@ def get_tuned_config(func):
 
                 return pre_hook
 
-            # ensure configs list non-empty before setting pre_hook
-            if len(configs) > 0 and configs[0] is not None:
-                configs[0].pre_hook = make_pre_hook(configs[0])
+            # attach to every MICRO-carrying config, not only the first one
+            for cfg in configs:
+                if cfg is not None and "MICRO_M" in (
+                    getattr(cfg, "kwargs", None) or {}
+                ):
+                    cfg.pre_hook = make_pre_hook(cfg)
 
         return configs
 

@@ -19,6 +19,7 @@ from .argmax import argmax
 from .argmin import argmin
 from .bmm import bmm, bmm_out
 from .addmm_lowp import addmm
+from .addmv import addmv, addmv_, addmv_out
 from .linear_lowp import linear
 from .broadcast_to import broadcast_to
 from .copy import copy_
@@ -232,6 +233,9 @@ from .var import std, var, var_correction, var_dim, var_mean
 __all__ = [
     "_conv_depthwise2d",
     "addmm",
+    "addmv",
+    "addmv_",
+    "addmv_out",
     "amax",
     "amin",
     "argmax",
