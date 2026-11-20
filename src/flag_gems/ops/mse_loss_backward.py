@@ -36,6 +36,7 @@ def mse_loss_backward_kernel(
     M,
     reduction,
     BLOCK_M: tl.constexpr,
+    GRAD_SCALAR: tl.constexpr,
 ):
     """Kernel for mse_loss_backward.
 
@@ -47,7 +48,14 @@ def mse_loss_backward_kernel(
     mask = offset < M
 
     # Load data (flattened view)
-    grad_val = tl.load(grad_output_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+    if GRAD_SCALAR:
+        # mean/sum reductions hand us a 0-dim grad_output; indexing it with the
+        # element offset reads past its storage.
+        grad_val = tl.load(grad_output_ptr).to(tl.float32)
+    else:
+        grad_val = tl.load(grad_output_ptr + offset, mask=mask, other=0.0).to(
+            tl.float32
+        )
     self_val = tl.load(self_ptr + offset, mask=mask, other=0.0).to(tl.float32)
     target_val = tl.load(target_ptr + offset, mask=mask, other=0.0).to(tl.float32)
 
@@ -88,6 +96,7 @@ def mse_loss_backward(grad_output, self, target, reduction=1):
     # Determine block size
     BLOCK_M = min(triton.next_power_of_2(M), 1024)
     grid = (triton.cdiv(M, BLOCK_M),)
+    grad_scalar = grad_output.numel() == 1
 
     mse_loss_backward_kernel[grid](
         grad_output,
@@ -98,6 +107,7 @@ def mse_loss_backward(grad_output, self, target, reduction=1):
         M,
         reduction,
         BLOCK_M=BLOCK_M,
+        GRAD_SCALAR=grad_scalar,
     )
 
     # Reshape output to original shape

@@ -83,8 +83,14 @@ def mse_loss(inp, target, reduction=Reduction.MEAN.value):
     dtype = inp.dtype
 
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
+    if block_size < 32:
+        # spine backend lowers tl.sum with reduce extent 2..16 to NaN; the same
+        # floor is used by ops/sum.py since wave8.
+        block_size = 32
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
+    if block_mid < 32:
+        block_mid = 32
 
     mid = torch.empty((mid_size,), dtype=torch.float32, device=inp.device)
     out = torch.empty([], dtype=dtype, device=inp.device)
