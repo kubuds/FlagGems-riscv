@@ -1445,8 +1445,41 @@ _CHUNK_SCORE_BYTES = 32 << 20
 _GRAD_K_MAX = 4096
 
 
+def _mask_last2(m, qs, qe, ks, ke, lq, lk):
+    """Slice the last two dims of an additive mask without expanding it.
+
+    Masks arrive after torch's right-aligned broadcast, so each of the last two
+    dims is either the full extent or 1.  Expanding to (B, H, Lq, Lk) first
+    would defeat the point of blocking the score matrix.
+    """
+    if m.dim() < 2:
+        return m
+    idx = [slice(None)] * m.dim()
+    for dim, lo, hi, full, name in (
+        (-2, qs, qe, lq, "Lq"),
+        (-1, ks, ke, lk, "Lk"),
+    ):
+        size = int(m.shape[dim])
+        if size == full:
+            idx[dim] = slice(lo, hi)
+        elif size != 1:
+            raise RuntimeError(
+                f"attn_mask dim {dim} is {size}, expected {full} or 1 ({name})"
+            )
+    return m[tuple(idx)]
+
+
+def _blocked_shapes(b, h, lq, lk, budget):
+    """Square-ish (query rows, kv rows) tiles whose fp32 scores fit budget."""
+    bh = max(int(b) * int(h), 1)
+    side = int(math.isqrt(max(budget // (4 * bh), 1)))
+    kvc = min(int(lk), _GRAD_K_MAX, max(64, (side // 64) * 64))
+    qc = max(1, min(int(lq), _GRAD_K_MAX, budget // (4 * bh * kvc)))
+    return qc, kvc
+
+
 def _grad_math_plan(query, key, value, dropout_p):
-    """Which differentiable route serves this grad call, and with what chunk.
+    """Which differentiable route serves this grad call, and with what blocks.
 
     The alternative is spine-torch's native CPU flash kernel, and it is not a
     safe default here: 8.3 s at 1x1x4096x64 (37x the math kernel) and its
@@ -1456,17 +1489,18 @@ def _grad_math_plan(query, key, value, dropout_p):
     Up to 256 MB of B*H*Lq*Lk fp32 scores the full matrix is cheapest (one
     autograd graph, no recompute).  Past that, wave111 used to fall back to
     the broken native kernel; the chunked route below streams query rows
-    instead, so the route is `(mode, rows_per_chunk)` and "chunk" never has
-    to be refused for a large Lq.  A single row that alone exceeds the chunk
-    budget means the KV side is enormous; that stays on native rather than
-    pretending.
+    instead, so the route is `(mode, rows_per_chunk, kv_rows_per_block)` and
+    "chunk" never has to be refused for a large Lq.  A single row that alone
+    exceeds the chunk budget means the KV side is enormous; that used to stay
+    on native, but wave113 blocks the KV axis too, so Lk > 4096 is served by
+    the two-level route instead of the wrong kernel.
     """
     if os.environ.get("FLAGGEMS_SPACEMIT_ATTN_GRAD", "math") == "native":
-        return None, 0
+        return None, 0, 0
     if dropout_p not in (0, 0.0):
-        return None, 0
+        return None, 0, 0
     if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
-        return None, 0
+        return None, 0, 0
     b, h, lq, _ = query.shape
     lk = key.shape[2]
     per_row = b * h * lk * 4
@@ -1474,16 +1508,22 @@ def _grad_math_plan(query, key, value, dropout_p):
         "FLAGGEMS_SPACEMIT_ATTN_FULL_MB", str(_FULL_SCORE_BYTES >> 20)
     )) << 20
     if per_row * lq <= full_cap and lq <= _GRAD_K_MAX and lk <= _GRAD_K_MAX:
-        return "full", lq
+        return "full", lq, 0
     budget = int(os.environ.get(
         "FLAGGEMS_SPACEMIT_ATTN_CHUNK_MB", str(_CHUNK_SCORE_BYTES >> 20)
     )) << 20
     rows = int(os.environ.get("FLAGGEMS_SPACEMIT_ATTN_CHUNK_ROWS", "0"))
+    if lk > _GRAD_K_MAX:
+        # p @ v and dQ's GEMM both have K = Lk, so the KV axis has to be
+        # blocked as well; one (qc x kvc) tile is the whole score footprint.
+        qc, kvc = _blocked_shapes(b, h, lq, lk, budget)
+        if qc < 1 or kvc < 1:
+            return None, 0, 0
+        return "blocked", qc, kvc
     chunk = rows if rows > 0 else budget // max(per_row, 1)
-    # lk > _GRAD_K_MAX has no math route at all: dQ's GEMM would have K = lk.
-    if chunk < 1 or lk > _GRAD_K_MAX:
-        return None, 0
-    return "chunk", min(chunk, lq, _GRAD_K_MAX)
+    if chunk < 1:
+        return None, 0, 0
+    return "chunk", min(chunk, lq, _GRAD_K_MAX), 0
 
 
 def _sdpa_chunk_p(qc, kf, attn_mask, is_causal, scale, start, stop, lq_total):
@@ -1575,6 +1615,131 @@ def _sdpa_math_chunked(query, key, value, attn_mask, is_causal, scale, chunk):
     return out.to(dt)
 
 
+class _SdpaMathBlocked(torch.autograd.Function):
+    """Two-level blocked (query rows x KV rows) differentiable SDPA.
+
+    Needed when Lk > 4096: even the row-chunked route hands the whole KV axis
+    to `p @ v` and to dQ's GEMM, and spacemit's bmm aborts at K >= 8192 (K =
+    4096 is the exact 1M-element block limit).  Here the online softmax builds
+    (m, l) one KV block at a time, out accumulates with the usual rescale, and
+    backward rebuilds p from the saved stats, so the score footprint is one
+    (qc x kvc) tile instead of B*H*Lq*Lk.
+
+    Numerics are the textbook ones: p = exp(s - m) / l with the global row max
+    and sum, so the result matches the unblocked math route up to accumulation
+    order.  The causal shortcut skips KV blocks that are entirely to the right
+    of the query block, which is why the loop bound is min(lk, qe).
+    """
+
+    @staticmethod
+    def forward(ctx, qf, kf, vf, attn_mask, is_causal, scale, qc, kvc):
+        b, h, lq, _ = qf.shape
+        lk = kf.shape[2]
+        dv = vf.shape[-1]
+        # Same platform rules as the chunked route: torch.cat is unusable
+        # (spine-opt cf.br legalize failure) and slice assignment returns NaN,
+        # so every write is an explicit narrow().copy_().
+        out = qf.new_empty((b, h, lq, dv))
+        m_stat = qf.new_empty((b, h, lq))
+        l_stat = qf.new_empty((b, h, lq))
+        neg = float("-inf")
+        with torch.no_grad():
+            for qs in range(0, lq, qc):
+                qe = min(qs + qc, lq)
+                qb = qf[:, :, qs:qe]
+                m = torch.full((b, h, qe - qs), neg, dtype=qf.dtype)
+                l = torch.zeros((b, h, qe - qs), dtype=qf.dtype)
+                acc = torch.zeros((b, h, qe - qs, dv), dtype=qf.dtype)
+                kv_stop = min(lk, qe) if is_causal else lk
+                for ks in range(0, kv_stop, kvc):
+                    ke = min(ks + kvc, kv_stop)
+                    s = torch.matmul(
+                        qb, kf[:, :, ks:ke].transpose(-1, -2)
+                    ) * scale
+                    if is_causal:
+                        rows = torch.arange(qs, qe).unsqueeze(1)
+                        cols = torch.arange(ks, ke).unsqueeze(0)
+                        s = s.masked_fill(cols > rows, neg)
+                    if attn_mask is not None:
+                        s = s + _mask_last2(attn_mask, qs, qe, ks, ke, lq, lk)
+                    m_new = torch.maximum(m, s.max(-1).values)
+                    alpha = torch.exp(m - m_new)
+                    p = torch.exp(s - m_new.unsqueeze(-1))
+                    l = l * alpha + p.sum(-1)
+                    acc = acc * alpha.unsqueeze(-1) + torch.matmul(
+                        p, vf[:, :, ks:ke]
+                    )
+                    m = m_new
+                out.narrow(2, qs, qe - qs).copy_(acc / l.unsqueeze(-1))
+                m_stat.narrow(2, qs, qe - qs).copy_(m)
+                l_stat.narrow(2, qs, qe - qs).copy_(l)
+        ctx.save_for_backward(qf, kf, vf, attn_mask, out, m_stat, l_stat)
+        ctx.is_causal = bool(is_causal)
+        ctx.scale = float(scale)
+        ctx.qc = int(qc)
+        ctx.kvc = int(kvc)
+        return out
+
+    @staticmethod
+    def backward(ctx, do):
+        qf, kf, vf, attn_mask, out, m_stat, l_stat = ctx.saved_tensors
+        b, h, lq, d = qf.shape
+        lk = kf.shape[2]
+        dv = vf.shape[-1]
+        qc, kvc = ctx.qc, ctx.kvc
+        neg = float("-inf")
+        # rowsum(do * out) is exactly rowsum(p * dp), the softmax Jacobian
+        # term, without a second pass over the KV blocks.
+        delta = (do * out).sum(-1)
+        dq = torch.zeros_like(qf)
+        dk = torch.zeros_like(kf)
+        dvv = torch.zeros_like(vf)
+        for qs in range(0, lq, qc):
+            qe = min(qs + qc, lq)
+            qb = qf[:, :, qs:qe]
+            dob = do[:, :, qs:qe]
+            mb = m_stat[:, :, qs:qe]
+            lb = l_stat[:, :, qs:qe]
+            db = delta[:, :, qs:qe]
+            dqb = torch.zeros((b, h, qe - qs, d), dtype=qf.dtype)
+            kv_stop = min(lk, qe) if ctx.is_causal else lk
+            for ks in range(0, kv_stop, kvc):
+                ke = min(ks + kvc, kv_stop)
+                kb = kf[:, :, ks:ke]
+                vb = vf[:, :, ks:ke]
+                s = torch.matmul(qb, kb.transpose(-1, -2)) * ctx.scale
+                if ctx.is_causal:
+                    rows = torch.arange(qs, qe).unsqueeze(1)
+                    cols = torch.arange(ks, ke).unsqueeze(0)
+                    s = s.masked_fill(cols > rows, neg)
+                if attn_mask is not None:
+                    s = s + _mask_last2(attn_mask, qs, qe, ks, ke, lq, lk)
+                p = torch.exp(s - mb.unsqueeze(-1)) / lb.unsqueeze(-1)
+                dp = torch.matmul(dob, vb.transpose(-1, -2))
+                ds = p * (dp - db.unsqueeze(-1))
+                dqb += torch.matmul(ds, kb)
+                dk.narrow(2, ks, ke - ks).add_(
+                    torch.matmul(ds.transpose(-1, -2), qb) * ctx.scale
+                )
+                dvv.narrow(2, ks, ke - ks).add_(
+                    torch.matmul(p.transpose(-1, -2), dob)
+                )
+            dq.narrow(2, qs, qe - qs).copy_(dqb * ctx.scale)
+        return dq, dk, dvv, None, None, None, None, None
+
+
+def _sdpa_math_blocked(query, key, value, attn_mask, is_causal, scale, qc, kvc):
+    """Entry point of the two-level blocked route (Lk > 4096)."""
+    dt = query.dtype
+    qf, kf, vf = query.float(), key.float(), value.float()
+    if scale is None:
+        scale = 1.0 / math.sqrt(query.shape[-1])
+    out = _SdpaMathBlocked.apply(
+        qf, kf, vf, attn_mask, bool(is_causal), float(scale), int(qc), int(kvc)
+    )
+    return out.to(dt)
+
+
 def _sdpa_math_autograd(query, key, value, attn_mask, is_causal, scale):
     """Differentiable SDPA on flag_gems primitives, f32 carrier.
 
@@ -1647,6 +1812,11 @@ def scaled_dot_product_attention(
     slow.  Lift it to (N, 1, L, E), let the 4-D logic run, drop the head axis.
     A 2-D mask (L, S) becomes (1, 1, L, S) and a 3-D one (N, L, S) becomes
     (N, 1, L, S), which is exactly the broadcast torch defines for 3-D.
+
+    wave113: a differentiable call with Lk > 4096 used to fall to the native
+    kernel, whose backward is wrong; `_SdpaMathBlocked` serves it with blocked
+    scores on both axes instead (p @ v and dQ's GEMM have K = Lk, and bmm
+    aborts there at K >= 8192).
     """
     if (
         query.dim() == 3
@@ -1735,13 +1905,15 @@ def _sdpa_4d(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_g
         ).masked_fill(~attn_mask, float("-inf"))
     key_x, value_x = _sdpa_expand_gqa(key, value, query)
     if needs_grad:
-        mode, chunk = _grad_math_plan(query, key, value, dropout_p)
-        if mode == "chunk" and isinstance(attn_mask, torch.Tensor) and attn_mask.requires_grad:
-            # The chunked Function returns no mask gradient; the full route
-            # differentiates the add.  Refuse rather than silently drop it.
+        mode, chunk, kvc = _grad_math_plan(query, key, value, dropout_p)
+        if mode in ("chunk", "blocked") and isinstance(attn_mask, torch.Tensor) and attn_mask.requires_grad:
+            # The chunked and blocked Functions return no mask gradient; the
+            # full route differentiates the add.  Refuse rather than silently
+            # drop it.
             raise RuntimeError(
                 "chunked SDPA gradient route does not support an attn_mask "
-                "that requires grad (score matrix over 256 MB or Lq > 4096)"
+                "that requires grad (score matrix over 256 MB, Lq > 4096 or "
+                "Lk > 4096)"
             )
         if mode == "full":
             return _sdpa_math_autograd(
@@ -1750,6 +1922,10 @@ def _sdpa_4d(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_g
         if mode == "chunk":
             return _sdpa_math_chunked(
                 query, key_x, value_x, attn_mask, is_causal, scale, chunk
+            )
+        if mode == "blocked":
+            return _sdpa_math_blocked(
+                query, key_x, value_x, attn_mask, is_causal, scale, chunk, kvc
             )
     if needs_grad or plain:
         if attn_mask is not None and attn_mask.dtype == query.dtype:
