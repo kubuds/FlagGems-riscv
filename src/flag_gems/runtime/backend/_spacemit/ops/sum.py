@@ -55,6 +55,41 @@ from .sum_fast import (
 
 logger = logging.getLogger(__name__)
 
+
+# torch.sum promotes every integer dtype (bool included) to int64. The
+# spine-triton reduce lowering uses an f32 accumulator, so tl.sum over int64
+# aborts the compiler and the generic bool route (bool -> int64) with it.
+# numpy keeps the int64 accumulator exact; integer reductions are not hot
+# paths on this backend, so the copy-free numpy view is the right trade.
+_INT_DTYPES = (
+    torch.bool,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
+
+def _int_sum(inp, dim=None, keepdim=False, dtype=None):
+    import numpy as np
+
+    arr = inp.detach().numpy()
+    want = torch.int64 if dtype is None else dtype
+    if isinstance(dim, (list, tuple)):
+        dim = tuple(dim)
+        if len(dim) == 1:
+            dim = dim[0]
+    if dim is None:
+        res = np.sum(arr, dtype=np.int64)
+    else:
+        res = np.sum(arr, axis=dim, keepdims=keepdim, dtype=np.int64)
+    res = np.asarray(res, dtype=np.int64)
+    if not res.flags.c_contiguous:
+        res = np.ascontiguousarray(res)
+    out = torch.from_numpy(res)
+    return out if out.dtype == want else out.to(want)
+
 _FAST_MIN_NUMEL = 65536
 _FAST_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
@@ -136,6 +171,8 @@ def _dim0_fast_target(inp, dim, keepdim):
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_SPACEMIT SUM (fast override)")
+    if inp.dtype in _INT_DTYPES:
+        return _int_sum(inp, dtype=dtype)
     if _flat_fast_ok(inp, dtype):
         M = inp.numel()
         out = torch.empty([], dtype=torch.float32, device=inp.device)
@@ -147,6 +184,11 @@ def sum(inp, *, dtype=None):
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_SPACEMIT SUM_OUT (fast override)")
+    if inp.dtype in _INT_DTYPES:
+        res = _int_sum(inp, dtype=dtype if dtype is not None else out.dtype)
+        out.resize_(res.shape)
+        out.copy_(res)
+        return out
     if _flat_fast_ok(inp, dtype) and out.dtype in (torch.float32, inp.dtype):
         M = inp.numel()
         if out.dtype == torch.float32:
@@ -163,6 +205,8 @@ def sum_out(inp, *, dtype=None, out):
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_SPACEMIT SUM_DIM (fast override)")
+    if inp.dtype in _INT_DTYPES:
+        return _int_sum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
     if _fast_dtype_ok(inp, dtype):
         t = _dim_fast_target(inp, dim, keepdim)
         if t is not None:
@@ -184,6 +228,11 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
     logger.debug("GEMS_SPACEMIT SUM_DIM_OUT (fast override)")
+    if inp.dtype in _INT_DTYPES:
+        res = _int_sum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
+        out.resize_(res.shape)
+        out.copy_(res)
+        return out
     if _fast_dtype_ok(inp, dtype) and out.dtype in (torch.float32, inp.dtype):
         direct = out.dtype == torch.float32
         t = _dim_fast_target(inp, dim, keepdim)
