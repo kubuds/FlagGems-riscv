@@ -14,6 +14,7 @@
 
 import logging
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -98,6 +99,13 @@ def mv_kernel(
 def mv(inp, vec):
     logger.debug("GEMS_SPACEMIT MV")
     assert inp.shape[1] == vec.shape[0], "incompatible dimensions"
+    # spine-triton lowers every tl.sum through an f32 accumulator, so the f64
+    # kernel cannot exist: `acc` is fp32 while a f64 operand widens the
+    # loop-carried value (the compile-time symptom). numpy keeps f64 exact;
+    # same choice as addmv.
+    if inp.dtype == torch.float64:
+        res = np.matmul(inp.detach().numpy(), vec.detach().numpy())
+        return torch.from_numpy(np.ascontiguousarray(res))
     N, M = inp.shape
     out = torch.empty((N,), device=inp.device, dtype=inp.dtype)
     grid = lambda META: (triton.cdiv(N, META["BLOCK_N"]),)
