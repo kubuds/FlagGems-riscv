@@ -19,7 +19,30 @@ import triton.language as tl
 import flag_gems
 from flag_gems.runtime import torch_device_fn
 
-_SPACEMIT_CPU_GENERATOR = None
+# The spacemit branch used to read the last two int64 words of the CPU
+# mt19937 state and write the advanced offset back into them.  In this torch
+# build that state is 5056 bytes (632 int64) and its tail is always zero:
+# every call returned seed=0, offset=0 and every draw repeated the same
+# numbers -- torch.rand returned the same tensor, dropout the same mask,
+# manual_seed changed nothing (measured: two consecutive torch.rand(8) equal).
+# Keep the offset in a process counter and take the seed from the default
+# generator, which is what torch.manual_seed() actually advances.
+_SPACEMIT_PHILOX_OFFSET = 0
+_SPACEMIT_PHILOX_SEED = None
+
+
+def _spacemit_seed_offset(increment):
+    """(seed, offset) for the next philox draw on the spacemit CPU path."""
+    global _SPACEMIT_PHILOX_OFFSET, _SPACEMIT_PHILOX_SEED
+
+    increment = (int(increment) + 3) // 4 * 4
+    if _SPACEMIT_PHILOX_SEED is None:
+        seed = int(torch.initial_seed()) & 0x7FFFFFFF
+    else:
+        seed = _SPACEMIT_PHILOX_SEED
+    offset = _SPACEMIT_PHILOX_OFFSET
+    _SPACEMIT_PHILOX_OFFSET += increment
+    return seed, offset
 
 try:
     uint_to_uniform_float = tl.uint_to_uniform_float
@@ -52,25 +75,15 @@ except AttributeError:
 # It returns the current state of the default Philox RNG in seed and offset and
 # updates the next offset by adding `increment`.
 def philox_backend_seed_offset(increment, generator=None):
-    global _SPACEMIT_CPU_GENERATOR
-
+    if flag_gems.vendor_name == "spacemit":
+        return _spacemit_seed_offset(increment)
     if generator is None:
         device = torch_device_fn.current_device()
-        # SPACEMIT uses CPU generator
-        if flag_gems.vendor_name == "spacemit":
-            if _SPACEMIT_CPU_GENERATOR is None:
-                _SPACEMIT_CPU_GENERATOR = torch.Generator(device="cpu")
-            generator = _SPACEMIT_CPU_GENERATOR
-        else:
-            generator = torch_device_fn.default_generators[device]
+        generator = torch_device_fn.default_generators[device]
     state_copy = generator.get_state()
     # TODO[kunlunxin]: we will upgrade torch version in 2025.04
     if flag_gems.vendor_name in ("kunlunxin", "aipu"):
         c0, c1 = state_copy.view(torch.int64)[-2], state_copy.view(torch.int64)[-1]
-    elif flag_gems.vendor_name == "spacemit":
-        state_view = state_copy.view(torch.int64)
-        c0 = state_view[-2].item()
-        c1 = state_view[-1].item()
     else:
         c0, c1 = state_copy.view(torch.int64)
 
@@ -82,20 +95,28 @@ def philox_backend_seed_offset(increment, generator=None):
     return seed, offset
 
 
+def get_philox_state(device=None):
+    """(seed, offset) the next draw will use, on backends that can replay it.
+
+    The spacemit CPU path keeps both in module state rather than in a torch
+    generator, so a caller that needs to rebuild the same random tensor later
+    (the chunked/blocked attention backward does) can snapshot this pair and
+    hand it back to set_philox_state().
+    """
+    if flag_gems.vendor_name == "spacemit":
+        seed = _SPACEMIT_PHILOX_SEED
+        if seed is None:
+            seed = int(torch.initial_seed()) & 0x7FFFFFFF
+        return seed, _SPACEMIT_PHILOX_OFFSET
+    return None
+
+
 def set_philox_state(seed, offset, device=None):
-    global _SPACEMIT_CPU_GENERATOR
+    global _SPACEMIT_PHILOX_OFFSET, _SPACEMIT_PHILOX_SEED
     assert offset % 4 == 0
     if flag_gems.vendor_name == "spacemit":
-        if _SPACEMIT_CPU_GENERATOR is None:
-            _SPACEMIT_CPU_GENERATOR = torch.Generator(device="cpu")
-        gen = _SPACEMIT_CPU_GENERATOR
-        # CPU mt19937 state: write seed/offset into the last two int64 slots
-        # (matching the read positions in philox_backend_seed_offset)
-        state_copy = gen.get_state()
-        state_view = state_copy.view(torch.int64)
-        state_view[-2] = seed
-        state_view[-1] = offset
-        gen.set_state(state_copy)
+        _SPACEMIT_PHILOX_SEED = int(seed) & 0x7FFFFFFF
+        _SPACEMIT_PHILOX_OFFSET = int(offset)
     else:
         device = device or torch_device_fn.current_device()
         gen = torch_device_fn.default_generators[device]
