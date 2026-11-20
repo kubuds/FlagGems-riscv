@@ -18,6 +18,9 @@ from .amin import amin
 from .argmax import argmax
 from .argmin import argmin
 from .bmm import bmm, bmm_out
+from .addmm_lowp import addmm
+from .linear_lowp import linear
+from .broadcast_to import broadcast_to
 from .copy import copy_
 
 # from .conv1d import conv1d

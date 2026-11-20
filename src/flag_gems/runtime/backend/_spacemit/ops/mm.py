@@ -22,6 +22,8 @@ import triton.language.extra.smt as smt
 from flag_gems import runtime
 from flag_gems.utils import libentry, libtuner
 
+from .lowp_gemm import LOWP_DTYPES, cast_dtype
+
 logger = logging.getLogger(__name__)
 
 
@@ -229,8 +231,18 @@ def mm_kernel(
         tl.store(c_block_ptr, c, boundary_check=(0, 1))
 
 
+def _mm_lowp(a, b, out=None):
+    """f16/bf16 mm through the f32 packed kernel; smt only lowers f32 tiles."""
+    af = cast_dtype(a, torch.float32)
+    bf = cast_dtype(b, torch.float32)
+    cf = mm(af, bf)
+    return cast_dtype(cf, a.dtype if out is None else out.dtype, out=out)
+
+
 def mm(a, b):
     logger.debug("GEMS_SPACEMIT MM")
+    if a.dtype in LOWP_DTYPES or b.dtype in LOWP_DTYPES:
+        return _mm_lowp(a, b)
     if not a.is_contiguous():
         a = a.contiguous()
     if b.stride(0) > 1 and b.stride(1) > 1:
@@ -270,6 +282,8 @@ def mm(a, b):
 
 def mm_out(a, b, *, out):
     logger.debug("GEMS_SPACEMIT MM_OUT")
+    if a.dtype in LOWP_DTYPES or b.dtype in LOWP_DTYPES:
+        return _mm_lowp(a, b, out=out)
     if not a.is_contiguous():
         a = a.contiguous()
     if b.stride(0) > 1 and b.stride(1) > 1:

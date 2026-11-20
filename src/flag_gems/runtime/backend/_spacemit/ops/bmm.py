@@ -24,6 +24,8 @@ from flag_gems.fused import outer  # noqa: E402
 from flag_gems.ops import mul  # noqa: E402
 from flag_gems.utils import libentry, libtuner
 
+from .lowp_gemm import LOWP_DTYPES, cast_dtype
+
 logger = logging.getLogger(__name__)
 
 
@@ -132,8 +134,18 @@ def bmm_kernel(
     tl.store(o_ptr, c, boundary_check=(0, 1))
 
 
+def _bmm_lowp(A, B, out=None):
+    """f16/bf16 bmm through the f32 packed kernel; smt only lowers f32 tiles."""
+    Af = cast_dtype(A, torch.float32)
+    Bf = cast_dtype(B, torch.float32)
+    Cf = bmm(Af, Bf)
+    return cast_dtype(Cf, A.dtype if out is None else out.dtype, out=out)
+
+
 def bmm(A, B):
     logger.debug("GEMS_SPACEMIT BMM")
+    if A.dtype in LOWP_DTYPES or B.dtype in LOWP_DTYPES:
+        return _bmm_lowp(A, B)
     batch, M, K = A.shape
     _, _, N = B.shape
     if A.stride(0) > 1 and A.stride(1) > 1:
@@ -185,6 +197,8 @@ def bmm(A, B):
 
 def bmm_out(A, B, out):
     logger.debug("GEMS_SPACEMIT BMM_OUT")
+    if A.dtype in LOWP_DTYPES or B.dtype in LOWP_DTYPES:
+        return _bmm_lowp(A, B, out=out)
     batch, M, K = A.shape
     _, _, N = B.shape
     if A.stride(0) > 1 and A.stride(1) > 1:
