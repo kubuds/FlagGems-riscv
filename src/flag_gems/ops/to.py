@@ -83,6 +83,25 @@ def to_copy(
     non_blocking=False,
     memory_format=None,
 ):
+    # aten::_to_copy is declared with allow_numbers_as_tensors: the boxed
+    # dispatcher forwards a raw Python number to Python kernels, while the
+    # native composite kernel wraps it into a 0-dim CPU tensor first. Do the
+    # same, otherwise torch._dynamo's import-time probe (tensor << 0) dies
+    # with AttributeError on the scalar.
+    if not isinstance(x, torch.Tensor):
+        _number_dtypes = {
+            bool: torch.bool,
+            int: torch.int64,
+            float: torch.float64,
+            complex: torch.complex128,
+        }
+        if type(x) in _number_dtypes:
+            x = torch.tensor(x, dtype=_number_dtypes[type(x)])
+        else:
+            raise TypeError(
+                f"FlagGems to_copy expects a Tensor or a Python number, got {type(x)!r}"
+            )
+
     # We only implement the dense strided kernel today; all other layouts fall back to PyTorch.
     if (layout is not None and layout != torch.strided) or x.layout != torch.strided:
         raise NotImplementedError(
