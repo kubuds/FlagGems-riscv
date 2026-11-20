@@ -1445,6 +1445,34 @@ _CHUNK_SCORE_BYTES = 32 << 20
 _GRAD_K_MAX = 4096
 
 
+def _sdpa_rng_get():
+    from flag_gems.utils.random_utils import get_philox_state
+
+    return get_philox_state()
+
+
+def _sdpa_rng_set(state):
+    from flag_gems.utils.random_utils import set_philox_state
+
+    set_philox_state(state[0], state[1])
+
+
+def _drop_keep(shape, p, dtype):
+    """Multiplicative dropout factor: 0 where dropped, 1/(1-p) where kept.
+
+    torch.rand rather than aten::native_dropout because the chunked and blocked
+    backward passes have to rebuild the same mask: the kernel draws from the
+    philox counter, so saving (seed, offset) in forward and replaying the exact
+    same (shape, order) sequence in backward reproduces it without keeping a
+    second score-sized tensor alive.  p >= 1 is all-dropped and draws nothing,
+    matching torch's short-circuit.
+    """
+    if p >= 1.0:
+        return torch.zeros(shape, dtype=dtype)
+    keep = torch.rand(shape, dtype=torch.float32) >= float(p)
+    return keep.to(dtype) * (1.0 / (1.0 - float(p)))
+
+
 def _mask_last2(m, qs, qe, ks, ke, lq, lk):
     """Slice the last two dims of an additive mask without expanding it.
 
@@ -1496,8 +1524,6 @@ def _grad_math_plan(query, key, value, dropout_p):
     the two-level route instead of the wrong kernel.
     """
     if os.environ.get("FLAGGEMS_SPACEMIT_ATTN_GRAD", "math") == "native":
-        return None, 0, 0
-    if dropout_p not in (0, 0.0):
         return None, 0, 0
     if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
         return None, 0, 0
@@ -1556,8 +1582,14 @@ class _SdpaMathChunked(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, qf, kf, vf, attn_mask, is_causal, scale, chunk):
+    def forward(ctx, qf, kf, vf, attn_mask, is_causal, scale, chunk, dropout_p):
         b, h, lq, _ = qf.shape
+        dp = float(dropout_p)
+        # Snapshot the philox counter before the first draw: backward replays
+        # the same (shape, order) draws to rebuild the masks, so no second
+        # score-sized tensor has to stay alive.
+        ctx.dropout_p = dp
+        ctx.rng = _sdpa_rng_get() if dp > 0.0 else None
         # torch.cat is unusable here: flag_gems' cat kernel fails spine-opt on
         # these shapes ("failed to legalize cf.br"), and slice assignment
         # `out[:, :, a:b] = x` goes through a path that returns NaN.  An
@@ -1570,6 +1602,8 @@ class _SdpaMathChunked(torch.autograd.Function):
                     qf[:, :, start:stop], kf, attn_mask, is_causal, scale,
                     start, stop, lq,
                 )
+                if dp > 0.0:
+                    p = p * _drop_keep(p.shape, dp, p.dtype)
                 out.narrow(2, start, stop - start).copy_(torch.matmul(p, vf))
         ctx.save_for_backward(qf, kf, vf, attn_mask)
         ctx.is_causal = bool(is_causal)
@@ -1584,25 +1618,36 @@ class _SdpaMathChunked(torch.autograd.Function):
         dk = torch.zeros_like(kf)
         dv = torch.zeros_like(vf)
         lq = qf.shape[2]
-        for start in range(0, lq, ctx.chunk):
-            stop = min(start + ctx.chunk, lq)
-            qc = qf[:, :, start:stop].detach().requires_grad_(True)
-            kc = kf.detach().requires_grad_(True)
-            vc = vf.detach().requires_grad_(True)
-            with torch.enable_grad():
-                p = _sdpa_chunk_p(
-                    qc, kc, attn_mask, ctx.is_causal, ctx.scale,
-                    start, stop, lq,
-                )
-                oc = torch.matmul(p, vc)
-            oc.backward(do[:, :, start:stop])
-            dq.narrow(2, start, stop - start).copy_(qc.grad)
-            dk += kc.grad
-            dv += vc.grad
-        return dq, dk, dv, None, None, None, None
+        dp = ctx.dropout_p
+        entry = _sdpa_rng_get() if dp > 0.0 else None
+        if dp > 0.0:
+            _sdpa_rng_set(ctx.rng)
+        try:
+            for start in range(0, lq, ctx.chunk):
+                stop = min(start + ctx.chunk, lq)
+                qc = qf[:, :, start:stop].detach().requires_grad_(True)
+                kc = kf.detach().requires_grad_(True)
+                vc = vf.detach().requires_grad_(True)
+                with torch.enable_grad():
+                    p = _sdpa_chunk_p(
+                        qc, kc, attn_mask, ctx.is_causal, ctx.scale,
+                        start, stop, lq,
+                    )
+                    if dp > 0.0:
+                        p = p * _drop_keep(p.shape, dp, p.dtype)
+                    oc = torch.matmul(p, vc)
+                oc.backward(do[:, :, start:stop])
+                dq.narrow(2, start, stop - start).copy_(qc.grad)
+                dk += kc.grad
+                dv += vc.grad
+        finally:
+            if dp > 0.0:
+                _sdpa_rng_set(entry)
+        return dq, dk, dv, None, None, None, None, None
 
 
-def _sdpa_math_chunked(query, key, value, attn_mask, is_causal, scale, chunk):
+def _sdpa_math_chunked(query, key, value, attn_mask, is_causal, scale, chunk,
+                       dropout_p=0.0):
     """Entry point of the chunked math route; same f32 carrier rules as the
     full route (f16 matmul aborts spine-opt, f32 is exact)."""
     dt = query.dtype
@@ -1610,7 +1655,8 @@ def _sdpa_math_chunked(query, key, value, attn_mask, is_causal, scale, chunk):
     if scale is None:
         scale = 1.0 / math.sqrt(query.shape[-1])
     out = _SdpaMathChunked.apply(
-        qf, kf, vf, attn_mask, bool(is_causal), float(scale), int(chunk)
+        qf, kf, vf, attn_mask, bool(is_causal), float(scale), int(chunk),
+        float(dropout_p),
     )
     return out.to(dt)
 
@@ -1632,10 +1678,13 @@ class _SdpaMathBlocked(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, qf, kf, vf, attn_mask, is_causal, scale, qc, kvc):
+    def forward(ctx, qf, kf, vf, attn_mask, is_causal, scale, qc, kvc, dropout_p):
         b, h, lq, _ = qf.shape
         lk = kf.shape[2]
         dv = vf.shape[-1]
+        dp = float(dropout_p)
+        ctx.dropout_p = dp
+        ctx.rng = _sdpa_rng_get() if dp > 0.0 else None
         # Same platform rules as the chunked route: torch.cat is unusable
         # (spine-opt cf.br legalize failure) and slice assignment returns NaN,
         # so every write is an explicit narrow().copy_().
@@ -1665,9 +1714,13 @@ class _SdpaMathBlocked(torch.autograd.Function):
                     m_new = torch.maximum(m, s.max(-1).values)
                     alpha = torch.exp(m - m_new)
                     p = torch.exp(s - m_new.unsqueeze(-1))
+                    # l stays the un-dropped softmax normalizer; dropout only
+                    # scales the rows of p that feed @v, which is the same
+                    # distribution as dropping the normalized probabilities.
+                    pf = p * _drop_keep(p.shape, dp, p.dtype) if dp > 0.0 else p
                     l = l * alpha + p.sum(-1)
                     acc = acc * alpha.unsqueeze(-1) + torch.matmul(
-                        p, vf[:, :, ks:ke]
+                        pf, vf[:, :, ks:ke]
                     )
                     m = m_new
                 out.narrow(2, qs, qe - qs).copy_(acc / l.unsqueeze(-1))
@@ -1687,60 +1740,79 @@ class _SdpaMathBlocked(torch.autograd.Function):
         lk = kf.shape[2]
         dv = vf.shape[-1]
         qc, kvc = ctx.qc, ctx.kvc
+        dp = ctx.dropout_p
         neg = float("-inf")
         # rowsum(do * out) is exactly rowsum(p * dp), the softmax Jacobian
-        # term, without a second pass over the KV blocks.
+        # term, without a second pass over the KV blocks.  With dropout it is
+        # still rowsum(dropped_p * dp) because `out` was built from the
+        # dropped rows.
         delta = (do * out).sum(-1)
         dq = torch.zeros_like(qf)
         dk = torch.zeros_like(kf)
         dvv = torch.zeros_like(vf)
-        for qs in range(0, lq, qc):
-            qe = min(qs + qc, lq)
-            qb = qf[:, :, qs:qe]
-            dob = do[:, :, qs:qe]
-            mb = m_stat[:, :, qs:qe]
-            lb = l_stat[:, :, qs:qe]
-            db = delta[:, :, qs:qe]
-            dqb = torch.zeros((b, h, qe - qs, d), dtype=qf.dtype)
-            kv_stop = min(lk, qe) if ctx.is_causal else lk
-            for ks in range(0, kv_stop, kvc):
-                ke = min(ks + kvc, kv_stop)
-                kb = kf[:, :, ks:ke]
-                vb = vf[:, :, ks:ke]
-                s = torch.matmul(qb, kb.transpose(-1, -2)) * ctx.scale
-                if ctx.is_causal:
-                    rows = torch.arange(qs, qe).unsqueeze(1)
-                    cols = torch.arange(ks, ke).unsqueeze(0)
-                    s = s.masked_fill(cols > rows, neg)
-                if attn_mask is not None:
-                    s = s + _mask_last2(attn_mask, qs, qe, ks, ke, lq, lk)
-                p = torch.exp(s - mb.unsqueeze(-1)) / lb.unsqueeze(-1)
-                dp = torch.matmul(dob, vb.transpose(-1, -2))
-                ds = p * (dp - db.unsqueeze(-1))
-                dqb += torch.matmul(ds, kb)
-                dk.narrow(2, ks, ke - ks).add_(
-                    torch.matmul(ds.transpose(-1, -2), qb) * ctx.scale
-                )
-                dvv.narrow(2, ks, ke - ks).add_(
-                    torch.matmul(p.transpose(-1, -2), dob)
-                )
-            dq.narrow(2, qs, qe - qs).copy_(dqb * ctx.scale)
-        return dq, dk, dvv, None, None, None, None, None
+        entry = _sdpa_rng_get() if dp > 0.0 else None
+        if dp > 0.0:
+            _sdpa_rng_set(ctx.rng)
+        try:
+            for qs in range(0, lq, qc):
+                qe = min(qs + qc, lq)
+                qb = qf[:, :, qs:qe]
+                dob = do[:, :, qs:qe]
+                mb = m_stat[:, :, qs:qe]
+                lb = l_stat[:, :, qs:qe]
+                db = delta[:, :, qs:qe]
+                dqb = torch.zeros((b, h, qe - qs, d), dtype=qf.dtype)
+                kv_stop = min(lk, qe) if ctx.is_causal else lk
+                for ks in range(0, kv_stop, kvc):
+                    ke = min(ks + kvc, kv_stop)
+                    kb = kf[:, :, ks:ke]
+                    vb = vf[:, :, ks:ke]
+                    s = torch.matmul(qb, kb.transpose(-1, -2)) * ctx.scale
+                    if ctx.is_causal:
+                        rows = torch.arange(qs, qe).unsqueeze(1)
+                        cols = torch.arange(ks, ke).unsqueeze(0)
+                        s = s.masked_fill(cols > rows, neg)
+                    if attn_mask is not None:
+                        s = s + _mask_last2(attn_mask, qs, qe, ks, ke, lq, lk)
+                    p = torch.exp(s - mb.unsqueeze(-1)) / lb.unsqueeze(-1)
+                    if dp > 0.0:
+                        keep = _drop_keep(s.shape, dp, qf.dtype)
+                        pnf = p * keep
+                        dpv = torch.matmul(dob, vb.transpose(-1, -2)) * keep
+                    else:
+                        pnf = p
+                        dpv = torch.matmul(dob, vb.transpose(-1, -2))
+                    ds = p * (dpv - db.unsqueeze(-1))
+                    dqb += torch.matmul(ds, kb)
+                    dk.narrow(2, ks, ke - ks).add_(
+                        torch.matmul(ds.transpose(-1, -2), qb) * ctx.scale
+                    )
+                    dvv.narrow(2, ks, ke - ks).add_(
+                        torch.matmul(pnf.transpose(-1, -2), dob)
+                    )
+                dq.narrow(2, qs, qe - qs).copy_(dqb * ctx.scale)
+        finally:
+            if dp > 0.0:
+                _sdpa_rng_set(entry)
+        return dq, dk, dvv, None, None, None, None, None, None
 
 
-def _sdpa_math_blocked(query, key, value, attn_mask, is_causal, scale, qc, kvc):
+def _sdpa_math_blocked(query, key, value, attn_mask, is_causal, scale, qc, kvc,
+                       dropout_p=0.0):
     """Entry point of the two-level blocked route (Lk > 4096)."""
     dt = query.dtype
     qf, kf, vf = query.float(), key.float(), value.float()
     if scale is None:
         scale = 1.0 / math.sqrt(query.shape[-1])
     out = _SdpaMathBlocked.apply(
-        qf, kf, vf, attn_mask, bool(is_causal), float(scale), int(qc), int(kvc)
+        qf, kf, vf, attn_mask, bool(is_causal), float(scale), int(qc), int(kvc),
+        float(dropout_p),
     )
     return out.to(dt)
 
 
-def _sdpa_math_autograd(query, key, value, attn_mask, is_causal, scale):
+def _sdpa_math_autograd(query, key, value, attn_mask, is_causal, scale,
+                        dropout_p=0.0):
     """Differentiable SDPA on flag_gems primitives, f32 carrier.
 
     f16 is cast to f32 because half-precision matmul is unusable on this stack:
@@ -1748,6 +1820,10 @@ def _sdpa_math_autograd(query, key, value, attn_mask, is_causal, scale):
     while f32 matmul and softmax backward are exact (1.3e-07 / 1.3e-06 rel).
     Autograd then differentiates the same textbook ops, so the gradient is the
     analytic one instead of the native kernel's.
+
+    dropout_p is applied to the normalized probabilities, in the same place
+    torch's math path applies it.  The mask is drawn with torch.rand and held
+    constant inside the graph, so the autograd backward reuses it exactly.
     """
     dt = query.dtype
     qf, kf, vf = query.float(), key.float(), value.float()
@@ -1762,6 +1838,8 @@ def _sdpa_math_autograd(query, key, value, attn_mask, is_causal, scale):
     if attn_mask is not None:
         scores = scores + attn_mask
     p = torch.softmax(scores, dim=-1)
+    if dropout_p not in (0, 0.0):
+        p = p * _drop_keep(p.shape, float(dropout_p), p.dtype)
     return torch.matmul(p, vf).to(dt)
 
 
@@ -1817,6 +1895,13 @@ def scaled_dot_product_attention(
     kernel, whose backward is wrong; `_SdpaMathBlocked` serves it with blocked
     scores on both axes instead (p @ v and dQ's GEMM have K = Lk, and bmm
     aborts there at K >= 8192).
+
+    wave114: dropout_p > 0 used to fall through to `_sdpa_math`, whose Triton
+    kernel asserts `dropout_p == 0` -- every dropout call raised (composite
+    included, that kernel is what it calls).  It now takes the same
+    full/chunk/blocked differentiable route and draws the mask on the
+    probabilities; the chunked and blocked backward replay the philox counter
+    saved in forward, so the mask is rebuilt rather than stored.
     """
     if (
         query.dim() == 3
@@ -1904,7 +1989,8 @@ def _sdpa_4d(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_g
             attn_mask.shape, dtype=query.dtype, device=attn_mask.device
         ).masked_fill(~attn_mask, float("-inf"))
     key_x, value_x = _sdpa_expand_gqa(key, value, query)
-    if needs_grad:
+    drop = dropout_p not in (0, 0.0)
+    if needs_grad or drop:
         mode, chunk, kvc = _grad_math_plan(query, key, value, dropout_p)
         if mode in ("chunk", "blocked") and isinstance(attn_mask, torch.Tensor) and attn_mask.requires_grad:
             # The chunked and blocked Functions return no mask gradient; the
@@ -1917,15 +2003,23 @@ def _sdpa_4d(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_g
             )
         if mode == "full":
             return _sdpa_math_autograd(
-                query, key_x, value_x, attn_mask, is_causal, scale
+                query, key_x, value_x, attn_mask, is_causal, scale, dropout_p
             )
         if mode == "chunk":
             return _sdpa_math_chunked(
-                query, key_x, value_x, attn_mask, is_causal, scale, chunk
+                query, key_x, value_x, attn_mask, is_causal, scale, chunk,
+                dropout_p,
             )
         if mode == "blocked":
             return _sdpa_math_blocked(
-                query, key_x, value_x, attn_mask, is_causal, scale, chunk, kvc
+                query, key_x, value_x, attn_mask, is_causal, scale, chunk, kvc,
+                dropout_p,
+            )
+        if drop:
+            # Plan refused (FLAGGEMS_SPACEMIT_ATTN_GRAD=native): the native
+            # kernel does take dropout, so keep it as the explicit escape.
+            return _sdpa_native(
+                query, key_x, value_x, attn_mask, dropout_p, is_causal, scale
             )
     if needs_grad or plain:
         if attn_mask is not None and attn_mask.dtype == query.dtype:
