@@ -51,8 +51,11 @@ def hardtanh_backward_kernel(
 
 def hardtanh_backward(grad_output, self, min_val, max_val):
     logger.debug("GEMS HARDTANH_BACKWARD")
-    assert grad_output.is_cuda and self.is_cuda
     assert grad_output.device == self.device
+    # The upstream gradient of a reduction is often an expand() view with
+    # stride 0; this kernel indexes both operands as flat contiguous buffers.
+    grad_output = grad_output.contiguous()
+    self = self.contiguous()
     n_elements = grad_output.numel()
     if n_elements == 0:
         return grad_output

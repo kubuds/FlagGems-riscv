@@ -25,6 +25,28 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 
+def _im2col_configs():
+    """Tuned configs for this arch, filtered to ones that actually fit this
+    kernel, plus a fixed fallback.
+
+    ``runtime.get_tuned_config`` is keyed by op name only; on a backend whose
+    table entry is for a different kernel (this one carries BLOCK_SIZE_C) the
+    autotuner hands the kernel a config without BLOCK_M/BLOCK_N and every
+    launch dies with ``dynamic_func() missing 2 required positional
+    arguments``. Keep the table when it matches, otherwise use our own.
+    """
+    cfgs = []
+    for c in runtime.get_tuned_config("im2col"):
+        kw = getattr(c, "kwargs", None) or {}
+        if "BLOCK_M" in kw and "BLOCK_N" in kw:
+            cfgs.append(c)
+    if not cfgs:
+        cfgs = [
+            triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2)
+        ]
+    return cfgs
+
+
 def _parse_2tuple(x, name):
     if isinstance(x, int):
         return (x, x)
@@ -45,7 +67,7 @@ def _compute_output_dims(H, W, kH, kW, dH, dW, pH, pW, sH, sW):
 
 @libentry()
 @triton.autotune(
-    configs=runtime.get_tuned_config("im2col"),
+    configs=_im2col_configs(),
     key=["rows_total", "L"],
 )
 @triton.jit
@@ -131,7 +153,7 @@ def im2col_kernel(
 
 
 def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
-    assert x.is_cuda and out.is_cuda, "Inputs must be CUDA tensors"
+    assert x.device == out.device, "Inputs must be on the same device"
     x = x.contiguous()
     out = out.contiguous()
 

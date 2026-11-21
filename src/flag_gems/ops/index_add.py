@@ -258,25 +258,9 @@ def index_add(inp, dim, index, src, alpha=1):
         out = inp.clone()
 
     dim %= inp.ndim
-    inp_stride_dim = inp.stride(dim)
-    src_shape_dim = src.size(dim)
-    inp_shape_dim = inp.size(dim)
-    delta = inp.size(dim) - src_shape_dim
-    N = src.numel()
+    from flag_gems.ops.scatter_accum import index_add_accum
 
-    _index_add_func(
-        out,
-        index,
-        src,
-        dim,
-        inp_stride_dim,
-        inp_shape_dim,
-        src_shape_dim,
-        delta,
-        N,
-        inp.numel(),
-        alpha,
-    )
+    index_add_accum(out, dim, index, src, alpha=alpha)
     if needs_cast:
         return out.to(orig_dtype)
     return out
@@ -309,25 +293,11 @@ def index_add_(inp, dim, index, src, alpha=1):
         out = inp
 
     dim %= inp.ndim
-    inp_stride_dim = inp.stride(dim)
-    src_shape_dim = src.size(dim)
-    inp_shape_dim = inp.size(dim)
-    delta = inp.size(dim) - src_shape_dim
-    N = src.numel()
+    # The generated kernel below accumulates with tl.atomic_add, which
+    # spine-opt cannot lower. Use the atomic-free (outer, K, inner) kernel.
+    from flag_gems.ops.scatter_accum import index_add_accum
 
-    _index_add_func(
-        out,
-        index,
-        src,
-        dim,
-        inp_stride_dim,
-        inp_shape_dim,
-        src_shape_dim,
-        delta,
-        N,
-        inp.numel(),
-        alpha,
-    )
+    index_add_accum(out, dim, index, src, alpha=alpha)
     if needs_cast:
         inp.copy_(out.to(orig_dtype))
     return inp

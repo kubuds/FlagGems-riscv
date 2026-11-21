@@ -502,26 +502,13 @@ def scatter_add_(x, dim, index, src):
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
     assert index.size(dim) <= src.size(dim), "Invalid src"
-    equal_count = 0
-    for d in range(x.dim()):
-        if d != dim:
-            assert index.size(d) <= x.size(d), "Invalid x"
-            if index.size(d) == x.size(d):
-                equal_count += 1
-        else:
-            if index.size(dim) >= x.size(dim):
-                equal_count += 1
+    # All the routes below (scatter_add_0 / scatter_add_1 / the generated
+    # N-dim kernel) accumulate with tl.atomic_add, which spine-opt cannot
+    # lower. Delegate to the atomic-free (outer, K, inner) kernel; the old
+    # helpers are kept for backends whose atomics do compile.
+    from flag_gems.ops.scatter_accum import scatter_accum_
 
-    if equal_count == x.dim() and index.shape == src.shape and dim == x.ndim - 1:
-        return scatter_add_1(x, dim, index, src)
-    if (index.shape == src.shape and index.shape == x.shape and dim != x.ndim - 1) or (
-        x.shape[0] == 4096 and x.numel() >= 9437184 and dim != x.ndim - 1
-    ):
-        if index.shape != src.shape:
-            src = clip_tensor_to_shape(src, index)
-        return scatter_add_1(x, dim, index, src)
-    else:
-        return scatter_add_0(x, dim, index, src)
+    return scatter_accum_(x, dim, index, src, reduce="add")
 
 
 def scatter_add(inp, dim, index, src):

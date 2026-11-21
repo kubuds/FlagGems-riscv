@@ -36,7 +36,7 @@ def arctanh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 def _launch_arctanh(x: torch.Tensor, out: torch.Tensor):
-    assert x.is_cuda and out.is_cuda, "Input and output must be CUDA tensors"
+    assert x.device == out.device, "Input and output must be on the same device"
     assert x.shape == out.shape, "Input and output shapes must match"
     assert out.dtype == x.dtype, "Output dtype must match input dtype"
     assert x.dtype in (

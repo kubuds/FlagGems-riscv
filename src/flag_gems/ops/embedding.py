@@ -167,41 +167,34 @@ def embedding_backward(
         ),
     )
 
-    if scale_grad_by_freq:
-        indice_freq = torch.zeros(
-            (num_weights,),
-            requires_grad=False,
-            device=grad_outputs.device,
-            dtype=torch.int32,
-        )
-        INDICE_BLOCK_SIZE = 256
-        indice_grid = (triton.cdiv(M, INDICE_BLOCK_SIZE),)
+    # spine-opt cannot lower tl.atomic_rmw, which is what
+    # embedding_backward_kernel and indice_freq_kernel are built on. The dense
+    # backward is exactly grad_weight.index_add_(0, indices, grad), so both the
+    # accumulation and the frequency count go through the atomic-free kernel.
+    from flag_gems.ops.scatter_accum import index_add_accum
 
-        with torch_device_fn.device(grad_outputs.device):
-            indice_freq_kernel[indice_grid](indice_freq, indices, M, INDICE_BLOCK_SIZE)
-    else:
-        indice_freq = None
+    g = grad_outputs.reshape(-1, N)
+    if g.dtype != grad_inputs.dtype:
+        g = g.to(grad_inputs.dtype)
+    idx = indices.reshape(-1)
+    index_add_accum(grad_inputs, 0, idx, g)
 
-    BLOCK_SIZE = triton.next_power_of_2(N)
-
-    HAS_PADDING_IDX = padding_idx is not None
-
-    with torch_device_fn.device(grad_outputs.device):
-        embedding_backward_kernel[M,](
-            grad_inputs,
-            grad_outputs,
-            indices,
-            padding_idx,
-            HAS_PADDING_IDX,
-            N,
-            BLOCK_SIZE,
-        )
+    if padding_idx is not None and padding_idx >= 0:
+        # PyTorch never accumulates into the padding row.
+        grad_inputs[padding_idx].zero_()
 
     if scale_grad_by_freq:
-        with torch_device_fn.device(grad_outputs.device):
-            embedding_grad_scale_kernel[M,](
-                grad_inputs, indice_freq, num_weights, N, BLOCK_SIZE
-            )
+        counts = torch.zeros(
+            (num_weights,), device=grad_outputs.device, dtype=torch.int32
+        )
+        index_add_accum(counts, 0, idx, torch.ones_like(idx, dtype=torch.int32))
+        scale = torch.where(
+            counts > 1,
+            1.0 / counts.to(torch.float32),
+            torch.ones((), dtype=torch.float32, device=counts.device),
+        )
+        grad_inputs = grad_inputs * scale.unsqueeze(1).to(grad_inputs.dtype)
+
     return (
         grad_inputs.to(torch.bfloat16)
         if grad_outputs.dtype is torch.bfloat16

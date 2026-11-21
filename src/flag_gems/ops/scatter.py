@@ -345,13 +345,16 @@ def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS SCATTER")
     out = inp.clone()
 
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
-
     if has_internal_overlapping(out) == MemOverlap.Yes:
         out = out.contiguous()
+
+    if reduce in ("add", "multiply"):
+        # spine-opt has no atomic_rmw lowering; the generated kernel above uses
+        # tl.atomic_add/tl.atomic_cas there, which never compiles. Route the
+        # accumulate reductions to the atomic-free (outer, K, inner) kernel.
+        from flag_gems.ops.scatter_accum import scatter_accum
+
+        return scatter_accum(inp, dim, index, src, reduce=reduce, out=out)
 
     src_strided = src.as_strided(index.shape, src.stride())
     inp_restrided = restride_dim(inp, dim, index.shape)
@@ -380,14 +383,15 @@ def scatter_(inp, dim, index, src, reduce=None):
     logger.debug("GEMS SCATTER_")
     out = inp
 
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
-
     assert (
         has_internal_overlapping(out) != MemOverlap.Yes
-    ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
+    ), "Unsupported operation: trying inplace write to an internally overlapping tensor."
+
+    if reduce in ("add", "multiply"):
+        # spine-opt has no atomic_rmw lowering; see scatter_accum.py.
+        from flag_gems.ops.scatter_accum import scatter_accum_
+
+        return scatter_accum_(inp, dim, index, src, reduce=reduce)
 
     src_restrided = src.as_strided(index.shape, src.stride())
     inp_restrided = restride_dim(inp, dim, index.shape)
