@@ -351,6 +351,35 @@ def conv2d_backward_kernel_weight(
     tl.store(weight_pointer, accum, weight_mask)
 
 
+def _conv2d_weight_grad_unfold(
+    input, out_grad, out_c, weight_c, kh, kw, stride, padding, dilation, groups, dtype
+):
+    """Weight gradient as im2col + mm (one matmul per sample and group).
+
+    wgrad[oc, ci, kh, kw] = sum_{oh, ow} out_grad[oc, oh, ow] * patches[ci*kh*kw, oh*ow]
+    with patches = unfold(input).  Same algebra as conv2d_backward_kernel_weight,
+    but without the tl.dot loop that spine-opt cannot bufferize.
+    """
+    n = input.shape[0]
+    length = out_grad.shape[2] * out_grad.shape[3]
+    out = torch.zeros(
+        groups * out_c, weight_c * kh * kw, dtype=dtype, device=input.device
+    )
+    for g in range(groups):
+        acc = out[g * out_c:(g + 1) * out_c]
+        for i in range(n):
+            cols = torch.nn.functional.unfold(
+                input[i:i + 1, g * weight_c:(g + 1) * weight_c].contiguous(),
+                kernel_size=(kh, kw),
+                dilation=dilation,
+                padding=padding,
+                stride=stride,
+            )[0]
+            go = out_grad[i, g * out_c:(g + 1) * out_c].reshape(out_c, length)
+            acc += torch.mm(go.to(dtype), cols.to(dtype).t())
+    return out.reshape(groups * out_c, weight_c, kh, kw)
+
+
 class Conv2d(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, weight, bias, stride, padding, dilation, groups):
@@ -691,37 +720,57 @@ class Conv2d(torch.autograd.Function):
             dtype=weight.dtype,
             device=device,
         )
-
-        grid_weight = lambda meta: (
-            triton.cdiv(
-                weight_c * weight_height * weight_width, meta["BLOCK_CI_HK_WK"]
-            ),
-            groups,
-            triton.cdiv(out_c, meta["BLOCK_CO"]),
-        )
-        conv2d_backward_kernel_weight[grid_weight](
-            input,
-            out_grad,
-            weight_back,
-            *input.stride(),
-            *weight.stride(),
-            *out_grad.stride(),
-            input_height,
-            input_width,
-            weight_height,
-            weight_width,
-            weight_c,
-            in_n,
-            stride_height,
-            stride_width,
-            out_height,
-            out_width,
-            out_c,
-            padding_height,
-            padding_width,
-            dilation_height,
-            dilation_width,
-        )
+        # wave121: spine-opt cannot bufferize the reduce loop inside
+        # conv2d_backward_kernel_weight (3-deep h/w/n loop around a tl.dot
+        # accumulator: tiles under 32 fail outright, and the 32-wide variant
+        # never returns from spine-opt).  Route the weight gradient through
+        # im2col + mm instead; FLAGGEMS_SPACEMIT_CONV_WGRAD_UNFOLD=0 restores
+        # the kernel.
+        if os.environ.get("FLAGGEMS_SPACEMIT_CONV_WGRAD_UNFOLD", "1") != "0":
+            weight_back = _conv2d_weight_grad_unfold(
+                input,
+                out_grad,
+                out_c,
+                weight_c,
+                weight_height,
+                weight_width,
+                (stride_height, stride_width),
+                (padding_height, padding_width),
+                (dilation_height, dilation_width),
+                groups,
+                weight.dtype,
+            )
+        else:
+            grid_weight = lambda meta: (
+                triton.cdiv(
+                    weight_c * weight_height * weight_width, meta["BLOCK_CI_HK_WK"]
+                ),
+                groups,
+                triton.cdiv(out_c, meta["BLOCK_CO"]),
+            )
+            conv2d_backward_kernel_weight[grid_weight](
+                input,
+                out_grad,
+                weight_back,
+                *input.stride(),
+                *weight.stride(),
+                *out_grad.stride(),
+                input_height,
+                input_width,
+                weight_height,
+                weight_width,
+                weight_c,
+                in_n,
+                stride_height,
+                stride_width,
+                out_height,
+                out_width,
+                out_c,
+                padding_height,
+                padding_width,
+                dilation_height,
+                dilation_width,
+            )
         if bias is not None:
             bias_grad = out_grad.sum(dim=(0, 2, 3))
         else:
