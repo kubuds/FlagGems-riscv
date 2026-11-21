@@ -444,7 +444,13 @@ _FULL_CONFIG = (
     ("block_diag", block_diag),
     ("bmm", bmm),
     ("bmm.out", bmm_out),
-    ("broadcast_tensors", broadcast_tensors),
+    # wave118: aten::broadcast_tensors is composite-only on this build (no
+    # Autograd kernel), so a CPU-key override sends grad-mode calls through the
+    # autograd not-implemented fallback: the result carries a CppFunction node
+    # and every loss that saves a broadcast input fails on the next backward
+    # ("Trying to backward through the graph a second time"). Register the
+    # expand-based view implementation for the Autograd key as well.
+    ("broadcast_tensors", broadcast_tensors, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("broadcast_to", broadcast_to),
     ("bucketize.Tensor", bucketize),
     ("cat", cat),
@@ -965,7 +971,11 @@ _FULL_CONFIG = (
     ("nextafter", nextafter),
     ("nextafter.out", nextafter),
     ("nextafter_", nextafter_),
-    ("nll_loss2d", nll_loss2d),
+    # wave118: aten::nll_loss2d is composite-only (no Autograd kernel), so a
+    # CPU-key override sends the backward through the not-implemented fallback
+    # ("aten::nll_loss2d: an autograd kernel was not registered ...").  Native
+    # composite decomposes into nll_loss2d_forward/backward, which are still
+    # FlagGems kernels with real autograd formulas -- leave the wrapper alone.
     ("nll_loss2d_backward", nll_loss2d_backward),
     ("nll_loss2d_forward", nll_loss2d_forward),
     ("nll_loss_backward", nll_loss_backward),
