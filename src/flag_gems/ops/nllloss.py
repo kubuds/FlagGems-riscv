@@ -31,6 +31,7 @@ def nll_loss_forward_kernel(
     tgt_ptr,
     wgt_ptr,
     out_ptr,
+    mid_ptr,
     ignore_index,
     N,
     C,
@@ -58,22 +59,18 @@ def nll_loss_forward_kernel(
     # none
     if reduction == 0:
         tl.store(out_ptr + offsets_n, out, mask=mask_n)
-    # mean
-    elif reduction == 1:
-        total_out = tl.sum(out)
-        total_wgt = tl.sum(wgt_tgt)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")  # output
-        tl.atomic_add(out_ptr + 1, total_wgt, sem="relaxed")  # weight
-        tl.atomic_add(out_ptr + 2, 1, sem="release")  # counter
-        counter = tl.load(out_ptr + 2)
-        if counter == tl.num_programs(0):
-            total_out = tl.load(out_ptr)
-            total_wgt = tl.load(out_ptr + 1)
-            tl.store(out_ptr + 3, total_out / total_wgt)
-    # sum
+    # mean / sum: each program stores its partial (loss, weight) pair and a
+    # second kernel reduces them.  spine-triton rejects a scalar tt.atomic_rmw
+    # ("operand #0 must be ptr or ranked tensor of ptr values"), so the old
+    # one-pass atomic accumulator could not compile at all on this backend.
     else:
         total_out = tl.sum(out)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")
+        if reduction == 1:
+            total_wgt = tl.sum(wgt_tgt)
+        else:
+            total_wgt = 0.0
+        tl.store(mid_ptr + pid_n * 2, total_out)
+        tl.store(mid_ptr + pid_n * 2 + 1, total_wgt)
 
 
 @libentry()
@@ -125,6 +122,7 @@ def nll_loss2d_forward_kernel(
     tgt_ptr,
     wgt_ptr,
     out_ptr,
+    mid_ptr,
     ignore_index,
     N,
     C,
@@ -157,22 +155,18 @@ def nll_loss2d_forward_kernel(
     if reduction == 0:
         out_ptrs = out_ptr + offset_n * D + offset_d
         tl.store(out_ptrs, out, mask=mask_block)
-    # mean
-    elif reduction == 1:
-        total_out = tl.sum(out)
-        total_wgt = tl.sum(wgt_tgt)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")  # output
-        tl.atomic_add(out_ptr + 1, total_wgt, sem="relaxed")  # weight
-        tl.atomic_add(out_ptr + 2, 1, sem="release")  # counter
-        counter = tl.load(out_ptr + 2)
-        if counter == tl.num_programs(0):
-            total_out = tl.load(out_ptr)
-            total_wgt = tl.load(out_ptr + 1)
-            tl.store(out_ptr + 3, total_out / total_wgt)
-    # sum
+    # mean / sum: each program stores its partial (loss, weight) pair and a
+    # second kernel reduces them.  spine-triton rejects a scalar tt.atomic_rmw
+    # ("operand #0 must be ptr or ranked tensor of ptr values"), so the old
+    # one-pass atomic accumulator could not compile at all on this backend.
     else:
         total_out = tl.sum(out)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")
+        if reduction == 1:
+            total_wgt = tl.sum(wgt_tgt)
+        else:
+            total_wgt = 0.0
+        tl.store(mid_ptr + pid_nd * 2, total_out)
+        tl.store(mid_ptr + pid_nd * 2 + 1, total_wgt)
 
 
 @libentry()
@@ -253,6 +247,34 @@ def nll_loss2d_backward_kernel(
 #   - sum: ℓ(x, y) = Σ(l_n)
 
 
+@libentry()
+@triton.jit
+def nll_loss_reduce_kernel(mid, out, n_mid, reduction: tl.constexpr, BLOCK_MID: tl.constexpr):
+    offsets = tl.arange(0, BLOCK_MID)
+    mask = offsets < n_mid
+    vals = tl.load(mid + offsets * 2, mask=mask, other=0).to(tl.float32)
+    wgts = tl.load(mid + offsets * 2 + 1, mask=mask, other=0).to(tl.float32)
+    total_out = tl.sum(vals)
+    total_wgt = tl.sum(wgts)
+    tl.store(out, total_out)
+    if reduction == 1:
+        tl.store(out + 1, total_wgt)
+        tl.store(out + 3, total_out / total_wgt)
+
+
+def _reduce_partials(mid, out, n_mid, reduction):
+    """Second pass of the nll_loss reduction: fold the per-program partials.
+
+    tl.sum with a reduce extent below 32 is lowered to NaN by the spine
+    backend (same floor as ops/sum.py and ops/mse_loss.py), so the block is
+    padded up to 32.
+    """
+    block_mid = triton.next_power_of_2(max(int(n_mid), 1))
+    if block_mid < 32:
+        block_mid = 32
+    nll_loss_reduce_kernel[(1,)](mid, out, n_mid, reduction, block_mid)
+
+
 # 1d & 2d tensor
 def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     logger.debug("GEMS NLL Loss FWD")
@@ -281,17 +303,22 @@ def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
         out = torch.zeros([], dtype=torch.float32, device=self.device)
 
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)
+    n_prog = triton.cdiv(N, 128)
+    mid = torch.empty((n_prog, 2), dtype=torch.float32, device=self.device)
     with torch_device_fn.device(self.device):
         nll_loss_forward_kernel[grid](
             self,
             target,
             weight,
             out,
+            mid,
             ignore_index,
             N,
             C,
             reduction,
         )
+        if reduction != 0:
+            _reduce_partials(mid, out, n_prog, reduction)
 
     # redution: 0-None, 1-mean, 2-sum
     if reduction == 0:
@@ -371,10 +398,14 @@ def nll_loss2d_forward(self, target, weight=None, reduction=1, ignore_index=-100
         out = torch.zeros([], dtype=torch.float32, device=self.device)
 
     grid = lambda meta: (triton.cdiv(N * D, meta["BLOCK_ND"]),)
+    n_prog = triton.cdiv(N * D, 128)
+    mid = torch.empty((n_prog, 2), dtype=torch.float32, device=self.device)
     with torch_device_fn.device(self.device):
         nll_loss2d_forward_kernel[grid](
-            self, target, weight, out, ignore_index, N, C, D, reduction
+            self, target, weight, out, mid, ignore_index, N, C, D, reduction
         )
+        if reduction != 0:
+            _reduce_partials(mid, out, n_prog, reduction)
 
     # redution: 0-None, 1-mean, 2-sum
     if reduction == 0:
