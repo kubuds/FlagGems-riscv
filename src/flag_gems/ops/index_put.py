@@ -375,6 +375,10 @@ def index_put_(inp, indices, values, accumulate=False):
         # direct broadcast
         values = values.broadcast_to(target_shape)
 
+    from flag_gems.ops.scatter_accum import index_put_accum_fast
+
+    if index_put_accum_fast(inp_view, tensors, values, accumulate):
+        return inp
     _index_put_func(inp_view, tensors, values, accumulate)
 
     return inp
@@ -428,5 +432,9 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
         values = values.to(inp.device)
     values = torch.broadcast_to(values, target_shape)
 
+    from flag_gems.ops.scatter_accum import index_put_accum_fast
+
+    if index_put_accum_fast(inp, tensor_indices, values, accumulate):
+        return inp
     _index_put_func(inp, tensor_indices, values, accumulate)
     return inp
