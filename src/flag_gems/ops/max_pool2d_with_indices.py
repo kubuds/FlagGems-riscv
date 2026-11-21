@@ -237,8 +237,17 @@ def _parse_pool_params(kernel_size, stride, padding, dilation):
             return default
         if isinstance(param, int):
             return param, param
-        if isinstance(param, (list, tuple)) and len(param) == 2:
-            return param
+        if isinstance(param, (list, tuple)):
+            # aten spells "not specified" as an empty list: aten::max_pool2d
+            # passes stride=[] for F.max_pool2d(x, k) / nn.MaxPool2d(k), which
+            # means "stride = kernel_size". Treat [] like None instead of
+            # raising, and keep the 2-element form.
+            if len(param) == 0:
+                if default is None:
+                    raise ValueError(f"Invalid {name}: {param}")
+                return default
+            if len(param) == 2:
+                return param
         raise ValueError(f"Invalid {name}: {param}")
 
     kernel_h, kernel_w = _parse_param(kernel_size, "kernel_size")
