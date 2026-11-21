@@ -322,6 +322,17 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                     N,
                     K,
                 )
+            elif N < 32:
+                # spine lowers tl.sum with a reduce extent below 32 to NaN
+                # (same floor as ops/sum.py's flat path, ops/mse_loss.py and
+                # ops/nllloss.py).  sum_dim_kernel_inner takes TILE_N from the
+                # softmax_inner heuristic, i.e. next_power_of_2(N), so a
+                # last-dim reduction of 2..31 elements came back all-NaN
+                # (torch.sum(x, 1) on a (64, 9) tensor, label_smoothing in
+                # cross_entropy, ...).  The tiled kernel below always reduces
+                # BLOCK_N=1024 lanes, so route small N through it.
+                grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
+                sum_dim_kernel[grid](inp, out, M, N)
             else:
                 grid = (M, 1, 1)
                 sum_dim_kernel_inner[grid](
