@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
@@ -326,6 +327,81 @@ def batch_norm_backward_kernel(
             )
 
 
+def batch_norm_composed(
+    input_3d: Tensor,
+    batch_dim: int,
+    feat_dim: int,
+    spatial_dim: int,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    has_running: bool = False,
+    momentum=0.1,
+    eps=1e-05,
+    training: bool = True,
+):
+    """Batch normalization from reductions and pointwise ops.
+
+    The fused kernel's training branch keeps three ``BLOCK_M x BLOCK_N`` tiles
+    (mean/var/cnt) loop-carried; spine-opt cannot bufferize that ``scf.for``
+    ("cannot avoid RaW conflict"), so every training call failed to compile
+    there.  Reductions and pointwise ops have no such limitation.
+
+    The fused kernel also branches on ``if weight_pointer:`` while tracing; on
+    this backend an inference call for a ``spatial_dim == 1`` shape that
+    follows a training call for the same shape takes the weight-free branch
+    (output becomes ``x + bias``: the affine weight is silently dropped).
+    Normalizing here keeps both modes on one implementation.
+
+    ``input_3d`` is the ``(batch, feature, spatial)`` view; ``has_running``
+    says whether ``running_mean``/``running_var`` are real buffers that must
+    be updated in place (``None`` inputs are replaced by a dummy upstream).
+    Returns ``(output_3d, save_mean, save_invstd)``; the two saved tensors are
+    empty in inference mode, matching aten.
+    """
+    acc = (
+        torch.float32
+        if input_3d.dtype in (torch.float16, torch.bfloat16)
+        else input_3d.dtype
+    )
+    n = batch_dim * spatial_dim
+    if training:
+        flat = input_3d.transpose(0, 1).contiguous().reshape(feat_dim, n).to(acc)
+        s1 = flat.sum(dim=1)
+        s2 = (flat * flat).sum(dim=1)
+        mean32 = s1 / n
+        var32 = (s2 / n - mean32 * mean32).clamp_min(0.0)
+        inv32 = torch.rsqrt(var32 + eps)
+        if has_running:
+            mom = 0.0 if momentum is None else momentum
+            unbiased = var32 * (n / (n - 1)) if n > 1 else var32
+            running_mean.copy_(
+                ((1 - mom) * running_mean.to(acc) + mom * mean32).to(running_mean.dtype)
+            )
+            running_var.copy_(
+                ((1 - mom) * running_var.to(acc) + mom * unbiased).to(running_var.dtype)
+            )
+        save_mean = mean32.to(input_3d.dtype)
+        save_invstd = inv32.to(input_3d.dtype)
+    else:
+        if not has_running:
+            raise RuntimeError(
+                "batch_norm(training=False) requires running_mean and running_var"
+            )
+        mean32 = running_mean.to(acc)
+        inv32 = torch.rsqrt(running_var.to(acc) + eps)
+        save_mean = torch.empty(0, dtype=input_3d.dtype, device=input_3d.device)
+        save_invstd = torch.empty(0, dtype=input_3d.dtype, device=input_3d.device)
+
+    output = (input_3d.to(acc) - mean32[None, :, None]) * inv32[None, :, None]
+    if weight is not None:
+        output = output * weight.to(acc)[None, :, None]
+    if bias is not None:
+        output = output + bias.to(acc)[None, :, None]
+    return output.to(input_3d.dtype), save_mean, save_invstd
+
+
 def batch_norm(
     input: Tensor,
     weight=None,
@@ -341,13 +417,32 @@ def batch_norm(
     input_3d = make_3d_for_bn(input)
 
     batch_dim, feat_dim, spatial_dim = input_3d.shape
+
+    has_running = running_mean is not None and running_var is not None
+    running_mean = input if running_mean is None else running_mean
+    running_var = input if running_var is None else running_var
+
+    if os.environ.get("FLAGGEMS_SPACEMIT_BN_COMPOSED", "1") != "0":
+        output, mean, inv_std = batch_norm_composed(
+            input_3d,
+            batch_dim,
+            feat_dim,
+            spatial_dim,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            has_running,
+            momentum,
+            eps,
+            training,
+        )
+        return output.reshape(input.shape), mean, inv_std
+
     output = torch.empty_like(input_3d)
 
     mean = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
     inv_std = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
-
-    running_mean = input if running_mean is None else running_mean
-    running_var = input if running_var is None else running_var
 
     # Launches 1D grid where each program operates over one feature.
     with torch_device_fn.device(input.device):

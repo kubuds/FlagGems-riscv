@@ -23,6 +23,7 @@ import triton.language as tl
 from torch import Tensor
 
 from flag_gems import runtime
+from flag_gems.ops.batch_norm import batch_norm_composed
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -213,49 +214,37 @@ def batch_norm_impl_index(
     input_3d = make_3d_for_bn(input)
 
     batch_dim, feat_dim, spatial_dim = input_3d.shape
-    output = torch.empty_like(input_3d)
 
-    mean = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
-    inv_std = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
-
+    has_running = running_mean is not None and running_var is not None
     running_mean = input if running_mean is None else running_mean
     running_var = input if running_var is None else running_var
 
-    if training and os.environ.get("FLAGGEMS_SPACEMIT_BN_COMPOSED", "1") != "0":
-        # wave121: the fused kernel's sequential Welford loop (four loop-carried
-        # 32x32 tiles) is not bufferizable on spine-opt -- "scf.for ... cannot
-        # avoid RaW conflict" -- so every training-mode BatchNorm call failed to
-        # compile.  Batch statistics from sum kernels plus pointwise ops.
-        n = batch_dim * spatial_dim
-        flat = (
-            input_3d.transpose(0, 1).contiguous().reshape(feat_dim, n).to(torch.float32)
+    if os.environ.get("FLAGGEMS_SPACEMIT_BN_COMPOSED", "1") != "0":
+        # wave121/wave127: the fused kernel's sequential Welford loop (four
+        # loop-carried 32x32 tiles) is not bufferizable on spine-opt -- "scf.for
+        # ... cannot avoid RaW conflict" -- so every training-mode BatchNorm call
+        # failed to compile; its inference branch also drops the affine weight
+        # for spatial_dim==1 shapes after a training call.  Sum kernels plus
+        # pointwise ops instead, for both modes.
+        output, mean, save_var = batch_norm_composed(
+            input_3d,
+            batch_dim,
+            feat_dim,
+            spatial_dim,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            has_running,
+            momentum,
+            eps,
+            training,
         )
-        s1 = flat.sum(dim=1)
-        s2 = (flat * flat).sum(dim=1)
-        mean32 = s1 / n
-        var32 = (s2 / n - mean32 * mean32).clamp_min(0.0)
-        mean = mean32.to(input.dtype)
-        inv_std = torch.rsqrt(var32 + eps).to(input.dtype)
-        output = (input_3d - mean[None, :, None]) * inv_std[None, :, None]
-        if weight is not None:
-            output = output * weight[None, :, None]
-        if bias is not None:
-            output = output + bias[None, :, None]
-        output = output.to(input_3d.dtype)
-        if running_mean is not input:
-            mom = 0.0 if momentum is None else momentum
-            unbiased = var32 * (n / (n - 1)) if n > 1 else var32
-            running_mean.copy_(
-                ((1 - mom) * running_mean.to(torch.float32) + mom * mean32).to(
-                    running_mean.dtype
-                )
-            )
-            running_var.copy_(
-                ((1 - mom) * running_var.to(torch.float32) + mom * unbiased).to(
-                    running_var.dtype
-                )
-            )
     else:
+        output = torch.empty_like(input_3d)
+        mean = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
+        inv_std = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
+
         # Launches 1D grid where each program operates over one feature.
         with torch_device_fn.device(input.device):
             batch_norm_forward_kernel[(feat_dim,)](
@@ -276,8 +265,8 @@ def batch_norm_impl_index(
                 is_train=training,
             )
 
-    # PyTorch's save_var is in fact inv_std = 1/sqrt(var + eps), not the variance.
-    save_var = inv_std
+        # PyTorch's save_var is in fact inv_std = 1/sqrt(var + eps), not the variance.
+        save_var = inv_std
 
     reserve = torch.empty((0,), dtype=torch.uint8, device=input.device)
     impl_index = 0
