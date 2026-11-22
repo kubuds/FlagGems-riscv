@@ -366,8 +366,14 @@ def _conv2d_weight_grad_unfold(
     """
     n = input.shape[0]
     length = out_grad.shape[2] * out_grad.shape[3]
+    # wave123: f16/bf16 wgrad accumulates in f32.  With a f16 accumulator the
+    # per-sample bmm outputs (~10 in magnitude) are added at f16 ulp and the
+    # result misses the f64 truth by up to 3.7e-4 relative (73/1024 elements
+    # outside the test tolerance at N32 C8 8x8 OC32 k2); f32 accumulation
+    # brings that to 0 and the matmul inputs stay f16.
+    acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
     out = torch.zeros(
-        groups * out_c, weight_c * kh * kw, dtype=dtype, device=input.device
+        groups * out_c, weight_c * kh * kw, dtype=acc_dtype, device=input.device
     )
     for g in range(groups):
         acc = out[g * out_c:(g + 1) * out_c]
@@ -381,14 +387,14 @@ def _conv2d_weight_grad_unfold(
         go = out_grad[:, g * out_c:(g + 1) * out_c].reshape(n, out_c, length)
         try:
             batched = torch.bmm(
-                go.to(dtype), cols.to(dtype).transpose(1, 2)
+                go.to(acc_dtype), cols.to(acc_dtype).transpose(1, 2)
             ).sum(dim=0)
         except Exception:
             for i in range(n):
-                acc += torch.mm(go[i].to(dtype), cols[i].to(dtype).t())
+                acc += torch.mm(go[i].to(acc_dtype), cols[i].to(acc_dtype).t())
         else:
             acc += batched
-    return out.reshape(groups * out_c, weight_c, kh, kw)
+    return out.reshape(groups * out_c, weight_c, kh, kw).to(dtype)
 
 
 def _conv2d_input_grad_fold(
@@ -890,9 +896,12 @@ class Conv2d(torch.autograd.Function):
         if bias is not None:
             # wave122: one reduction over (N, L) instead of (N, H, W); bitwise
             # identical and 1.4x faster (11.8 -> 8.1 ms at N8 C64 32x32).
-            bias_grad = out_grad.reshape(
-                out_grad.shape[0], out_grad.shape[1], -1
-            ).sum(dim=(0, 2))
+            # wave123: f16/bf16 bias gradients accumulate in f32 too; the f16
+            # reduction is 3e-4 off relative to f64 (f32: 1e-7).
+            bg_in = out_grad.reshape(out_grad.shape[0], out_grad.shape[1], -1)
+            if bg_in.dtype in (torch.float16, torch.bfloat16):
+                bg_in = bg_in.float()
+            bias_grad = bg_in.sum(dim=(0, 2)).to(out_grad.dtype)
         else:
             bias_grad = None
         return (
