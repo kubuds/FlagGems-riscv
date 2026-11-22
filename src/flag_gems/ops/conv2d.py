@@ -354,11 +354,15 @@ def conv2d_backward_kernel_weight(
 def _conv2d_weight_grad_unfold(
     input, out_grad, out_c, weight_c, kh, kw, stride, padding, dilation, groups, dtype
 ):
-    """Weight gradient as im2col + mm (one matmul per sample and group).
+    """Weight gradient as im2col + mm (one matmul per group, batched over N).
 
     wgrad[oc, ci, kh, kw] = sum_{oh, ow} out_grad[oc, oh, ow] * patches[ci*kh*kw, oh*ow]
     with patches = unfold(input).  Same algebra as conv2d_backward_kernel_weight,
     but without the tl.dot loop that spine-opt cannot bufferize.
+
+    wave122: one unfold for the whole batch and one bmm per group instead of
+    one mm per (sample, group); bmm falls back to the per-sample loop if the
+    backend rejects the shape.
     """
     n = input.shape[0]
     length = out_grad.shape[2] * out_grad.shape[3]
@@ -367,17 +371,78 @@ def _conv2d_weight_grad_unfold(
     )
     for g in range(groups):
         acc = out[g * out_c:(g + 1) * out_c]
-        for i in range(n):
-            cols = torch.nn.functional.unfold(
-                input[i:i + 1, g * weight_c:(g + 1) * weight_c].contiguous(),
-                kernel_size=(kh, kw),
-                dilation=dilation,
-                padding=padding,
-                stride=stride,
-            )[0]
-            go = out_grad[i, g * out_c:(g + 1) * out_c].reshape(out_c, length)
-            acc += torch.mm(go.to(dtype), cols.to(dtype).t())
+        cols = torch.nn.functional.unfold(
+            input[:, g * weight_c:(g + 1) * weight_c].contiguous(),
+            kernel_size=(kh, kw),
+            dilation=dilation,
+            padding=padding,
+            stride=stride,
+        )
+        go = out_grad[:, g * out_c:(g + 1) * out_c].reshape(n, out_c, length)
+        try:
+            batched = torch.bmm(
+                go.to(dtype), cols.to(dtype).transpose(1, 2)
+            ).sum(dim=0)
+        except Exception:
+            for i in range(n):
+                acc += torch.mm(go[i].to(dtype), cols[i].to(dtype).t())
+        else:
+            acc += batched
     return out.reshape(groups * out_c, weight_c, kh, kw)
+
+
+def _conv2d_input_grad_fold(
+    out_grad,
+    weight,
+    in_n,
+    in_c,
+    in_h,
+    in_w,
+    oh,
+    ow,
+    kh,
+    kw,
+    stride,
+    padding,
+    dilation,
+    groups,
+    out_dtype,
+):
+    """Input gradient as mm + col2im (one matmul per sample and group).
+
+    dX_cols[n, g] = W_g^T @ dY[n, g], then dX = col2im(dX_cols).
+
+    Same algebra as the transposed convolution the legacy path calls, but the
+    matmul does the channel reduction directly: no flipped/transposed weight,
+    no stride-dilated gradient buffer, and no Python loop over OH*OW when
+    stride > 1.  FLAGGEMS_SPACEMIT_CONV_DX_FOLD=0 restores the legacy path.
+    """
+    sh, sw = stride
+    ph, pw = padding
+    dh, dw = dilation
+    og = out_grad.shape[1] // groups
+    length = oh * ow
+    kk = in_c * kh * kw
+    acc_dtype = (
+        torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+    )
+    w2 = weight.reshape(groups, og, kk).to(acc_dtype)
+    cols = torch.empty(
+        in_n, groups * kk, length, dtype=acc_dtype, device=out_grad.device
+    )
+    for n in range(in_n):
+        for g in range(groups):
+            dy = out_grad[n, g * og:(g + 1) * og].reshape(og, length).to(acc_dtype)
+            cols[n, g * kk:(g + 1) * kk] = torch.mm(w2[g].transpose(0, 1), dy)
+    dx = torch.nn.functional.fold(
+        cols,
+        (in_h, in_w),
+        (kh, kw),
+        dilation=(dh, dw),
+        padding=(ph, pw),
+        stride=(sh, sw),
+    )
+    return dx.to(out_dtype)
 
 
 class Conv2d(torch.autograd.Function):
@@ -604,113 +669,164 @@ class Conv2d(torch.autograd.Function):
         dilation_height, dilation_width = ctx.dilation
         padding_height, padding_width = ctx.padding
 
-        revert_padding_height = dilation_height * (weight_height - 1) - padding_height
-        revert_padding_width = dilation_width * (weight_width - 1) - padding_width
-        revert_weight = weight.clone()
-        revert_weight = torch.flip(revert_weight, dims=[2, 3]).contiguous()
+        # wave122: input gradient as mm + col2im.  The legacy path flips and
+        # transposes the weight and runs a full conv2d over a stride-dilated
+        # gradient buffer (with a Python loop over OH*OW when stride > 1);
+        # it is 17-56x slower than one matmul per sample plus a fold.
+        # FLAGGEMS_SPACEMIT_CONV_DX_FOLD=0 restores it.
+        fold_elems = (
+            in_n
+            * groups
+            * weight_c
+            * weight_height
+            * weight_width
+            * out_height
+            * out_width
+        )
+        use_fold = os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FOLD", "1") != "0"
+        if use_fold and fold_elems > (64 << 20):
+            # keep the im2col buffer under ~256 MB; fall back to the kernel
+            use_fold = False
 
-        if groups != 1:
-            revert_weight = revert_weight.reshape(
-                groups, out_c, weight_c, weight_height, weight_width
+        if use_fold:
+            input_back = _conv2d_input_grad_fold(
+                out_grad,
+                weight,
+                in_n,
+                weight_c,
+                input_height,
+                input_width,
+                out_height,
+                out_width,
+                weight_height,
+                weight_width,
+                (stride_height, stride_width),
+                (padding_height, padding_width),
+                (dilation_height, dilation_width),
+                groups,
+                input.dtype,
             )
-            revert_weight = revert_weight.transpose(1, 2)
-            revert_weight = revert_weight.reshape(
-                groups * weight_c, out_c, weight_height, weight_width
-            ).contiguous()
         else:
-            revert_weight = revert_weight.transpose(0, 1).contiguous()
-
-        new_out_height = out_grad.shape[2] + (stride_height - 1) * (
-            out_grad.shape[2] - 1
-        )
-        new_out_width = out_grad.shape[3] + (stride_width - 1) * (out_grad.shape[3] - 1)
-
-        new_out = torch.zeros(
-            out_grad.shape[0],
-            out_grad.shape[1],
-            new_out_height,
-            new_out_width,
-            device=device,
-            dtype=out_grad.dtype,
-        )
-
-        # copy out_grad to new_out
-        if stride_height > 1 or stride_width > 1:
-            for i in range(out_grad.shape[2]):
-                for j in range(out_grad.shape[3]):
-                    new_out[:, :, i * (stride_height), j * (stride_width)] = out_grad[
-                        :, :, i, j
-                    ]
-        else:
-            new_out = out_grad
-
-        input_back = torch.zeros(
-            in_n,
-            weight_c * groups,
-            input_height,
-            input_width,
-            dtype=torch.float32,
-            device=device,
-        )
-
-        grid = lambda META: (
-            triton.cdiv(
-                out_grad.shape[0] * input_height * input_width, META["BLOCK_NI_HO_WO"]
-            ),
-            triton.cdiv(int(weight_c), META["BLOCK_CO"]),
-            groups,
-        )
-        bias_zero = torch.zeros(groups * weight_c, device=device, dtype=out_grad.dtype)
-
-        # Backward path: out_c is passed as kernel's weight_c (constexpr K dim).
-        # When out_c < 16, AABS shrinks BLOCK_CI below 16, violating tl.dot K>=16.
-        # Pad revert_weight (dim=1) and new_out (channel dim) so the K dim >= 16.
-        _MIN_DOT_K = 16
-        bwd_weight_c = out_c  # This becomes the kernel's weight_c constexpr
-        if bwd_weight_c < _MIN_DOT_K:
-            pad_c = _MIN_DOT_K - bwd_weight_c
-            # Pad revert_weight on dim=1 (the out_c/group dimension)
-            # revert_weight shape: [groups*weight_c, out_c, kH, kW]
-            revert_weight = torch.nn.functional.pad(
-                revert_weight, (0, 0, 0, 0, 0, pad_c)
+            revert_padding_height = (
+                dilation_height * (weight_height - 1) - padding_height
             )
-            # Pad new_out on channel dim (dim=1).
-            # new_out shape: [N, groups*out_c, H, W]
-            # Each group has out_c channels, need to pad each group to _MIN_DOT_K.
-            if groups == 1:
-                new_out = torch.nn.functional.pad(new_out, (0, 0, 0, 0, 0, pad_c))
+            revert_padding_width = dilation_width * (weight_width - 1) - padding_width
+            revert_weight = weight.clone()
+            revert_weight = torch.flip(revert_weight, dims=[2, 3]).contiguous()
+
+            if groups != 1:
+                revert_weight = revert_weight.reshape(
+                    groups, out_c, weight_c, weight_height, weight_width
+                )
+                revert_weight = revert_weight.transpose(1, 2)
+                revert_weight = revert_weight.reshape(
+                    groups * weight_c, out_c, weight_height, weight_width
+                ).contiguous()
             else:
-                N_bwd, C_bwd, H_bwd, W_bwd = new_out.shape
-                new_out = new_out.reshape(N_bwd, groups, out_c, H_bwd, W_bwd)
-                new_out = torch.nn.functional.pad(new_out, (0, 0, 0, 0, 0, pad_c))
-                new_out = new_out.reshape(N_bwd, groups * (out_c + pad_c), H_bwd, W_bwd)
-            bwd_weight_c = bwd_weight_c + pad_c
+                revert_weight = revert_weight.transpose(0, 1).contiguous()
 
-        conv2d_forward_kernel[grid](
-            new_out,
-            revert_weight,
-            input_back,
-            bias_zero,
-            out_grad.shape[0],
-            new_out_height,
-            new_out_width,
-            groups * weight_c,
-            input_height,
-            input_width,
-            *new_out.stride(),
-            *revert_weight.stride(),
-            *input_back.stride(),
-            bwd_weight_c,
-            weight_height,
-            weight_width,
-            1,
-            1,
-            revert_padding_height,
-            revert_padding_width,
-            dilation_height,
-            dilation_width,
-            groups=groups,
-        )
+            new_out_height = out_grad.shape[2] + (stride_height - 1) * (
+                out_grad.shape[2] - 1
+            )
+            new_out_width = out_grad.shape[3] + (stride_width - 1) * (
+                out_grad.shape[3] - 1
+            )
+
+            new_out = torch.zeros(
+                out_grad.shape[0],
+                out_grad.shape[1],
+                new_out_height,
+                new_out_width,
+                device=device,
+                dtype=out_grad.dtype,
+            )
+
+            # copy out_grad to new_out
+            if stride_height > 1 or stride_width > 1:
+                for i in range(out_grad.shape[2]):
+                    for j in range(out_grad.shape[3]):
+                        new_out[:, :, i * (stride_height), j * (stride_width)] = (
+                            out_grad[:, :, i, j]
+                        )
+            else:
+                new_out = out_grad
+
+            input_back = torch.zeros(
+                in_n,
+                weight_c * groups,
+                input_height,
+                input_width,
+                dtype=torch.float32,
+                device=device,
+            )
+
+            grid = lambda META: (
+                triton.cdiv(
+                    out_grad.shape[0] * input_height * input_width,
+                    META["BLOCK_NI_HO_WO"],
+                ),
+                triton.cdiv(int(weight_c), META["BLOCK_CO"]),
+                groups,
+            )
+            bias_zero = torch.zeros(
+                groups * weight_c, device=device, dtype=out_grad.dtype
+            )
+
+            # Backward path: out_c is passed as kernel's weight_c (constexpr K dim).
+            # When out_c < 16, AABS shrinks BLOCK_CI below 16, violating tl.dot K>=16.
+            # Pad revert_weight (dim=1) and new_out (channel dim) so the K dim >= 16.
+            _MIN_DOT_K = 16
+            bwd_weight_c = out_c  # This becomes the kernel's weight_c constexpr
+            if bwd_weight_c < _MIN_DOT_K:
+                pad_c = _MIN_DOT_K - bwd_weight_c
+                # Pad revert_weight on dim=1 (the out_c/group dimension)
+                # revert_weight shape: [groups*weight_c, out_c, kH, kW]
+                revert_weight = torch.nn.functional.pad(
+                    revert_weight, (0, 0, 0, 0, 0, pad_c)
+                )
+                # Pad new_out on channel dim (dim=1).
+                # new_out shape: [N, groups*out_c, H, W]
+                # Each group has out_c channels, need to pad each group to _MIN_DOT_K.
+                if groups == 1:
+                    new_out = torch.nn.functional.pad(
+                        new_out, (0, 0, 0, 0, 0, pad_c)
+                    )
+                else:
+                    N_bwd, C_bwd, H_bwd, W_bwd = new_out.shape
+                    new_out = new_out.reshape(N_bwd, groups, out_c, H_bwd, W_bwd)
+                    new_out = torch.nn.functional.pad(
+                        new_out, (0, 0, 0, 0, 0, pad_c)
+                    )
+                    new_out = new_out.reshape(
+                        N_bwd, groups * (out_c + pad_c), H_bwd, W_bwd
+                    )
+                bwd_weight_c = bwd_weight_c + pad_c
+
+            conv2d_forward_kernel[grid](
+                new_out,
+                revert_weight,
+                input_back,
+                bias_zero,
+                out_grad.shape[0],
+                new_out_height,
+                new_out_width,
+                groups * weight_c,
+                input_height,
+                input_width,
+                *new_out.stride(),
+                *revert_weight.stride(),
+                *input_back.stride(),
+                bwd_weight_c,
+                weight_height,
+                weight_width,
+                1,
+                1,
+                revert_padding_height,
+                revert_padding_width,
+                dilation_height,
+                dilation_width,
+                groups=groups,
+            )
 
         weight_back = torch.zeros(
             out_c * groups,
