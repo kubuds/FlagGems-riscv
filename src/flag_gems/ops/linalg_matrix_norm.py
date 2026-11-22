@@ -12,6 +12,10 @@ from flag_gems.ops.max import max as gems_max
 from flag_gems.ops.min import min as gems_min
 from flag_gems.ops.sqrt import sqrt as gems_sqrt
 from flag_gems.ops.sum import sum_dim
+from flag_gems.ops.svdvals_gram import (
+    svdvals_gram_lapack,
+    use_gram_lapack_svdvals,
+)
 from flag_gems.ops.vector_norm import vector_norm
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
@@ -807,7 +811,12 @@ def _nuc_norm(A, dim, keepdim=False, dtype=None):
 
     *batch_dims, M, N = A_perm.shape
     s = _svdvals_for_norm(A_perm)  # (..., K)
-    result = sum_dim(s, dim=(-1,), keepdim=False)
+    if s.dtype == torch.float64 and use_gram_lapack_svdvals():
+        # fp64 tl.sum does not lower on spine; k values, sum on host.
+        result = torch.from_numpy(s.detach().cpu().double().numpy().sum(axis=-1))
+        result = result.to(s.device)
+    else:
+        result = sum_dim(s, dim=(-1,), keepdim=False)
 
     if keepdim:
         d0_sorted, d1_sorted = sorted([d0, d1])
@@ -1227,7 +1236,9 @@ def _svdvals_for_norm(A):
     if k == 1:
         flat = A.reshape(batch, M * N)
         s = torch.empty(batch, 1, dtype=torch.float32, device=A.device)
-        blk_n = triton.next_power_of_2(min(M * N, 512))
+        # spine lowers reduce extents < 32 to NaN (same floor as BLOCK_SIZE /
+        # BLOCK_MID in norm.py); a 32-lane floor is free on CUDA too.
+        blk_n = max(32, triton.next_power_of_2(min(M * N, 512)))
         # A is fp32/fp64 here (fp16/bf16 upcast above), so this always uses
         # fp64 accumulation on the generic path.
         _fro_kernel[(batch,)](
@@ -1247,6 +1258,12 @@ def _svdvals_for_norm(A):
     # --- rank-2 closed form ------------------------------------------------
     if k == 2 and rows <= _RANK2_BLOCK_R_MAX:
         return _svdvals_rank2(A).to(in_dtype)
+
+    # --- spine: Gram bmm on device + host LAPACK eigensolve --------------
+    # The Triton path below needs fp64 reductions, tl.debug_barrier and
+    # tl.atomic_add; the spine backend lowers none of them.
+    if use_gram_lapack_svdvals():
+        return svdvals_gram_lapack(A).to(in_dtype)
 
     # --- gesvd: all k≥3 through _svdvals_gram_tridiag (Gram → Householder
     # tridiagonalization → Sturm bisection; ~30x faster than QR+Jacobi) --

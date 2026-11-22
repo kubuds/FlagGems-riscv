@@ -56,6 +56,27 @@ from .sum_fast import (
 logger = logging.getLogger(__name__)
 
 
+def _host_fp64_sum(inp, dim=None, keepdim=False, dtype=None):
+    """fp64 reductions on the host.
+
+    spine-opt does not lower ``tl.sum`` over fp64 (the reduce collapses
+    to a compile error), so torch.sum / torch.linalg.matrix_norm(ord="nuc")
+    on an fp64 tensor died in the kernel compiler.  fp64 only shows up in
+    this campaign as small norm accumulators, so the numpy round trip is
+    the right trade.
+    """
+    import numpy as np
+
+    a = inp.detach().cpu().double().numpy()
+    if dim is None:
+        res = np.asarray(a.sum())
+    else:
+        axes = tuple(dim) if isinstance(dim, (list, tuple)) else (dim,)
+        res = a.sum(axis=axes, keepdims=keepdim)
+    out = torch.from_numpy(np.ascontiguousarray(res)).to(inp.device)
+    return out.to(inp.dtype if dtype is None else dtype)
+
+
 # torch.sum promotes every integer dtype (bool included) to int64. The
 # spine-triton reduce lowering uses an f32 accumulator, so tl.sum over int64
 # aborts the compiler and the generic bool route (bool -> int64) with it.
@@ -171,6 +192,8 @@ def _dim0_fast_target(inp, dim, keepdim):
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_SPACEMIT SUM (fast override)")
+    if inp.dtype == torch.float64:
+        return _host_fp64_sum(inp, dtype=dtype)
     if inp.dtype in _INT_DTYPES:
         return _int_sum(inp, dtype=dtype)
     if _flat_fast_ok(inp, dtype):
@@ -184,6 +207,11 @@ def sum(inp, *, dtype=None):
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_SPACEMIT SUM_OUT (fast override)")
+    if inp.dtype == torch.float64:
+        res = _host_fp64_sum(inp, dtype=dtype)
+        out.resize_(res.shape)
+        out.copy_(res)
+        return out
     if inp.dtype in _INT_DTYPES:
         res = _int_sum(inp, dtype=dtype if dtype is not None else out.dtype)
         out.resize_(res.shape)
@@ -205,6 +233,8 @@ def sum_out(inp, *, dtype=None, out):
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_SPACEMIT SUM_DIM (fast override)")
+    if inp.dtype == torch.float64:
+        return _host_fp64_sum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
     if inp.dtype in _INT_DTYPES:
         return _int_sum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
     if _fast_dtype_ok(inp, dtype):
@@ -228,6 +258,11 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
     logger.debug("GEMS_SPACEMIT SUM_DIM_OUT (fast override)")
+    if inp.dtype == torch.float64:
+        res = _host_fp64_sum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
+        out.resize_(res.shape)
+        out.copy_(res)
+        return out
     if inp.dtype in _INT_DTYPES:
         res = _int_sum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
         out.resize_(res.shape)

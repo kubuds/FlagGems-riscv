@@ -19,6 +19,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.svdvals_gram import (
+    svdvals_gram_lapack,
+    use_gram_lapack_svdvals,
+)
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 
@@ -3475,6 +3479,12 @@ def svd(input, some=True, compute_uv=True):
         return SVDResult(*_low_precision_svd_via_float32(input, some, compute_uv))
     if _is_float32_cuda_matrix(input) and 0 in input.shape[-2:]:
         return SVDResult(*_empty_svd_result(input, some, compute_uv))
+    if use_gram_lapack_svdvals() and not compute_uv and 0 not in input.shape[-2:]:
+        # spine: fp64/barrier/atomic SVD kernels do not lower; the k x k
+        # Gram eigensolve runs on host LAPACK instead (see svdvals_gram).
+        return SVDResult(
+            *_compute_uv_false_result(input, svdvals_gram_lapack(input))
+        )
     if _can_use_singular_values_only(input, some, compute_uv):
         return SVDResult(*_compute_uv_false_result(input, _singular_values_only(input)))
     if (

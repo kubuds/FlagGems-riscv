@@ -19,8 +19,14 @@ import logging
 import torch
 
 from flag_gems.ops.svd import svd
+from flag_gems.ops.svdvals_gram import (
+    svdvals_gram_lapack,
+    use_gram_lapack_svdvals,
+)
 
 logger = logging.getLogger(__name__)
+
+_IN_NATIVE_FALLBACK = False
 
 
 def linalg_svdvals(A: torch.Tensor, driver: str = None) -> torch.Tensor:
@@ -37,6 +43,8 @@ def linalg_svdvals(A: torch.Tensor, driver: str = None) -> torch.Tensor:
         Singular values in descending order, shape (*, min(m, n)).
     """
     logger.debug("GEMS LINALG_SVDVALS")
+    if use_gram_lapack_svdvals() and A.dim() >= 2 and 0 not in A.shape[-2:]:
+        return svdvals_gram_lapack(A)
     # Only float32 is supported for SVD on CUDA
     assert A.dtype == torch.float32, f"Expected float32, got {A.dtype}"
     if not A.is_contiguous():
@@ -52,5 +60,20 @@ def linalg_svdvals(A: torch.Tensor, driver: str = None) -> torch.Tensor:
     except NotImplementedError:
         # Fall back to native torch. Use getattr to bypass flag_gems dispatch
         # (which would re-intercept torch.linalg.svdvals → recursion).
-        _default_fn = getattr(getattr(torch.ops, "aten"), "linalg_svdvals").default
-        return _default_fn(A, driver=driver)
+        # That bypass does not work when the override is registered on the
+        # aten CPU key itself (spine): guard so it fails loudly instead of
+        # recurring until RecursionError.
+        global _IN_NATIVE_FALLBACK
+        if _IN_NATIVE_FALLBACK:
+            raise RuntimeError(
+                "FlagGems linalg_svdvals: the native fallback re-entered the "
+                "flag_gems override (aten::linalg_svdvals is registered on "
+                f"this backend for dtype {A.dtype}); no native SVD kernel "
+                "is reachable here."
+            )
+        _IN_NATIVE_FALLBACK = True
+        try:
+            _default_fn = getattr(getattr(torch.ops, "aten"), "linalg_svdvals").default
+            return _default_fn(A, driver=driver)
+        finally:
+            _IN_NATIVE_FALLBACK = False
