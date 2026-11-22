@@ -22,6 +22,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
+from ._masked_host import masked_scatter_backward_host, use_host_masked_ops
+
 logger = logging.getLogger(__name__)
 
 
@@ -218,6 +220,9 @@ def masked_scatter_backward(grad_output, mask, sizes):
         numel *= int(s)
 
     N = mask.numel()
+
+    if use_host_masked_ops():
+        return masked_scatter_backward_host(grad_output, mask, sizes)
 
     # ---- custom multi-block path (N ≤ ~110K) ----
     if N <= _MAX_N_CUSTOM:

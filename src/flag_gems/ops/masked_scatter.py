@@ -22,6 +22,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable, libentry
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
+from ._masked_host import masked_scatter_host_, use_host_masked_ops
+
 logger = logging.getLogger(__name__)
 
 
@@ -211,6 +213,9 @@ def masked_scatter(inp, mask, source):
     if not source.is_contiguous():
         source = source.contiguous()
 
+    if use_host_masked_ops():
+        return masked_scatter_host_(out, mask, source)
+
     N = out.numel()
 
     masked_scatter_impl(out, mask, source, N)
@@ -231,6 +236,9 @@ def masked_scatter_(inp, mask, source):
 
     mask = mask if mask.is_contiguous() else mask.contiguous()
     source = source if source.is_contiguous() else source.contiguous()
+
+    if use_host_masked_ops():
+        return masked_scatter_host_(inp, mask, source)
 
     N = inp.numel()
     masked_scatter_impl(inp, mask, source, N)

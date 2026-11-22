@@ -23,6 +23,8 @@ from flag_gems.utils import broadcastable, libentry
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
+from ._masked_host import masked_select_host, use_host_masked_ops
+
 logger = logging.getLogger(__name__)
 
 
@@ -151,6 +153,9 @@ def masked_select(inp, mask):
         inp_shape, mask_shape
     ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
     inp, mask = torch.broadcast_tensors(inp, mask)
+
+    if use_host_masked_ops():
+        return masked_select_host(inp, mask)
 
     inp = inp.contiguous()
     mask = mask.contiguous()
