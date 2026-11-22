@@ -361,9 +361,12 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
             shape = [1] * x.ndim
             x = dim_compress(x, dim)
             M = x.numel()
-            BLOCK_SIZE = triton.next_power_of_2(math.ceil(math.sqrt(M)))
+            # spine-opt lowers two-stage reductions to NaN when the second
+            # stage's reduce extent is below 32 lanes, so both tiles are
+            # floored at 32 (small M used to give BLOCK_SIZE 4 / BLOCK_MID 2).
+            BLOCK_SIZE = max(32, triton.next_power_of_2(math.ceil(math.sqrt(M))))
             MID_SIZE = triton.cdiv(M, BLOCK_SIZE)
-            BLOCK_MID = triton.next_power_of_2(MID_SIZE)
+            BLOCK_MID = max(32, triton.next_power_of_2(MID_SIZE))
 
             mid = torch.empty([MID_SIZE], dtype=dtype, device=x.device)
             out = torch.empty(shape, dtype=dtype, device=x.device)

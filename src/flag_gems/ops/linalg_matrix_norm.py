@@ -1,6 +1,7 @@
 import logging
 import math
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -11,6 +12,8 @@ from flag_gems.ops.max import max as gems_max
 from flag_gems.ops.min import min as gems_min
 from flag_gems.ops.sqrt import sqrt as gems_sqrt
 from flag_gems.ops.sum import sum_dim
+from flag_gems.ops.vector_norm import vector_norm
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -99,7 +102,14 @@ def _use_fp64_acc(input_dtype):
     - f32/f64 → fp64 accumulator (this generic file only runs on fp64-capable
       backends; the per-vendor backend files apply their own fp64 policy)
     - bf16/f16 → fp32 accumulator (fp64 is overkill for half precision)
+
+    Devices that report fp64_enabled=False (e.g. spacemit) have no usable
+    tl.float64 lowering: the reduce op only accepts fp32 accumulators, so the
+    kernel fails to compile with 'arith.extf ... f64 -> f32'. Read the
+    capability bit per call and fall back to fp32 there.
     """
+    if not getattr(runtime_device, "support_fp64", True):
+        return False
     return input_dtype in (torch.float32, torch.float64)
 
 
@@ -112,6 +122,16 @@ def _acc_dtype(input_dtype):
     if _use_fp64_acc(input_dtype):
         return torch.float64
     return torch.float32
+
+
+def _tiled_fro_supported():
+    """Whether the tiled / fp64 Frobenius kernel paths can compile here.
+
+    spine-opt (spacemit) has no atomic lowering and its reduce op rejects
+    fp64 accumulators, so both paths fail at compile time. Callers fall back
+    to the two-stage vector norm there.
+    """
+    return getattr(runtime_device, "vendor_name", "") != "spacemit"
 
 
 def _svd_shape(A):
@@ -338,6 +358,17 @@ def _fro_norm(A, dim, keepdim, dtype):
 
     # Simple 2D case -- same kernel path as C++ fro_norm.
     if A.ndim == 2 and d0 == 0 and d1 == 1:
+        if not _tiled_fro_supported():
+            # spine-opt has no atomic lowering and no fp64 accumulation: the
+            # tiled path cannot compile and the 1D path's fp64 accumulator is
+            # rejected. Frobenius == L2 of the flattened matrix, so reuse the
+            # (fixed) two-stage vector norm instead.
+            result = vector_norm(A.reshape(-1), 2, dtype=dtype)
+            if result.dtype != out_dtype:
+                result = result.to(out_dtype)
+            if keepdim:
+                result = result.reshape(1, 1)
+            return result
         M, N = A.shape
         total = M * N
         use_fp64 = _use_fp64_acc(A.dtype)
@@ -568,6 +599,56 @@ def _batched_kernel_dispatch(A, dim, ord_val, out_dtype, keepdim):
     return result
 
 
+def _abs_ord_by_composition(A, ord_val, dim, keepdim, dtype):
+    """ord ±1 / ±inf as a composition of sum and max/min (no atomic kernels).
+
+    spine-opt has no atomic lowering, so ``_abs_norm_kernel`` cannot compile
+    there; the operator identity is cheap enough to evaluate with plain
+    reductions: 1-norm = max_j Σ_i |x_ij|, inf-norm = max_i Σ_j |x_ij|.
+    """
+    d0, d1 = dim[0], dim[1]
+    out_dtype = dtype if dtype is not None else A.dtype
+    work = A
+    if dtype is not None:
+        work = work.to(dtype)
+    elif work.dtype in (torch.float16, torch.bfloat16):
+        work = work.float()
+    one_norm = abs(float(ord_val)) == 1.0
+    if work.dtype == torch.float64:
+        # The f64 sum kernel fails to compile for some widths (16x64 tested),
+        # so evaluate the two reductions in numpy where f64 is native.
+        a = np.abs(np.asarray(work.detach().cpu().contiguous()))
+        if one_norm:
+            s = a.sum(axis=d0)
+            ax = d1 - 1 if d1 > d0 else d1
+        else:
+            s = a.sum(axis=d1)
+            ax = d0 - 1 if d0 > d1 else d0
+        r = s.min(axis=ax) if float(ord_val) < 0 else s.max(axis=ax)
+        r = torch.from_numpy(np.ascontiguousarray(r))
+    else:
+        x = work.abs()
+        if one_norm:
+            s = x.sum(dim=d0)
+            ax = d1 - 1 if d1 > d0 else d1
+        else:
+            s = x.sum(dim=d1)
+            ax = d0 - 1 if d0 > d1 else d0
+        # .min/.max(dim) instead of amin/amax: the amin kernel rejects fp64.
+        if float(ord_val) < 0:
+            r = s.min(dim=ax).values
+        else:
+            r = s.max(dim=ax).values
+    if r.dtype != out_dtype:
+        r = r.to(out_dtype)
+    if keepdim:
+        shape = list(A.shape)
+        shape[d0] = 1
+        shape[d1] = 1
+        r = r.reshape(shape)
+    return r
+
+
 def _ord1_norm(A, ord_val, dim, keepdim, dtype):
     """1-norm (ord=1 / ord=-1).  Mirrors C++ ``ord1_norm``.
 
@@ -579,6 +660,8 @@ def _ord1_norm(A, ord_val, dim, keepdim, dtype):
     d0, d1 = dim
     out_dtype = dtype if dtype is not None else A.dtype
     is_min = ord_val < 0
+    if not _tiled_fro_supported():
+        return _abs_ord_by_composition(A, ord_val, dim, keepdim, dtype)
 
     # --- Simple 2D matrix path  ---
     if A.ndim == 2 and d0 == 0 and d1 == 1:
@@ -649,6 +732,8 @@ def _ordinf_norm(A, ord_val, dim, keepdim, dtype):
     d0, d1 = dim
     out_dtype = dtype if dtype is not None else A.dtype
     is_min = ord_val < 0
+    if not _tiled_fro_supported():
+        return _abs_ord_by_composition(A, ord_val, dim, keepdim, dtype)
 
     # --- Simple 2D matrix path ---
     if A.ndim == 2 and d0 == 0 and d1 == 1:
