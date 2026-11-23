@@ -207,30 +207,34 @@ def softmax_backward_kernel_non_inner(
         offsets_n = tl.arange(0, TILE_N)
         offsets = pid_m * N * K + offsets_n[:, None] * K + offsets_k
         mask = (offsets_n < N)[:, None] & (offsets_k < K)
-        out_tile = tl.load(out_ptr + offsets, mask=mask).to(tl.float32)
-        out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+        out_tile = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         scale = tl.sum(out_tile * out_grad_tile, axis=0)
         in_grad_tile = out_tile * (out_grad_tile - scale[None, :])
         tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
     else:
+        # wave131: spine-opt cannot bufferize a loop-carried 2-D tile
+        # ("'scf.for' op not bufferizable: cannot avoid RaW conflict"), so every
+        # non-inner backward with N > TILE_N aborted at compile time.  Keep the
+        # running dot product in a 1-D [TILE_K] vector instead: lane k holds the
+        # partial sum for one output column.
         offsets_n = tl.arange(0, TILE_N)
         offsets = pid_m * N * K + offsets_n[:, None] * K + offsets_k
-        scale = tl.zeros([TILE_N, TILE_K], dtype=tl.float32)
+        scale = tl.zeros([TILE_K], dtype=tl.float32)
         for _ in range(0, N, TILE_N):
             mask = (offsets_n < N)[:, None] & (offsets_k < K)
-            out_tile = tl.load(out_ptr + offsets, mask=mask).to(tl.float32)
-            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
-            scale += out_tile * out_grad_tile
+            out_tile = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            scale += tl.sum(out_tile * out_grad_tile, axis=0)
             offsets_n += TILE_N
             offsets += TILE_N * K
-        scale = tl.sum(scale, axis=0)  # (TILE_K)
 
         offsets_n = tl.arange(0, TILE_N)
         offsets = pid_m * N * K + offsets_n[:, None] * K + offsets_k
         for _ in range(0, N, TILE_N):
             mask = (offsets_n < N)[:, None] & (offsets_k < K)
-            out_tile = tl.load(out_ptr + offsets, mask=mask).to(tl.float32)
-            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+            out_tile = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
             in_grad_tile = out_tile * (out_grad_tile - scale[None, :])
             tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
             offsets_n += TILE_N
@@ -262,35 +266,36 @@ def softmax_backward_kernel_inner(
         n_offsets = tl.arange(0, TILE_N)
         offsets = m_offsets[:, None] * N + n_offsets
         mask = (m_offsets[:, None] < M) & (n_offsets < N)
-        out_tile = tl.load(out_ptr + offsets, mask=mask).to(tl.float32)
-        out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+        out_tile = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         scale = tl.sum(out_tile * out_grad_tile, 1)
         in_grad_tile = out_tile * (out_grad_tile - scale[:, None])
         tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
     else:
-        scale = tl.zeros([TILE_M, TILE_N], dtype=tl.float32)
+        # wave131: same 1-D accumulator trick as the non-inner kernel; only
+        # reachable when N > 32768 (TILE_N is capped at 4096 there).
+        scale = tl.zeros([TILE_M], dtype=tl.float32)
 
         n_offsets = tl.arange(0, TILE_N)
         offsets = m_offsets[:, None] * N + n_offsets
         for _ in range(0, N, TILE_N):
             mask = (m_offsets[:, None] < M) & (n_offsets < N)
             out_tile = tl.load(
-                out_ptr + offsets, mask=mask, eviction_policy="evict_last"
+                out_ptr + offsets, mask=mask, other=0.0, eviction_policy="evict_last"
             ).to(tl.float32)
-            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
-            scale += out_tile * out_grad_tile
+            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            scale += tl.sum(out_tile * out_grad_tile, axis=1)
             n_offsets += TILE_N
             offsets += TILE_N
-        scale = tl.sum(scale, 1)  # (TILE_M,)
 
         n_offsets = tl.arange(0, TILE_N)
         offsets = m_offsets[:, None] * N + n_offsets
         for _ in range(0, N, TILE_N):
             mask = (m_offsets[:, None] < M) & (n_offsets < N)
             out_tile = tl.load(
-                out_ptr + offsets, mask=mask, eviction_policy="evict_first"
+                out_ptr + offsets, mask=mask, other=0.0, eviction_policy="evict_first"
             ).to(tl.float32)
-            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
+            out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
             in_grad_tile = out_tile * (out_grad_tile - scale[:, None])
             tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
             n_offsets += TILE_N
@@ -376,6 +381,10 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
             f"_softmax_backward_data.out: expected grad_input dtype {input_dtype}, got {grad_input.dtype}"
         )
     K = output.numel() // M // N
+
+    if output.numel() == 0:
+        zero_(grad_input)
+        return grad_input
 
     with torch_device_fn.device(grad_input.device):
         if K > 1:

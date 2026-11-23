@@ -40,6 +40,12 @@ from ._dispatch import nested_dispatch
 
 _SB_MIN_N = 1 << 16
 _SB_MAX_BLOCK = 1 << 13
+# wave131: spine-triton miscompiles a full tl.sum over a 1-D tile of <= 16 lanes
+# (NaN), and this kernel's `total = tl.sum(acc, axis=0)` does exactly that when
+# BLOCK == next_pow2(ncols) <= 16, e.g. last-dim softmax backward with ncols=3
+# returned all-NaN.  Keep the block at 32 lanes minimum; the masked tail is
+# zero-filled so the wider block is numerically free.
+_SB_MIN_BLOCK = 32
 # wave5 (campaign 1014pm): K rows per program. Runtime-n form only - the
 # constexpr-n form of the same kernel compiles 3-5x slower on spine (probe55).
 _SB_ROWS_K = 4
@@ -72,6 +78,12 @@ def sb_ok(grad_output, output, dim, input_dtype) -> bool:
     if (dim % output.ndim) != output.ndim - 1:
         return False
     if numel // output.shape[-1] < 2:
+        return False
+    # wave131: one program per row is 4x slower than the generic 2-D-tile inner
+    # kernel when the row is narrower than the minimum block (ncols=3: 411 ms
+    # vs 104 ms), and the pre-fix code produced NaN there.  Leave narrow rows
+    # to the generic kernel.
+    if output.shape[-1] < _SB_MIN_BLOCK:
         return False
     return True
 
@@ -161,7 +173,7 @@ def _sb_rows_kernel(
 
 
 def _sb_block(ncols: int) -> int:
-    b = 1
+    b = _SB_MIN_BLOCK
     while b < ncols and b < _SB_MAX_BLOCK:
         b <<= 1
     return b

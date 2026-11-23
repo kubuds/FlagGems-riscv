@@ -191,7 +191,19 @@ def softmax_heur_num_warps_inner(args):
 
 
 def softmax_heur_tile_n_bwd_non_inner(args):
-    return max(1, 1024 // args["TILE_K"])
+    # wave131: a 1-wide tile makes spine-triton abort on TCM acquire (see
+    # softmax_heur_tile_k), so keep at least 8 columns here too.
+    return max(8, 1024 // args["TILE_K"])
+
+
+def softmax_heur_tile_k_bwd(args):
+    # wave131: the forward sizing targets a single wave, which leaves the
+    # backward kernels with as few as 1-8 programs.  Split K further until the
+    # (M, cdiv(K, TILE_K)) grid has at least four waves.
+    tile_k = softmax_heur_tile_k(args)
+    while tile_k > 8 and args["M"] * triton.cdiv(args["K"], tile_k) < 32:
+        tile_k //= 2
+    return max(8, tile_k)
 
 
 def softmax_heru_tile_m(args):
@@ -294,10 +306,16 @@ HEURISTICS_CONFIGS = {
         "ONE_TILE_PER_CTA": softmax_heur_one_tile_per_cta,
     },
     "softmax_backward_non_inner": {
+        "TILE_K": softmax_heur_tile_k_bwd,
         "TILE_N": softmax_heur_tile_n_bwd_non_inner,
         "ONE_TILE_PER_CTA": softmax_heur_one_tile_per_cta,
     },
     "softmax_backward_inner": {
+        # wave131: this heuristic had no TILE_N, so TILE_N came from the tuned
+        # config and could be next_pow2(N) = 4 for N=3 -> NaN out of the
+        # <=16-lane full reduction.  Pin it to the same 32-lane floor that the
+        # forward softmax uses.
+        "TILE_N": softmax_heur_tile_n_inner,
         "TILE_M": softmax_heru_tile_m,
         "ONE_TILE_PER_CTA": softmax_heur_one_tile_per_cta,
     },
