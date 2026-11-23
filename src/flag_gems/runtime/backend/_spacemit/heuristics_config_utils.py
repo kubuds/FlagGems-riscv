@@ -130,6 +130,13 @@ def randn_heur_num_warps(args):
 
 def softmax_heur_tile_k(args):
     MAX_TILE_K = 8192
+    # wave129: spine-triton aborts the whole process ("spineTcmAcquire failed
+    # for tcm_id=N") when this tile is narrower than 8 columns, so every op
+    # sharing this heuristic (log_softmax / softmax / sum / prod / std /
+    # logsumexp, non-inner reductions) crashed on K in 1..7, e.g.
+    # torch.sum(torch.randn(64, 12, 7), dim=1).  Tiles wider than K are masked
+    # by the kernels and measured correct.
+    MIN_TILE_K = 8
     NUM_SMS = 8
     tile_k = 1
     upper_bound = min(args["K"], MAX_TILE_K)
@@ -140,7 +147,7 @@ def softmax_heur_tile_k(args):
             tile_k *= 2
         else:
             break
-    return tile_k
+    return max(tile_k, MIN_TILE_K)
 
 
 def softmax_heur_tile_n_non_inner(args):

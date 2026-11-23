@@ -13,17 +13,70 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
+
+# spine-opt miscompiles the first launch of a kernel that is compiled inside a
+# process after another kernel from the same module has already run: on K3 the
+# non-inner kernel then writes the last three classes of every eight-class
+# group with garbage for the first two programs (2026-11-23, wave129).  The
+# second launch of the same compiled variant is always correct, so the
+# non-inner path repeats its first launch per variant.  The kernel is a pure
+# store (no atomics, no accumulation), so repeating a launch is safe.
+_NON_INNER_PRIMED = set()
+
+
+def _is_spacemit():
+    return getattr(runtime_device, "vendor_name", "") == "spacemit"
+
+
+def _non_inner_variant_key(dtype, M, N, K):
+    """Key on the constexprs the launch will compile, not on the shape."""
+
+    cfg = runtime.get_heuristic_config("softmax_non_inner")
+    args = {"M": M, "N": N, "K": K}
+    try:
+        for name in ("TILE_K", "TILE_N", "ONE_TILE_PER_CTA"):
+            args[name] = cfg[name](args)
+        return (
+            dtype,
+            args["TILE_K"],
+            args["TILE_N"],
+            bool(args["ONE_TILE_PER_CTA"]),
+        )
+    except Exception:
+        return (dtype, M, N, K)
+
+
+def log_softmax_non_inner_composed(inp, dim):
+    """Reference formulation (max, exp, sum, log) on the existing kernels.
+
+    Used by ``FLAGGEMS_SPACEMIT_LOG_SOFTMAX=composed`` as the conservative
+    fallback: 1.8x to 5x slower than the fused kernel but immune to the
+    first-launch miscompile above.
+    """
+
+    src = inp.float() if inp.dtype in (torch.float16, torch.bfloat16) else inp
+    val = torch.max(src, dim=dim, keepdim=True).values
+    shifted = src - val
+    log_z = torch.log(torch.sum(torch.exp(shifted), dim=dim, keepdim=True))
+    out = shifted - log_z
+    if not bool(torch.isfinite(val).all()):
+        out = torch.where(
+            torch.isinf(val) & (val < 0), torch.full_like(out, float("nan")), out
+        )
+    return out
 
 
 @libentry()
@@ -193,7 +246,16 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
 
     with torch_device_fn.device(inp.device):
         if K > 1:
+            mode = os.environ.get("FLAGGEMS_SPACEMIT_LOG_SOFTMAX", "prime")
+            if mode == "composed" and _is_spacemit():
+                out.copy_(log_softmax_non_inner_composed(inp, dim))
+                return out
             grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
+            if mode != "fused" and _is_spacemit():
+                key = _non_inner_variant_key(inp.dtype, M, N, K)
+                if key not in _NON_INNER_PRIMED:
+                    _NON_INNER_PRIMED.add(key)
+                    log_softmax_kernel_non_inner[grid](out, inp, M, N, K)
             log_softmax_kernel_non_inner[grid](
                 out,
                 inp,
