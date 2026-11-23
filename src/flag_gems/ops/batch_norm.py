@@ -467,6 +467,86 @@ def batch_norm(
     return output.view_as(input), mean, inv_std
 
 
+def batch_norm_backward_composed(
+    grad_out_3d: Tensor,
+    input_3d: Tensor,
+    weight,
+    save_mean,
+    save_invstd,
+    output_mask,
+    training: bool = True,
+):
+    """Batch-norm backward from reductions and pointwise ops.
+
+    The fused backward kernel runs into two spine-opt bugs.  A full
+    ``tl.sum`` over a ``BLOCK_M x BLOCK_N`` tile returns NaN when the tile
+    holds 16 elements or fewer, and the ``batch_norm`` heuristic picks
+    ``BLOCK_N = next_power_of_2(spatial_dim)``, i.e. exactly 1 for every 2-D
+    input, so all three gradients came back NaN for those shapes.  The
+    loop-carried ``BLOCK_M x BLOCK_N`` accumulators are the other bug
+    (``'scf.for' op not bufferizable: cannot avoid RaW conflict``), which killed
+    every shape whose reduction needs more than one tile step.  Reductions and
+    pointwise ops have neither problem.
+
+    ``grad_out_3d`` / ``input_3d`` are the ``(batch, feature, spatial)`` views.
+    Returns ``(grad_input, grad_weight, grad_bias)``, with ``None`` in the slots
+    masked out by ``output_mask``.
+    """
+    batch_dim, feat_dim, spatial_dim = input_3d.shape
+    acc = (
+        torch.float32
+        if input_3d.dtype in (torch.float16, torch.bfloat16)
+        else input_3d.dtype
+    )
+    n = batch_dim * spatial_dim
+
+    if n == 0:
+        grad_input = torch.empty_like(input_3d) if output_mask[0] else None
+        zero = torch.zeros((feat_dim,), dtype=input_3d.dtype, device=input_3d.device)
+        return (
+            grad_input,
+            zero.clone() if output_mask[1] else None,
+            zero.clone() if output_mask[2] else None,
+        )
+
+    mean = save_mean.to(acc).view(1, feat_dim, 1)
+    inv = save_invstd.to(acc).view(1, feat_dim, 1)
+    xf = input_3d.to(acc).contiguous()
+    gf = grad_out_3d.to(acc).contiguous()
+    pre = (xf - mean) * inv
+
+    # ``(feature, batch*spatial)`` keeps the reduction axis contiguous; the same
+    # layout trick as the forward composed path.
+    gf2 = gf.transpose(0, 1).contiguous().reshape(feat_dim, n)
+    pre2 = pre.transpose(0, 1).contiguous().reshape(feat_dim, n)
+    term1 = (pre2 * gf2).sum(dim=1)
+    term2 = gf2.sum(dim=1)
+
+    grad_weight = term1.to(input_3d.dtype) if output_mask[1] else None
+    grad_bias = term2.to(input_3d.dtype) if output_mask[2] else None
+
+    if not output_mask[0]:
+        return (None, grad_weight, grad_bias)
+
+    if training:
+        correction = (term1.view(feat_dim, 1) * pre2 + term2.view(feat_dim, 1)) / n
+        grad2 = (gf2 - correction) * inv.view(feat_dim, 1)
+    else:
+        # Fixed population statistics: the correction term drops out.
+        grad2 = gf2 * inv.view(feat_dim, 1)
+    if weight is not None:
+        grad2 = grad2 * weight.to(acc).view(feat_dim, 1)
+
+    grad_input = (
+        grad2.reshape(feat_dim, batch_dim, spatial_dim)
+        .transpose(0, 1)
+        .contiguous()
+        .reshape(input_3d.shape)
+        .to(input_3d.dtype)
+    )
+    return (grad_input, grad_weight, grad_bias)
+
+
 def batch_norm_backward(
     grad_out,
     input,
@@ -484,6 +564,25 @@ def batch_norm_backward(
     output_grad_3d = make_3d_for_bn(grad_out)
 
     batch_dim, feat_dim, spatial_dim = input_3d.shape
+
+    if output_mask is None:
+        output_mask = (True, True, True)
+
+    if os.environ.get("FLAGGEMS_SPACEMIT_BN_COMPOSED", "1") != "0":
+        input_grad, weight_grad, bias_grad = batch_norm_backward_composed(
+            output_grad_3d,
+            input_3d,
+            weight,
+            save_mean,
+            save_invstd,
+            output_mask,
+            training=True,
+        )
+        return (
+            input_grad.reshape(input.shape) if input_grad is not None else None,
+            weight_grad,
+            bias_grad,
+        )
 
     if output_mask[0]:
         input_grad = torch.empty_like(input_3d)
