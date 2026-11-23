@@ -169,8 +169,13 @@ def softmax_heur_num_warps_non_inner(args):
 
 
 def softmax_heur_tile_n_inner(args):
+    # wave130: spine-triton miscompiles a full tl.sum over a 1-D tile of <= 16
+    # lanes (NaN out of softmax, 0.0 out of std whenever TILE_N ==
+    # next_pow2(N) <= 16).  Every inner-reduction kernel below does exactly
+    # that reduction, so keep the tile at 32 lanes minimum; the masked tail
+    # costs nothing measurable at these sizes.
     if args["N"] <= (32 * 1024):
-        return triton.next_power_of_2(args["N"])
+        return max(32, triton.next_power_of_2(args["N"]))
     else:
         return 4096
 

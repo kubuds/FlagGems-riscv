@@ -430,7 +430,9 @@ def _spacemit_softmax_lastdim(inp, out):
     # resident route (the old guard stopped at 2048) and paid 1.1-3.4x to the
     # three-pass kernel.  probe611/613: keep the row resident there too.
     if n < (1 << 16) and n_cols <= 8192:
-        col = triton.next_power_of_2(n_cols)
+        # wave130: keep COL at 32 lanes minimum - a full tl.max / tl.sum over a
+        # 1-D tile of <= 16 lanes is miscompiled here (NaN softmax).
+        col = max(32, triton.next_power_of_2(n_cols))
         if n_cols <= 1024:
             rows = 8
         elif n_cols <= 2048:
@@ -458,7 +460,7 @@ def _spacemit_softmax_lastdim(inp, out):
     # The three-pass path below pays a scalar-lowered tl.sum for every 256-wide
     # chunk and three passes over the row, which is 1.7-3.5x slower (probe231).
     if n_cols <= 8192 and n >= (1 << 16):
-        col = triton.next_power_of_2(n_cols)
+        col = max(32, triton.next_power_of_2(n_cols))
         # wave48: _sm_rows keeps the same rule above 128 rows and gives 16-64
         # row tensors 2-8 rows per program (1.3-1.5x, probe613).
         rows = _sm_rows(n_rows)
@@ -513,6 +515,11 @@ def softmax(self, dim, half_to_float=False):
         dtype = torch.float32
     else:
         dtype = self.dtype
+
+    # wave130: an empty tensor used to die in _softmax_nonlast with
+    # ZeroDivisionError (outer = numel // (n_cols * inner) with a zero factor).
+    if self.numel() == 0:
+        return torch.empty_like(self, dtype=dtype)
 
     inp = self.contiguous()
 
