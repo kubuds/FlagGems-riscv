@@ -23,7 +23,10 @@ import triton.language as tl
 from torch import Tensor
 
 from flag_gems import runtime
-from flag_gems.ops.batch_norm import batch_norm_backward_composed
+from flag_gems.ops.batch_norm import (
+    batch_norm_backward_composed,
+    batch_norm_backward_triton,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -280,8 +283,12 @@ def _batch_norm_impl_index_backward(
             grad_bias,
         )
 
-    if os.environ.get("FLAGGEMS_SPACEMIT_BN_COMPOSED", "1") != "0":
-        composed = batch_norm_backward_composed(
+    mode = os.environ.get("FLAGGEMS_SPACEMIT_BN_BACKWARD", "triton")
+    if os.environ.get("FLAGGEMS_SPACEMIT_BN_COMPOSED", "1") == "0":
+        mode = "fused"
+    if mode != "fused":
+        impl = batch_norm_backward_composed if mode == "composed" else batch_norm_backward_triton
+        composed = impl(
             grad_output_3d,
             input_3d,
             weight,
