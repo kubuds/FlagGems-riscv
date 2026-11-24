@@ -48,7 +48,16 @@ _SB_MAX_BLOCK = 1 << 13
 _SB_MIN_BLOCK = 32
 # wave5 (campaign 1014pm): K rows per program. Runtime-n form only - the
 # constexpr-n form of the same kernel compiles 3-5x slower on spine (probe55).
-_SB_ROWS_K = 4
+# wave134: back to 1.  With K=4 the kernel returns a wrong dot product for a
+# handful of rows in a deterministic but history-dependent way: (512,2048) f32
+# came back 1.09e-03 off (6 of 512 rows, `err/y` constant inside each of them,
+# so the row's sum of y*g was wrong while the probabilities were exact) on the
+# first backward after a forward, then exact on later calls.  A 2-stage
+# reduction in place of the single 2048-lane tl.sum did not help, turning the
+# nested dispatch off did not help either, K=1 is exact in every sequence
+# tried (fresh process, forward-then-backward loops, interleaved eager work).
+# Cost of K=1 at ncols=2048: see the wave134 numbers in PROGRESS.
+_SB_ROWS_K = 1
 
 
 def sb_fast_enabled() -> bool:
@@ -188,6 +197,12 @@ def sb_fast(grad_output, output, dim, input_dtype, grad_input=None):
     nomask = (ncols % block) == 0
     dx = grad_input if grad_input is not None else torch.empty_like(y, dtype=input_dtype)
     k = _SB_ROWS_K
+    try:
+        # wave134: debug knob so the K=1 and K=4 arms can be measured in one
+        # process (the env switch below only disables the multi-row arm).
+        k = int(os.environ.get("FLAGGEMS_SPACEMIT_SB_ROWS_K", k))
+    except ValueError:
+        pass
     if k > 1 and rows % k == 0 and os.environ.get("FLAGGEMS_SPACEMIT_SB_ROWS", "1") != "0":
         # wave12: wide grids win under nested dispatch (probe104/105:
         # ncols>=2048 -> 1.09-1.56x; ncols<=1024 loses 0.65-0.84).
