@@ -34,6 +34,10 @@ from flag_gems.utils import tl_extra_shim
 from flag_gems.runtime.backend._spacemit.ops._dispatch import nested_dispatch
 from flag_gems.runtime.backend._spacemit.ops.fastmath import exp_fast
 from flag_gems.runtime.backend._spacemit.ops.memhint import hugepage_hint
+from flag_gems.runtime.backend._spacemit.ops.softmax_small3 import (
+    sm3_backward as _sm3_backward,
+    sm3_forward as _sm3_forward,
+)
 
 logger = logging.getLogger(__name__)
 exp = tl_extra_shim.exp
@@ -380,6 +384,11 @@ def _softmax_nonlast(inp, out, dim):
     outer = inp.numel() // (n_cols * inner)
     if inp.numel() == 0:
         return out
+    # wave133: a 3-wide middle axis is contiguous end to end, so walk it with
+    # 1-D loads (155 -> 10 ms at (200,2560,3) dim=1; see softmax_small3).
+    sm3 = _sm3_forward(inp, out, dim)
+    if sm3 is not None:
+        return sm3
     cb = _softmax_col_cb()
     if inner < cb:
         cb = max(32, triton.next_power_of_2(inner))
@@ -544,6 +553,10 @@ def softmax_backward(grad_output, output, dim, input_dtype):
     # wave3 (campaign 1014night): direct two-loop kernels for the last-dim case.
     if _sb_fast_enabled() and _sb_ok(grad_output, output, dim, input_dtype):
         return _sb_fast(grad_output, output, dim, input_dtype)
+    # wave133: 3-wide middle axis, 1-D stream (16.0 -> 5.6 ms).
+    sm3 = _sm3_backward(grad_output, output, dim, input_dtype)
+    if sm3 is not None:
+        return sm3
     logger.debug("GEMS_SPACEMIT SOFTMAX_VJP")
     with nested_dispatch(grad_output.numel()):
         return common_softmax_backward(grad_output, output, dim, input_dtype)
@@ -560,6 +573,9 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     ):
         _sb_fast(grad_output, output, dim, input_dtype, grad_input=grad_input)
         return grad_input
+    sm3 = _sm3_backward(grad_output, output, dim, input_dtype, grad_input=grad_input)
+    if sm3 is not None:
+        return sm3
     logger.debug("GEMS_SPACEMIT SOFTMAX_BACKWARD_OUT")
     return common_softmax_backward_out(
         grad_output, output, dim, input_dtype, grad_input=grad_input
