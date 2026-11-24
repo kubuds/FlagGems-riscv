@@ -31,13 +31,24 @@ the board (probe scripts /tmp/w135_probe.py, /tmp/w135_probe2.py):
     2.3 GB/s: 4.4 ms for the 10.2 MB slab at K=5 (the whole old call was 156).
     A flat 1-D + lane-mask form is faster still (2.8 ms) but needs one named
     accumulator per column, i.e. a generated kernel per K - not worth it.
+    wave136: the orientation flips at K2 >= 32 - `[R, K2]` (each tile row is
+    one contiguous K-element run) is 23.1 vs 31.4 ms at K=24, while at K2 = 8
+    and 16 `[K2, R]` still wins (K=5 6.9 vs 9.3).
   * the APPLY passes must NOT use the strided tile: a strided *store* costs
     60 ms on that same 10.2 MB (a strided load-only pass is 4.4, so the store
     is the whole bill).  They stream flat and contiguous, and get the
-    per-column scalar from a small int8 class table: one BLOCK-wide row
+    per-column scalar from a small int16 class table: one BLOCK-wide row
     `cls[i] = (i + shift) % K` picked by `shift = start % K` (a scalar mod),
-    then K2 `tl.where(cls == c, ...)` terms.  5.8 ms for read+write of the
-    same slab at K=5 - 3.5 GB/s against a 9.6 GB/s stream ceiling.
+    then K `tl.where(cls == c, ...)` terms.  wave136 measured the three things
+    that decide this pass: (a) an int8 table is a loss - the widening load
+    costs more than the doubled bytes (26.2 vs 17.3 ms at K=24); (b) the chain
+    length is K (the real columns), not K2 (24 vs 32 terms, 26.2 -> 32.6 the
+    other way); (c) bigger chunks win outright: BLOCK 16384 is 14.3 ms at K=24
+    against 34.6 at 2048 (147 MB of traffic, floor 10.2 ms), while at K=5 the
+    per-outer slab is only 12800 elements and BLOCK 16384 loses to 8192
+    (3.6 vs 3.3).  A 2-D [R, K2] apply tile with a broadcast scale vector is
+    NOT an option: the masked 2-D store scalarises it to 27-46 ms, and a
+    2-D "mask x value" select is worse still (34-665 ms).
   * the forward's max is ONE scalar for the whole call (a flat pass, 1.1 ms),
     not a per-column max.  The shift cancels between numerator and
     denominator, so a shared shift is exact; it only has to keep the sums
@@ -66,8 +77,6 @@ _KS = frozenset(range(5, 32)) - {8, 16}
 _MAX_BLOCK = 1024
 _MAX_NP = 16
 _RED_R = 32       # rows per strided tile
-_APPLY_BLOCK = 2048
-_APPLY_NCH = 3
 _Z_FLOOR = 1e-30  # a column sum below this (or NaN) falls back
 
 _CLS = {}
@@ -111,9 +120,16 @@ def _cls_table(k, block, dev):
     if t is None:
         s = torch.arange(k, dtype=torch.int32).view(k, 1)
         i = torch.arange(block, dtype=torch.int32).view(1, block)
-        t = ((i + s) % k).to(torch.int8).contiguous().to(dev)
+        # int16, not int8: the widening load (`.to(tl.int32)`) costs more than
+        # the doubled table bytes - 26.2 -> 17.3 ms at K=24, BLOCK 8192.
+        t = ((i + s) % k).to(torch.int16).contiguous().to(dev)
         _CLS[key] = t
     return t
+
+
+def _apply_block(nc_k):
+    """One chunk per program; the table row costs BLOCK*2 bytes per chunk."""
+    return 16384 if nc_k > 8192 else 8192
 
 
 @triton.jit
@@ -130,96 +146,131 @@ def _smn_max(X, MB, N, BLOCK: tl.constexpr, NP: tl.constexpr):
 
 
 @triton.jit
-def _smn_fwd_sum(X, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr, R: tl.constexpr):
-    """z[c] = sum over rows of exp(x - M0), one program per outer index."""
+def _smn_fwd_sum(X, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr, R: tl.constexpr,
+                 RK: tl.constexpr):
+    """z[c] = sum over rows of exp(x - M0), one program per outer index.
+
+    RK picks the tile orientation: [R, K2] (each tile row is one contiguous
+    K-element run) wins at K2 >= 32 (23.1 vs 31.4 ms at K=24), [K2, R] wins
+    below that (K=5 6.9 vs 9.3).
+    """
     pid = tl.program_id(0)
     base = pid * NC * K
     cc = tl.arange(0, K2)
     rows = tl.arange(0, R)
-    acc = tl.zeros([K2, R], tl.float32)
     nfull = NC - NC % R
-    for r0 in range(0, nfull, R):
-        off = cc[:, None] + (r0 + rows)[None, :] * K
-        v = tl.load(X + base + off, mask=cc[:, None] < K, other=0.0).to(tl.float32)
-        acc += exp_fast(v - M0, 1)
-    if nfull < NC:
-        rt = nfull + rows
-        mk = (cc[:, None] < K) & (rt[None, :] < NC)
-        off = cc[:, None] + rt[None, :] * K
-        v = tl.load(X + base + off, mask=mk, other=float("-inf")).to(tl.float32)
-        acc += exp_fast(v - M0, 1)
-    tl.store(ZB + pid * K2 + cc, tl.sum(acc, axis=1))
+    if RK:
+        acc = tl.zeros([R, K2], tl.float32)
+        for r0 in range(0, nfull, R):
+            off = (r0 + rows)[:, None] * K + cc[None, :]
+            v = tl.load(X + base + off, mask=cc[None, :] < K,
+                        other=float("-inf")).to(tl.float32)
+            acc += exp_fast(v - M0, 1)
+        if nfull < NC:
+            rt = nfull + rows
+            mk = (cc[None, :] < K) & (rt[:, None] < NC)
+            off = rt[:, None] * K + cc[None, :]
+            v = tl.load(X + base + off, mask=mk, other=float("-inf")).to(tl.float32)
+            acc += exp_fast(v - M0, 1)
+        tl.store(ZB + pid * K2 + cc, tl.sum(acc, axis=0))
+    else:
+        acc = tl.zeros([K2, R], tl.float32)
+        for r0 in range(0, nfull, R):
+            off = cc[:, None] + (r0 + rows)[None, :] * K
+            v = tl.load(X + base + off, mask=cc[:, None] < K,
+                        other=float("-inf")).to(tl.float32)
+            acc += exp_fast(v - M0, 1)
+        if nfull < NC:
+            rt = nfull + rows
+            mk = (cc[:, None] < K) & (rt[None, :] < NC)
+            off = cc[:, None] + rt[None, :] * K
+            v = tl.load(X + base + off, mask=mk, other=float("-inf")).to(tl.float32)
+            acc += exp_fast(v - M0, 1)
+        tl.store(ZB + pid * K2 + cc, tl.sum(acc, axis=1))
 
 
 @triton.jit
-def _smn_bwd_stats(O, G, SB, NC, K: tl.constexpr, K2: tl.constexpr, R: tl.constexpr):
+def _smn_bwd_stats(O, G, SB, NC, K: tl.constexpr, K2: tl.constexpr, R: tl.constexpr,
+                   RK: tl.constexpr):
     """s[c] = sum over rows of y*g, one program per outer index."""
     pid = tl.program_id(0)
     base = pid * NC * K
     cc = tl.arange(0, K2)
     rows = tl.arange(0, R)
-    acc = tl.zeros([K2, R], tl.float32)
     nfull = NC - NC % R
-    for r0 in range(0, nfull, R):
-        off = cc[:, None] + (r0 + rows)[None, :] * K
-        v = tl.load(O + base + off, mask=cc[:, None] < K, other=0.0).to(tl.float32)
-        v *= tl.load(G + base + off, mask=cc[:, None] < K, other=0.0).to(tl.float32)
-        acc += v
-    if nfull < NC:
-        rt = nfull + rows
-        mk = (cc[:, None] < K) & (rt[None, :] < NC)
-        off = cc[:, None] + rt[None, :] * K
-        v = tl.load(O + base + off, mask=mk, other=0.0).to(tl.float32)
-        v *= tl.load(G + base + off, mask=mk, other=0.0).to(tl.float32)
-        acc += v
-    tl.store(SB + pid * K2 + cc, tl.sum(acc, axis=1))
+    if RK:
+        acc = tl.zeros([R, K2], tl.float32)
+        for r0 in range(0, nfull, R):
+            off = (r0 + rows)[:, None] * K + cc[None, :]
+            mk = cc[None, :] < K
+            v = tl.load(O + base + off, mask=mk, other=0.0).to(tl.float32)
+            v *= tl.load(G + base + off, mask=mk, other=0.0).to(tl.float32)
+            acc += v
+        if nfull < NC:
+            rt = nfull + rows
+            mk = (cc[None, :] < K) & (rt[:, None] < NC)
+            off = rt[:, None] * K + cc[None, :]
+            v = tl.load(O + base + off, mask=mk, other=0.0).to(tl.float32)
+            v *= tl.load(G + base + off, mask=mk, other=0.0).to(tl.float32)
+            acc += v
+        tl.store(SB + pid * K2 + cc, tl.sum(acc, axis=0))
+    else:
+        acc = tl.zeros([K2, R], tl.float32)
+        for r0 in range(0, nfull, R):
+            off = cc[:, None] + (r0 + rows)[None, :] * K
+            mk = cc[:, None] < K
+            v = tl.load(O + base + off, mask=mk, other=0.0).to(tl.float32)
+            v *= tl.load(G + base + off, mask=mk, other=0.0).to(tl.float32)
+            acc += v
+        if nfull < NC:
+            rt = nfull + rows
+            mk = (cc[:, None] < K) & (rt[None, :] < NC)
+            off = cc[:, None] + rt[None, :] * K
+            v = tl.load(O + base + off, mask=mk, other=0.0).to(tl.float32)
+            v *= tl.load(G + base + off, mask=mk, other=0.0).to(tl.float32)
+            acc += v
+        tl.store(SB + pid * K2 + cc, tl.sum(acc, axis=1))
 
 
 @triton.jit
 def _smn_apply_fwd(Y, X, CLS, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
-                   BLOCK: tl.constexpr, NCH: tl.constexpr):
+                   BLOCK: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
     base = pid_m * NC * K
     total = NC * K
     lanes = tl.arange(0, BLOCK)
-    start = pid_c * NCH * BLOCK
-    for j in tl.static_range(NCH):
-        rel = start + j * BLOCK
-        idx = rel + lanes
-        mk = idx < total
-        cls = tl.load(CLS + (rel % K) * BLOCK + lanes).to(tl.int32)
-        s = tl.zeros([BLOCK], tl.float32)
-        for c in tl.static_range(K2):
-            s += tl.where(cls == c, 1.0 / tl.load(ZB + pid_m * K2 + c), 0.0)
-        v = tl.load(X + base + idx, mask=mk, other=0.0).to(tl.float32)
-        tl.store(Y + base + idx, (exp_fast(v - M0, 1) * s).to(Y.dtype.element_ty), mask=mk)
+    idx = pid_c * BLOCK + lanes
+    mk = idx < total
+    cls = tl.load(CLS + ((pid_c * BLOCK) % K) * BLOCK + lanes).to(tl.int32)
+    s = tl.zeros([BLOCK], tl.float32)
+    for c in tl.static_range(K):
+        s += tl.where(cls == c, 1.0 / tl.load(ZB + pid_m * K2 + c), 0.0)
+    v = tl.load(X + base + idx, mask=mk, other=0.0).to(tl.float32)
+    tl.store(Y + base + idx, (exp_fast(v - M0, 1) * s).to(Y.dtype.element_ty), mask=mk)
 
 
 @triton.jit
 def _smn_apply_bwd(D, O, G, CLS, SB, NC, K: tl.constexpr, K2: tl.constexpr,
-                   BLOCK: tl.constexpr, NCH: tl.constexpr):
+                   BLOCK: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
     base = pid_m * NC * K
     total = NC * K
     lanes = tl.arange(0, BLOCK)
-    start = pid_c * NCH * BLOCK
-    for j in tl.static_range(NCH):
-        rel = start + j * BLOCK
-        idx = rel + lanes
-        mk = idx < total
-        cls = tl.load(CLS + (rel % K) * BLOCK + lanes).to(tl.int32)
-        sc = tl.zeros([BLOCK], tl.float32)
-        for c in tl.static_range(K2):
-            sc += tl.where(cls == c, tl.load(SB + pid_m * K2 + c), 0.0)
-        o = tl.load(O + base + idx, mask=mk, other=0.0).to(tl.float32)
-        g = tl.load(G + base + idx, mask=mk, other=0.0).to(tl.float32)
-        tl.store(D + base + idx, (o * (g - sc)).to(D.dtype.element_ty), mask=mk)
+    idx = pid_c * BLOCK + lanes
+    mk = idx < total
+    cls = tl.load(CLS + ((pid_c * BLOCK) % K) * BLOCK + lanes).to(tl.int32)
+    sc = tl.zeros([BLOCK], tl.float32)
+    for c in tl.static_range(K):
+        sc += tl.where(cls == c, tl.load(SB + pid_m * K2 + c), 0.0)
+    o = tl.load(O + base + idx, mask=mk, other=0.0).to(tl.float32)
+    g = tl.load(G + base + idx, mask=mk, other=0.0).to(tl.float32)
+    tl.store(D + base + idx, (o * (g - sc)).to(D.dtype.element_ty), mask=mk)
 
 
-def _apply_grid(nc_k):
-    return triton.cdiv(nc_k, _APPLY_NCH * _APPLY_BLOCK)
+def _apply_grid(nc_k, block):
+    return triton.cdiv(nc_k, block)
 
 
 def smn_forward(inp, out, dim):
@@ -231,21 +282,21 @@ def smn_forward(inp, out, dim):
     outer, n_cols, k = _smn_geom(inp, dim)
     k2 = 1 << (k - 1).bit_length()
     dev = inp.device
+    blk = _apply_block(n_cols * k)
     mb = torch.empty((_MAX_NP,), dtype=torch.float32, device=dev)
     zb = torch.empty((outer, k2), dtype=torch.float32, device=dev)
-    cls = _cls_table(k, _APPLY_BLOCK, dev)
+    cls = _cls_table(k, blk, dev)
     with nested_dispatch(inp.numel()):
         _smn_max[(_MAX_NP,)](inp, mb, inp.numel(), BLOCK=_MAX_BLOCK, NP=_MAX_NP)
     top = float(mb.max().item())
     with nested_dispatch(inp.numel()):
-        _smn_fwd_sum[(outer,)](inp, zb, n_cols, top, k, k2, R=_RED_R)
+        _smn_fwd_sum[(outer,)](inp, zb, n_cols, top, k, k2, R=_RED_R, RK=k2 >= 32)
     zmin = float(zb[:, :k].min().item())
     if not (zmin > _Z_FLOOR):  # also rejects NaN
         return None
     with nested_dispatch(inp.numel()):
-        _smn_apply_fwd[(outer, _apply_grid(n_cols * k))](
-            out, inp, cls, zb, n_cols, top, k, k2,
-            BLOCK=_APPLY_BLOCK, NCH=_APPLY_NCH)
+        _smn_apply_fwd[(outer, _apply_grid(n_cols * k, blk))](
+            out, inp, cls, zb, n_cols, top, k, k2, BLOCK=blk)
     return out
 
 
@@ -261,6 +312,7 @@ def smn_backward(grad_output, output, dim, input_dtype, grad_input=None):
     outer, n_cols, k = _smn_geom(output, dim)
     k2 = 1 << (k - 1).bit_length()
     dev = output.device
+    blk = _apply_block(n_cols * k)
     if grad_input is None:
         dx = torch.empty_like(output, dtype=input_dtype)
     else:
@@ -268,10 +320,10 @@ def smn_backward(grad_output, output, dim, input_dtype, grad_input=None):
             return None
         dx = grad_input
     sb = torch.empty((outer, k2), dtype=torch.float32, device=dev)
-    cls = _cls_table(k, _APPLY_BLOCK, dev)
+    cls = _cls_table(k, blk, dev)
     with nested_dispatch(output.numel()):
-        _smn_bwd_stats[(outer,)](output, g, sb, n_cols, k, k2, R=_RED_R)
-        _smn_apply_bwd[(outer, _apply_grid(n_cols * k))](
-            dx, output, g, cls, sb, n_cols, k, k2,
-            BLOCK=_APPLY_BLOCK, NCH=_APPLY_NCH)
+        _smn_bwd_stats[(outer,)](output, g, sb, n_cols, k, k2, R=_RED_R,
+                                 RK=k2 >= 32)
+        _smn_apply_bwd[(outer, _apply_grid(n_cols * k, blk))](
+            dx, output, g, cls, sb, n_cols, k, k2, BLOCK=blk)
     return dx
