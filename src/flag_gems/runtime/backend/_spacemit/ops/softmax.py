@@ -42,6 +42,10 @@ from flag_gems.runtime.backend._spacemit.ops.softmax_smallk import (
     smk_backward as _smk_backward,
     smk_forward as _smk_forward,
 )
+from flag_gems.runtime.backend._spacemit.ops.softmax_smalln import (
+    smn_backward as _smn_backward,
+    smn_forward as _smn_forward,
+)
 
 logger = logging.getLogger(__name__)
 exp = tl_extra_shim.exp
@@ -397,6 +401,11 @@ def _softmax_nonlast(inp, out, dim):
     smk = _smk_forward(inp, out, dim)
     if smk is not None:
         return smk
+    # wave135: non-pow2 short middle axis (5..31): strided reduction tiles plus
+    # a flat apply, see softmax_smalln (155 -> 11 ms at (200,2560,5) dim=1).
+    smn = _smn_forward(inp, out, dim)
+    if smn is not None:
+        return smn
     cb = _softmax_col_cb()
     if inner < cb:
         cb = max(32, triton.next_power_of_2(inner))
@@ -569,6 +578,10 @@ def softmax_backward(grad_output, output, dim, input_dtype):
     smk = _smk_backward(grad_output, output, dim, input_dtype)
     if smk is not None:
         return smk
+    # wave135: non-pow2 short middle axis (5..31), strided stats + flat apply.
+    smn = _smn_backward(grad_output, output, dim, input_dtype)
+    if smn is not None:
+        return smn
     logger.debug("GEMS_SPACEMIT SOFTMAX_VJP")
     with nested_dispatch(grad_output.numel()):
         return common_softmax_backward(grad_output, output, dim, input_dtype)
@@ -591,6 +604,9 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     smk = _smk_backward(grad_output, output, dim, input_dtype, grad_input=grad_input)
     if smk is not None:
         return smk
+    smn = _smn_backward(grad_output, output, dim, input_dtype, grad_input=grad_input)
+    if smn is not None:
+        return smn
     logger.debug("GEMS_SPACEMIT SOFTMAX_BACKWARD_OUT")
     return common_softmax_backward_out(
         grad_output, output, dim, input_dtype, grad_input=grad_input
