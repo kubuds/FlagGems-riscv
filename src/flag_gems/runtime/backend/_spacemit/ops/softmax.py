@@ -38,6 +38,10 @@ from flag_gems.runtime.backend._spacemit.ops.softmax_small3 import (
     sm3_backward as _sm3_backward,
     sm3_forward as _sm3_forward,
 )
+from flag_gems.runtime.backend._spacemit.ops.softmax_smallk import (
+    smk_backward as _smk_backward,
+    smk_forward as _smk_forward,
+)
 
 logger = logging.getLogger(__name__)
 exp = tl_extra_shim.exp
@@ -389,6 +393,10 @@ def _softmax_nonlast(inp, out, dim):
     sm3 = _sm3_forward(inp, out, dim)
     if sm3 is not None:
         return sm3
+    # wave134: same walk for a pow2 middle axis (2/4/8/16), see softmax_smallk.
+    smk = _smk_forward(inp, out, dim)
+    if smk is not None:
+        return smk
     cb = _softmax_col_cb()
     if inner < cb:
         cb = max(32, triton.next_power_of_2(inner))
@@ -557,6 +565,10 @@ def softmax_backward(grad_output, output, dim, input_dtype):
     sm3 = _sm3_backward(grad_output, output, dim, input_dtype)
     if sm3 is not None:
         return sm3
+    # wave134: pow2 short middle axis (2/4/8/16), same 1-D stream.
+    smk = _smk_backward(grad_output, output, dim, input_dtype)
+    if smk is not None:
+        return smk
     logger.debug("GEMS_SPACEMIT SOFTMAX_VJP")
     with nested_dispatch(grad_output.numel()):
         return common_softmax_backward(grad_output, output, dim, input_dtype)
@@ -576,6 +588,9 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     sm3 = _sm3_backward(grad_output, output, dim, input_dtype, grad_input=grad_input)
     if sm3 is not None:
         return sm3
+    smk = _smk_backward(grad_output, output, dim, input_dtype, grad_input=grad_input)
+    if smk is not None:
+        return smk
     logger.debug("GEMS_SPACEMIT SOFTMAX_BACKWARD_OUT")
     return common_softmax_backward_out(
         grad_output, output, dim, input_dtype, grad_input=grad_input
