@@ -198,12 +198,43 @@ def softmax_backward_kernel_non_inner(
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
+    ROW1D: tl.constexpr,
 ):
     pid_m = ext.program_id(0)
     pid_k = ext.program_id(1)
     offsets_k = pid_k * TILE_K + tl.arange(0, TILE_K)
 
-    if ONE_TILE_PER_CTA:
+    if ROW1D:
+        # wave132: the [TILE_N, TILE_K] tile above loads through 2-D tl.load,
+        # which runs at ~1.5 GB/s on this backend whatever the tile shape is,
+        # while a 1-D run streams at 8-11 GB/s.  Walk the reduction axis one
+        # row at a time instead: lane k keeps the running dot product for
+        # output column k, so no cross-lane reduction is needed at all.
+        # (200,2560,3) dim=0 measured 33.3 -> 2.5 ms.
+        base = pid_m * N * K + offsets_k
+        mask_k = offsets_k < K
+        scale = tl.zeros([TILE_K], dtype=tl.float32)
+        for n in range(0, N):
+            out_tile = tl.load(
+                out_ptr + base + n * K, mask=mask_k, other=0.0
+            ).to(tl.float32)
+            out_grad_tile = tl.load(
+                out_grad_ptr + base + n * K, mask=mask_k, other=0.0
+            ).to(tl.float32)
+            scale += out_tile * out_grad_tile
+        for n in range(0, N):
+            out_tile = tl.load(
+                out_ptr + base + n * K, mask=mask_k, other=0.0
+            ).to(tl.float32)
+            out_grad_tile = tl.load(
+                out_grad_ptr + base + n * K, mask=mask_k, other=0.0
+            ).to(tl.float32)
+            tl.store(
+                in_grad_ptr + base + n * K,
+                out_tile * (out_grad_tile - scale),
+                mask=mask_k,
+            )
+    elif ONE_TILE_PER_CTA:
         offsets_n = tl.arange(0, TILE_N)
         offsets = pid_m * N * K + offsets_n[:, None] * K + offsets_k
         mask = (offsets_n < N)[:, None] & (offsets_k < K)

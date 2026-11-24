@@ -196,7 +196,29 @@ def softmax_heur_tile_n_bwd_non_inner(args):
     return max(8, 1024 // args["TILE_K"])
 
 
+def softmax_heur_row1d(args):
+    # wave132: non-inner backward only.  A 2-D [TILE_N, TILE_K] tile loads at
+    # ~1.5 GB/s here, a 1-D run at 8-11 GB/s, so stream one row at a time when
+    # the lane tile is a real vector (K >= 32) and the tensor is big enough to
+    # pay for the extra loop (>= 256 Ki elements).  Smaller tensors stay on the
+    # 2-D path, which gets more programs out of the same grid.
+    return int(
+        args.get("K", 0) >= 32
+        and args.get("M", 1) * args.get("N", 0) * args.get("K", 0) >= 262144
+    )
+
+
 def softmax_heur_tile_k_bwd(args):
+    # wave132: the 1-D row route wants one wide contiguous run per program:
+    # 64 lanes is the fastest point below K=512 (256 B bursts), whole-row up to
+    # 2048 above it, and 2048-wide blocks past that.  Measured on K=256/512/
+    # 1024/2048/7680: 1.5/1.5/2.3/2.3/2.5 ms against 12.3/4.8/4.3/4.1/2.5 for
+    # the tile sizes the wave131 ladder picked.
+    if args.get("ROW1D"):
+        k = args["K"]
+        if k <= 512:
+            return 64
+        return min(2048, triton.next_power_of_2(k))
     # wave131: the forward sizing targets a single wave, which leaves the
     # backward kernels with as few as 1-8 programs.  Split K further until the
     # (M, cdiv(K, TILE_K)) grid has at least four waves.
@@ -306,6 +328,9 @@ HEURISTICS_CONFIGS = {
         "ONE_TILE_PER_CTA": softmax_heur_one_tile_per_cta,
     },
     "softmax_backward_non_inner": {
+        # wave132: ROW1D must stay first -- heuristics run in insertion order
+        # and later entries read the values already resolved.
+        "ROW1D": softmax_heur_row1d,
         "TILE_K": softmax_heur_tile_k_bwd,
         "TILE_N": softmax_heur_tile_n_bwd_non_inner,
         "ONE_TILE_PER_CTA": softmax_heur_one_tile_per_cta,
