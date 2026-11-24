@@ -71,6 +71,21 @@ _KS = (2, 4, 8, 16)
 _LOOP_BLOCK = 256    # one program per outer index, loops over the slab
 _APPLY_BLOCK = 2048  # apply/stat-apply: NCH chunks of this per program
 _APPLY_NCH = 3
+
+
+def _apply_cfg(k, nc_k):
+    """wave136: chunk size per inner length.  K >= 4 wants 4 chunks of 4096
+    (K=4 fwd 7.58 -> 6.87 / bwd 5.03 -> 4.12; K=16 20.8 -> 17.9 / 14.6 -> 12.1;
+    (512,4096,8) 45.9 -> 34.5 / 32.7 -> 22.9); K=2 keeps 2048x3 (4.66 vs 5.94).
+    BLOCK 16384 is a loss here (22.9 ms at K=2) - the reshape is [BLOCK//K, K].
+    The chunk count is clamped to what the slab needs: at (64,1024,4) the slab is
+    one 4096 block per outer, and asking for 4 chunks made three of them fully
+    masked (2.02 vs 1.63 ms)."""
+    if k < 4 or nc_k < 8192:
+        return _APPLY_BLOCK, _APPLY_NCH       # unchanged wave134 behaviour
+    return 4096, min(4, triton.cdiv(nc_k, 4096))
+
+
 _MAX_SPREAD = 60.0   # shared-shift guard; f32 underflow starts near 87
 
 
@@ -201,7 +216,8 @@ def smk_forward(inp, out, dim):
     if out.dtype != inp.dtype or not out.is_contiguous():
         return None
     outer, n_cols, k = _smk_geom(inp, dim)
-    nch = triton.cdiv(n_cols * k, _APPLY_NCH * _APPLY_BLOCK)
+    blk, nch0 = _apply_cfg(k, n_cols * k)
+    nch = triton.cdiv(n_cols * k, nch0 * blk)
     dev = inp.device
     mb = torch.empty((outer, k), dtype=torch.float32, device=dev)
     sb = torch.empty((outer, k), dtype=torch.float32, device=dev)
@@ -214,7 +230,7 @@ def smk_forward(inp, out, dim):
     with nested_dispatch(inp.numel()):
         _smk_fwd_sum[(outer,)](inp, sb, top, n_cols, k, BLOCK=_LOOP_BLOCK)
         _smk_fwd_apply[(outer, nch)](out, inp, sb, top, n_cols, k,
-                                     BLOCK=_APPLY_BLOCK, NCH=_APPLY_NCH)
+                                     BLOCK=blk, NCH=nch0)
     return out
 
 
@@ -228,7 +244,8 @@ def smk_backward(grad_output, output, dim, input_dtype, grad_input=None):
         return None
     g = grad_output.contiguous()
     outer, n_cols, k = _smk_geom(output, dim)
-    nch = triton.cdiv(n_cols * k, _APPLY_NCH * _APPLY_BLOCK)
+    blk, nch0 = _apply_cfg(k, n_cols * k)
+    nch = triton.cdiv(n_cols * k, nch0 * blk)
     dev = output.device
     if grad_input is None:
         dx = torch.empty_like(output, dtype=input_dtype)
@@ -240,5 +257,5 @@ def smk_backward(grad_output, output, dim, input_dtype, grad_input=None):
     with nested_dispatch(output.numel()):
         _smk_bwd_stats[(outer,)](output, g, sb, n_cols, k, BLOCK=_LOOP_BLOCK)
         _smk_bwd_apply[(outer, nch)](dx, output, g, sb, n_cols, k,
-                                     BLOCK=_APPLY_BLOCK, NCH=_APPLY_NCH)
+                                     BLOCK=blk, NCH=nch0)
     return dx
