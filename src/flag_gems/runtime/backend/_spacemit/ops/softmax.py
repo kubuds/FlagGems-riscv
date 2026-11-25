@@ -46,6 +46,9 @@ from flag_gems.runtime.backend._spacemit.ops.softmax_smalln import (
     smn_backward as _smn_backward,
     smn_forward as _smn_forward,
 )
+from flag_gems.runtime.backend._spacemit.ops.softmax_bwd_stream import (
+    sbs_backward as _sbs_backward,
+)
 
 logger = logging.getLogger(__name__)
 exp = tl_extra_shim.exp
@@ -608,6 +611,10 @@ def softmax_backward(grad_output, output, dim, input_dtype):
     smn = _smn_backward(grad_output, output, dim, input_dtype)
     if smn is not None:
         return smn
+    # wave138: 16-bit non-inner, 1-D two-pass stream (replaces the composed walk).
+    sbs = _sbs_backward(grad_output, output, dim, input_dtype)
+    if sbs is not None:
+        return sbs
     if _sb_composed16(grad_output, output):
         return _sb_composed(grad_output, output, dim, input_dtype)
     logger.debug("GEMS_SPACEMIT SOFTMAX_VJP")
@@ -635,6 +642,9 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     smn = _smn_backward(grad_output, output, dim, input_dtype, grad_input=grad_input)
     if smn is not None:
         return smn
+    sbs = _sbs_backward(grad_output, output, dim, input_dtype, grad_input=grad_input)
+    if sbs is not None:
+        return sbs
     if _sb_composed16(grad_output, output) and isinstance(grad_input, torch.Tensor):
         return _sb_composed(
             grad_output, output, dim, input_dtype, grad_input=grad_input

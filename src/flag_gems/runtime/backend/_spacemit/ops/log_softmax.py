@@ -51,6 +51,7 @@ from flag_gems.ops.log_softmax import log_softmax_out as _generic_log_softmax_ou
 
 from .logsoftmax_fast import logsm_fast_enabled, logsm_launch
 from .memhint import hugepage_hint
+from .softmax_bwd_stream import sbs_lsm_backward as _sbs_lsm_backward
 
 _FAST_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _DTYPE16 = (torch.float16, torch.bfloat16)
@@ -141,7 +142,11 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
 
 def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
     """wave137: dx = g - exp(y) * sum(g) for 16-bit; the fused generic kernel is
-    not reliable there (see the module docstring)."""
+    not reliable there (see the module docstring).  wave138: the same formula as
+    a 1-D two-pass stream when the dim is not the last one."""
+    sbs = _sbs_lsm_backward(grad_output, output, dim, input_dtype, grad_input=out)
+    if sbs is not None:
+        return sbs
     if _use_composed(output, dim):
         g = grad_output.float()
         s = torch.sum(g, dim=dim, keepdim=True)
