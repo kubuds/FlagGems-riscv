@@ -63,7 +63,8 @@ import triton
 import triton.language as tl
 
 from ._dispatch import nested_dispatch
-from .fastmath import exp_fast
+from .fastmath import exp_fast, exp_fast_lo
+from .softmax_smalln import _exp_deg  # wave141: shared 16-bit exp degree
 
 _KILL = "FLAGGEMS_SPACEMIT_SMK"
 _MIN_N = 1 << 16
@@ -138,7 +139,8 @@ def _smk_fwd_max(X, MB, N, K: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _smk_fwd_sum(X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr):
+def _smk_fwd_sum(X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr,
+                 DEG: tl.constexpr):
     """z[c] = sum over column c of exp(x - M0); M0 is one scalar per launch."""
     pid = tl.program_id(0)
     R: tl.constexpr = BLOCK // K
@@ -150,12 +152,16 @@ def _smk_fwd_sum(X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr):
         idx = off + lanes
         mk = idx < total
         v = tl.load(X + base + idx, mask=mk, other=float("-inf")).to(tl.float32)
-        acc += tl.reshape(exp_fast(v - M0, 1), [R, K])
+        if DEG == 6:
+            acc += tl.reshape(exp_fast(v - M0, 1), [R, K])
+        else:
+            acc += tl.reshape(exp_fast_lo(v - M0, DEG), [R, K])
     tl.store(SB + pid * K + tl.arange(0, K), tl.sum(acc, axis=0))
 
 
 @triton.jit
-def _smk_fwd_apply(Y, X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr, NCH: tl.constexpr):
+def _smk_fwd_apply(Y, X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr,
+                   NCH: tl.constexpr, DEG: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
     R: tl.constexpr = BLOCK // K
@@ -168,7 +174,11 @@ def _smk_fwd_apply(Y, X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr, NCH: t
         idx = start + j * BLOCK + lanes
         mk = idx < total
         v = tl.load(X + base + idx, mask=mk, other=0.0).to(tl.float32)
-        t = exp_fast(tl.reshape(v, [R, K]) - M0, 1) * inv[None, :]
+        if DEG == 6:
+            e = exp_fast(tl.reshape(v, [R, K]) - M0, 1)
+        else:
+            e = exp_fast_lo(tl.reshape(v, [R, K]) - M0, DEG)
+        t = e * inv[None, :]
         tl.store(Y + base + idx, tl.reshape(t, [BLOCK]).to(Y.dtype.element_ty), mask=mk)
 
 
@@ -221,6 +231,7 @@ def smk_forward(inp, out, dim):
     dev = inp.device
     mb = torch.empty((outer, k), dtype=torch.float32, device=dev)
     sb = torch.empty((outer, k), dtype=torch.float32, device=dev)
+    deg = _exp_deg(out.dtype)
     with nested_dispatch(inp.numel()):
         _smk_fwd_max[(outer,)](inp, mb, n_cols, k, BLOCK=_LOOP_BLOCK)
     top = float(mb.max().item())
@@ -228,9 +239,9 @@ def smk_forward(inp, out, dim):
     if not (spread <= _MAX_SPREAD):  # also rejects NaN
         return None
     with nested_dispatch(inp.numel()):
-        _smk_fwd_sum[(outer,)](inp, sb, top, n_cols, k, BLOCK=_LOOP_BLOCK)
+        _smk_fwd_sum[(outer,)](inp, sb, top, n_cols, k, BLOCK=_LOOP_BLOCK, DEG=deg)
         _smk_fwd_apply[(outer, nch)](out, inp, sb, top, n_cols, k,
-                                     BLOCK=blk, NCH=nch0)
+                                     BLOCK=blk, NCH=nch0, DEG=deg)
     return out
 
 

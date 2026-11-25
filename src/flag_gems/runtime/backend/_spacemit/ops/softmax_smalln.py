@@ -83,6 +83,15 @@ the board (probe scripts /tmp/w135_probe.py, /tmp/w135_probe2.py):
     `where` chain became a nested one (K-1 selects, no adds): 6-8% off the
     backward apply, where the chain is ~30% of the pass.
 
+  * wave141: for a 16-BIT output the forward's exp is a degree-3 fit of 2^f
+    (max rel 1.36e-4 = 0.28 f16 ULP), not the degree-6 fit used for f32
+    (1.5e-5).  The store rounds to 4.9e-4 (f16) / 3.9e-3 (bf16) anyway, and the
+    apply kernel is 12.60 -> 11.71 ms at (200,2560,24) f16.  Both the forward
+    stats (sum-exp) and apply passes take it; the backward has no exp.
+    FLAGGEMS_SPACEMIT_SMNX=0 restores degree 6 everywhere (A/B).  The apply
+    chunk also goes to 32768 for 16-bit when nc_k still fills it
+    (fill >= 0.85: K=23/24/25), which is another 9-15% off the apply.
+
 Gates: inner in 5..31 minus (2, 3, 4, 8, 16), numel >= 65536, n_cols >= 8,
 outer >= 2, f32/f16/bf16, contiguous.  Kill switch: FLAGGEMS_SPACEMIT_SMN=0,
 and FLAGGEMS_SPACEMIT_SMNF=0 puts the strided reduction tile back (A/B only).
@@ -96,11 +105,13 @@ import triton
 import triton.language as tl
 
 from ._dispatch import nested_dispatch
-from .fastmath import exp_fast
+from .fastmath import exp_fast, exp_fast_lo
 
 _KILL = "FLAGGEMS_SPACEMIT_SMN"
 _KILL_FLAT = "FLAGGEMS_SPACEMIT_SMNF"
 _KILL_W140 = "FLAGGEMS_SPACEMIT_SMNW"
+_KILL_EXPLO = "FLAGGEMS_SPACEMIT_SMNX"
+_KILL_BLK = "FLAGGEMS_SPACEMIT_SMBK"
 _MIN_N = 1 << 16
 _KS = frozenset(range(5, 32)) - {8, 16}
 _MAX_BLOCK = 1024
@@ -127,6 +138,21 @@ def smnw_enabled() -> bool:
 
 def _nest_flag() -> int:
     return 1 if smnw_enabled() else 0
+
+
+def _exp_deg(dtype) -> int:
+    """wave141: the forward's exp degree, keyed on the OUTPUT dtype.
+
+    16-bit outputs round the result to 4.9e-4 (f16) / 3.9e-3 (bf16) relative,
+    so the degree-3 fit (1.36e-4) is below the store's rounding; f32 keeps the
+    degree-6 exp_fast.  FLAGGEMS_SPACEMIT_SMNX=0 turns this off (A/B),
+    FLAGGEMS_SPACEMIT_EXPLO=4 selects the degree-4 fit.
+    """
+    if os.environ.get(_KILL_EXPLO, "1") == "0":
+        return 6
+    if dtype in (torch.float16, torch.bfloat16):
+        return int(os.environ.get("FLAGGEMS_SPACEMIT_EXPLO", "3"))
+    return 6
 
 
 def _red_step(k):
@@ -199,9 +225,23 @@ def _cls_table(k, block, dev):
     return t
 
 
-def _apply_block(nc_k):
-    """One chunk per program; the table row costs BLOCK*2 bytes per chunk."""
-    return 16384 if nc_k > 8192 else 8192
+def _apply_block(nc_k, esize=4):
+    """One chunk per program; the table row costs BLOCK*2 bytes per chunk.
+
+    wave136: 16384 above nc_k 8192, 8192 below.  wave141: for 16-bit data a
+    32768 chunk also wins while it still fills the slab - fill =
+    nc_k / (ceil(nc_k/32768) * 32768) >= 0.85 - measured on K=23/24/25
+    (nc_k 58880/61440/64000), both directions and both 16-bit dtypes, 9-15%
+    off the apply.  K=9/13/17/31 tie or lose (K=9 at 1 chunk of 23040 is 2.4x
+    slower), and f32 always prefers 16384 (K=24: 14.35 vs 18.08).
+    """
+    if nc_k <= 8192:
+        return 8192
+    if esize == 2 and os.environ.get(_KILL_BLK, "1") != "0":
+        nch = -(-nc_k // 32768)
+        if nc_k / (nch * 32768) >= 0.85:
+            return 32768
+    return 16384
 
 
 @triton.jit
@@ -219,7 +259,8 @@ def _smn_max(X, MB, N, BLOCK: tl.constexpr, NP: tl.constexpr):
 
 @triton.jit
 def _smn_red_flat(X, G, SB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
-                  LANES: tl.constexpr, STEP: tl.constexpr, MODE: tl.constexpr):
+                  LANES: tl.constexpr, STEP: tl.constexpr, MODE: tl.constexpr,
+                  DEG: tl.constexpr):
     """Column statistics as a flat 1-D stream over the (NC, K) slab.
 
     Element index o+u of a contiguous slab sits in column (o+u) % K.  With STEP
@@ -245,7 +286,10 @@ def _smn_red_flat(X, G, SB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
         if MODE == 0:
             acc += v * tl.load(G + base + i).to(tl.float32)
         else:
-            acc += exp_fast(v - M0, 1)
+            if DEG == 6:
+                acc += exp_fast(v - M0, 1)
+            else:
+                acc += exp_fast_lo(v - M0, DEG)
     if nmain < total:
         i = nmain + lanes
         mk = i < total
@@ -253,7 +297,10 @@ def _smn_red_flat(X, G, SB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
         if MODE == 0:
             acc += v * tl.load(G + base + i, mask=mk, other=0.0).to(tl.float32)
         else:
-            acc += exp_fast(tl.where(mk, v - M0, -30.0), 1)
+            if DEG == 6:
+                acc += exp_fast(tl.where(mk, v - M0, -30.0), 1)
+            else:
+                acc += exp_fast_lo(tl.where(mk, v - M0, -30.0), DEG)
     cls = lanes % K
     cc = tl.arange(0, K2)
     s = tl.zeros([K2], tl.float32)
@@ -266,12 +313,12 @@ def _smn_red_flat(X, G, SB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
 
 @triton.jit
 def _smn_fwd_sum(X, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr, R: tl.constexpr,
-                 RK: tl.constexpr):
+                 RK: tl.constexpr, DEG: tl.constexpr):
     """z[c] = sum over rows of exp(x - M0), one program per outer index.
 
     RK picks the tile orientation: [R, K2] (each tile row is one contiguous
     K-element run) wins at K2 >= 32 (23.1 vs 31.4 ms at K=24), [K2, R] wins
-    below that (K=5 6.9 vs 9.3).
+    below that (K=5 6.9 vs 9.3).  DEG: wave141 exp degree (3 for 16-bit out).
     """
     pid = tl.program_id(0)
     base = pid * NC * K
@@ -284,13 +331,19 @@ def _smn_fwd_sum(X, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr, R: tl.constex
             off = (r0 + rows)[:, None] * K + cc[None, :]
             v = tl.load(X + base + off, mask=cc[None, :] < K,
                         other=float("-inf")).to(tl.float32)
-            acc += exp_fast(v - M0, 1)
+            if DEG == 6:
+                acc += exp_fast(v - M0, 1)
+            else:
+                acc += exp_fast_lo(v - M0, DEG)
         if nfull < NC:
             rt = nfull + rows
             mk = (cc[None, :] < K) & (rt[:, None] < NC)
             off = rt[:, None] * K + cc[None, :]
             v = tl.load(X + base + off, mask=mk, other=float("-inf")).to(tl.float32)
-            acc += exp_fast(v - M0, 1)
+            if DEG == 6:
+                acc += exp_fast(v - M0, 1)
+            else:
+                acc += exp_fast_lo(v - M0, DEG)
         tl.store(ZB + pid * K2 + cc, tl.sum(acc, axis=0))
     else:
         acc = tl.zeros([K2, R], tl.float32)
@@ -298,13 +351,19 @@ def _smn_fwd_sum(X, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr, R: tl.constex
             off = cc[:, None] + (r0 + rows)[None, :] * K
             v = tl.load(X + base + off, mask=cc[:, None] < K,
                         other=float("-inf")).to(tl.float32)
-            acc += exp_fast(v - M0, 1)
+            if DEG == 6:
+                acc += exp_fast(v - M0, 1)
+            else:
+                acc += exp_fast_lo(v - M0, DEG)
         if nfull < NC:
             rt = nfull + rows
             mk = (cc[:, None] < K) & (rt[None, :] < NC)
             off = cc[:, None] + rt[None, :] * K
             v = tl.load(X + base + off, mask=mk, other=float("-inf")).to(tl.float32)
-            acc += exp_fast(v - M0, 1)
+            if DEG == 6:
+                acc += exp_fast(v - M0, 1)
+            else:
+                acc += exp_fast_lo(v - M0, DEG)
         tl.store(ZB + pid * K2 + cc, tl.sum(acc, axis=1))
 
 
@@ -353,7 +412,7 @@ def _smn_bwd_stats(O, G, SB, NC, K: tl.constexpr, K2: tl.constexpr, R: tl.conste
 
 @triton.jit
 def _smn_apply_fwd(Y, X, CLS, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
-                   BLOCK: tl.constexpr, NEST: tl.constexpr):
+                   BLOCK: tl.constexpr, NEST: tl.constexpr, DEG: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
     base = pid_m * NC * K
@@ -375,7 +434,11 @@ def _smn_apply_fwd(Y, X, CLS, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
         for c in tl.static_range(K):
             s += tl.where(cls == c, 1.0 / tl.load(ZB + pid_m * K2 + c), 0.0)
     v = tl.load(X + base + idx, mask=mk, other=0.0).to(tl.float32)
-    tl.store(Y + base + idx, (exp_fast(v - M0, 1) * s).to(Y.dtype.element_ty), mask=mk)
+    if DEG == 6:
+        e = exp_fast(v - M0, 1)
+    else:
+        e = exp_fast_lo(v - M0, DEG)
+    tl.store(Y + base + idx, (e * s).to(Y.dtype.element_ty), mask=mk)
 
 
 @triton.jit
@@ -415,7 +478,8 @@ def smn_forward(inp, out, dim):
     outer, n_cols, k = _smn_geom(inp, dim)
     k2 = 1 << (k - 1).bit_length()
     dev = inp.device
-    blk = _apply_block(n_cols * k)
+    blk = _apply_block(n_cols * k, inp.element_size())
+    deg = _exp_deg(out.dtype)
     mb = torch.empty((_MAX_NP,), dtype=torch.float32, device=dev)
     zb = torch.empty((outer, k2), dtype=torch.float32, device=dev)
     cls = _cls_table(k, blk, dev)
@@ -425,10 +489,11 @@ def smn_forward(inp, out, dim):
     with nested_dispatch(inp.numel()):
         if smnf_enabled() and n_cols * k >= 4 * _red_step(k):
             _smn_red_flat[(outer,)](inp, inp, zb, n_cols, top, k, k2,
-                                    LANES=_RED_LANES, STEP=_red_step(k), MODE=1)
+                                    LANES=_RED_LANES, STEP=_red_step(k), MODE=1,
+                                    DEG=deg)
         else:
             _smn_fwd_sum[(outer,)](inp, zb, n_cols, top, k, k2, R=_RED_R,
-                                   RK=k2 >= 32)
+                                   RK=k2 >= 32, DEG=deg)
     # numpy, not a gemmed reduction: `zb[:, :k].min()` is a STRIDED slice and
     # under use_gems() it reads the wrong elements (probe: true min 5.000346,
     # gemmed strided min 5.005395; on zb it returned 0.0 against a real 24.4),
@@ -439,7 +504,8 @@ def smn_forward(inp, out, dim):
         return None
     with nested_dispatch(inp.numel()):
         _smn_apply_fwd[(outer, _apply_grid(n_cols * k, blk))](
-            out, inp, cls, zb, n_cols, top, k, k2, BLOCK=blk, NEST=_nest_flag())
+            out, inp, cls, zb, n_cols, top, k, k2, BLOCK=blk, NEST=_nest_flag(),
+            DEG=deg)
     return out
 
 
@@ -455,7 +521,7 @@ def smn_backward(grad_output, output, dim, input_dtype, grad_input=None):
     outer, n_cols, k = _smn_geom(output, dim)
     k2 = 1 << (k - 1).bit_length()
     dev = output.device
-    blk = _apply_block(n_cols * k)
+    blk = _apply_block(n_cols * k, output.element_size())
     if grad_input is None:
         dx = torch.empty_like(output, dtype=input_dtype)
     else:
@@ -472,7 +538,8 @@ def smn_backward(grad_output, output, dim, input_dtype, grad_input=None):
     with nested_dispatch(output.numel()):
         if smnf_enabled() and n_cols * k >= 4 * step_b:
             _smn_red_flat[(outer,)](output, g, sb, n_cols, 0.0, k, k2,
-                                    LANES=_RED_LANES, STEP=step_b, MODE=0)
+                                    LANES=_RED_LANES, STEP=step_b, MODE=0,
+                                    DEG=6)
         else:
             _smn_bwd_stats[(outer,)](output, g, sb, n_cols, k, k2, R=_RED_R,
                                      RK=k2 >= 32)

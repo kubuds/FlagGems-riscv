@@ -63,7 +63,8 @@ import triton
 import triton.language as tl
 
 from ._dispatch import nested_dispatch
-from .fastmath import exp_fast
+from .fastmath import exp_fast, exp_fast_lo
+from .softmax_smalln import _exp_deg  # wave141: shared 16-bit exp degree
 
 _KILL = "FLAGGEMS_SPACEMIT_SM3"
 _MIN_N = 1 << 16
@@ -130,7 +131,8 @@ def _sm3_fwd_max(X, MB, N, K: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _sm3_fwd_sum(X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr):
+def _sm3_fwd_sum(X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr,
+                 DEG: tl.constexpr):
     """z[c] = sum over column c of exp(x - M0); M0 is one scalar for the launch."""
     pid = tl.program_id(0)
     base = pid * N * K
@@ -144,7 +146,10 @@ def _sm3_fwd_sum(X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr):
             idx = off + j * BLOCK + lanes
             mk = idx < total
             v = tl.load(X + base + idx, mask=mk, other=float("-inf")).to(tl.float32)
-            e = exp_fast(v - M0, 1)
+            if DEG == 6:
+                e = exp_fast(v - M0, 1)
+            else:
+                e = exp_fast_lo(v - M0, DEG)
             cls = (lanes + j * BLOCK) % 3
             z0 += tl.where(cls == 0, e, 0.0)
             z1 += tl.where(cls == 1, e, 0.0)
@@ -157,7 +162,8 @@ def _sm3_fwd_sum(X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _sm3_fwd_apply(Y, X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr):
+def _sm3_fwd_apply(Y, X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr,
+                   DEG: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
     base = pid_m * N * K
@@ -173,7 +179,10 @@ def _sm3_fwd_apply(Y, X, SB, M0, N, K: tl.constexpr, BLOCK: tl.constexpr):
         v = tl.load(X + base + idx, mask=mk, other=0.0).to(tl.float32)
         cls = (lanes + j * BLOCK) % 3
         ii = tl.where(cls == 0, i0, tl.where(cls == 1, i1, i2))
-        y = exp_fast(v - M0, 1) * ii
+        if DEG == 6:
+            y = exp_fast(v - M0, 1) * ii
+        else:
+            y = exp_fast_lo(v - M0, DEG) * ii
         tl.store(Y + base + idx, y.to(Y.dtype.element_ty), mask=mk)
 
 
@@ -236,6 +245,7 @@ def sm3_forward(inp, out, dim):
     dev = inp.device
     mb = torch.empty((outer, 4), dtype=torch.float32, device=dev)
     sb = torch.empty((outer, 4), dtype=torch.float32, device=dev)
+    deg = _exp_deg(out.dtype)
     with nested_dispatch(inp.numel()):
         _sm3_fwd_max[(outer,)](inp, mb, n_cols, k, BLOCK=_LOOP_BLOCK)
     cols = mb[:, :3]
@@ -244,8 +254,9 @@ def sm3_forward(inp, out, dim):
     if not (spread <= _MAX_SPREAD):  # also rejects NaN
         return None
     with nested_dispatch(inp.numel()):
-        _sm3_fwd_sum[(outer,)](inp, sb, top, n_cols, k, BLOCK=_LOOP_BLOCK)
-        _sm3_fwd_apply[(outer, nch)](out, inp, sb, top, n_cols, k, BLOCK=_GRID_BLOCK)
+        _sm3_fwd_sum[(outer,)](inp, sb, top, n_cols, k, BLOCK=_LOOP_BLOCK, DEG=deg)
+        _sm3_fwd_apply[(outer, nch)](out, inp, sb, top, n_cols, k, BLOCK=_GRID_BLOCK,
+                                     DEG=deg)
     return out
 
 

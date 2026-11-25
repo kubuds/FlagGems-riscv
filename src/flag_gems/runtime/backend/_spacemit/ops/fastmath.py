@@ -64,6 +64,40 @@ def exp_fast(y, FAST: tl.constexpr):
     return p * scale
 
 
+# wave141: the same exp for a 16-BIT OUTPUT.  f16 has a relative ULP of 4.9e-4
+# and bf16 3.9e-3, so the degree-6 fit above (1.5e-5) is far below the rounding
+# of the store.  A relative-error least-squares fit of 2^f on [0,1) gives
+#   degree 3: max rel 1.36e-4 (0.28 f16 ULP)
+#   degree 4: max rel 5.26e-6
+# Measured on the smn forward apply (200,2560,24): exp6 12.60 -> exp3 11.71
+# ms, and the f16/bf16 output is identical to the degree-6 output after
+# rounding on every value probed.  A degree-2 fit (2.7e-3) is 5.6 f16 ULP, too
+# coarse.  Keep exp_fast (degree 6) for f32 outputs: degree 3 is 6e-6 relative
+# there, i.e. ~50 f32 ULP.
+@triton.jit
+def exp_fast_lo(y, DEG: tl.constexpr):
+    """exp(y) for 16-bit outputs: DEG is 3 (default) or 4."""
+    yc = y * 1.4426950408889634
+    yc = tl.where(yc < -126.0, -126.0, yc)
+    n = tl.floor(yc)
+    f = yc - n
+    if DEG == 4:
+        p = 0.013511553669705061
+        p = p * f + 0.051989533466633188
+        p = p * f + 0.24150888148396363
+        p = p * f + 0.69297425453736616
+        p = p * f + 1.0000052589170827
+    else:
+        p = 0.077823198507192534
+        p = p * f + 0.22586804303228206
+        p = p * f + 0.6961724023547915
+        p = p * f + 0.99986364578457476
+    ni = n.to(tl.int32)
+    ni = tl.where(ni > 127, 127, ni)
+    scale = ((ni + 127) << 23).to(tl.float32, bitcast=True)
+    return p * scale
+
+
 def fastmath_exp_enabled() -> bool:
     return os.environ.get("FLAGGEMS_SPACEMIT_FASTMATH_EXP", "1") != "0"
 
