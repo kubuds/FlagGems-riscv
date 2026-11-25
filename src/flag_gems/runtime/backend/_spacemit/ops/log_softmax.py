@@ -52,6 +52,7 @@ from flag_gems.ops.log_softmax import log_softmax_out as _generic_log_softmax_ou
 from .logsoftmax_fast import logsm_fast_enabled, logsm_launch
 from .memhint import hugepage_hint
 from .softmax_bwd_stream import sbs_lsm_backward as _sbs_lsm_backward
+from .softmax_bwd_stream import sbs_lsm_forward as _sbs_lsm_forward
 
 _FAST_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _DTYPE16 = (torch.float16, torch.bfloat16)
@@ -112,6 +113,11 @@ def log_softmax(self, dim, half_to_float=False):
             self, dtype=torch.float32 if half_to_float else self.dtype
         )
         hugepage_hint(out)
+        # wave138: the composed walk is 268-444 ms on these shapes; the 1-D
+        # stream does the same arithmetic in three passes.
+        sbs = _sbs_lsm_forward(self, out, dim)
+        if sbs is not None:
+            return sbs
         return _composed_into(self, dim, out)
     return _generic_log_softmax(self, dim, half_to_float)
 
@@ -136,6 +142,9 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
                 return out
     if _use_composed(self, dim):
         hugepage_hint(out)
+        sbs = _sbs_lsm_forward(self, out, dim)
+        if sbs is not None:
+            return sbs
         return _composed_into(self, dim, out)
     return _generic_log_softmax_out(self, dim, half_to_float, out=out)
 

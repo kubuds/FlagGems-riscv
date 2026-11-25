@@ -47,6 +47,21 @@ for the composed walk (the sm3 route owns that shape anyway).  Gate: contiguous,
 ndim >= 2, dim != last, n_cols >= 2, and inner >= 32 or the tensor small enough
 that the composed walk's per-call overhead dominates.
 
+wave138b adds the log_softmax forward on the same walk (y = x - max - log(sum
+exp)), 16-bit and f32: 270.7 -> 4.09 ms at (4,2048,512) bf16 dim=1 (66x),
+435.8 -> 11.78 at (8,4096,256) bf16 (37x), 315.6 -> 2.63 at (2,1024,1024) f16
+(120x), 157.3 -> 5.83 at (4,2048,512) f32 (27x), 208.4 -> 15.73 at
+(8,4096,256) f32 (13.2x), 6.63 -> 2.14 at (64,12,7) bf16 (3.1x).  It is three
+kernels, not one, because **`tl.log` inside a vector kernel scalarises the
+whole body**: the two walks took 43.7 ms with `tl.log(lz)` in the apply, 19.4
+with `tl.log2` (times ln2), and 1.8 with a multiply - the log call itself is
+2048 lanes, but its presence forces every load and store in the kernel through
+the scalar path.  So the max and sum-exp walks store m and z into two small
+f32 buffers (outer*inner), a third kernel of one program per 2048 entries
+turns them into lse = m + log z (0.19 ms), and the apply walk reads lse and
+never computes a log.  The per-column max (rather than one scalar for the
+call) keeps this exact with no host sync and no underflow guard.
+
 Block ladder (all measured on both dtypes): 128 lanes everywhere, 1024 only
 when the inner axis is >= 16384.  128 beat 256 on every inner=512 cell
 (log_softmax backward 3.17 vs 5.82) and on the 1M-wide dim=0 cells it loses to
@@ -73,6 +88,7 @@ _MIN_INNER = 32          # narrower inner axes stay on the composed walk
 _WIDE_INNER = 16384      # from here up the lane block pays for itself
 _BLK_WIDE = 1024
 _BLK = 128
+_LSE_BLOCK = 2048        # one program per 2048 lse entries (log lives here)
 
 
 @triton.jit
@@ -127,6 +143,61 @@ def _sbs_bwd_lsm(D, O, G, NC, INNER, FAST: tl.constexpr, BLOCK: tl.constexpr):
         g = tl.load(G + i, mask=mk, other=0.0).to(tl.float32)
         tl.store(D + i, (g - exp_fast(o, FAST) * acc).to(D.dtype.element_ty),
                  mask=mk)
+
+
+@triton.jit
+def _sbs_fwd_lsm_stats(MB, ZB, X, NC, INNER, FAST: tl.constexpr,
+                       BLOCK: tl.constexpr):
+    """Per-inner-column max and sum-of-exp for log_softmax, 1-D streams.
+
+    `tl.log` cannot live in this kernel: one scalarised vector op poisons the
+    whole body and the two walks fall from 1.8 to 43.7 ms at (4,2048,512) (see
+    _sbs_fwd_lsm_lse, which pays it on the small lse buffer instead).
+    """
+    pb = tl.program_id(0)
+    po = tl.program_id(1)
+    lanes = tl.arange(0, BLOCK)
+    off = pb * BLOCK + lanes
+    mk = off < INNER
+    base = po * NC * INNER
+    m = tl.full([BLOCK], float("-inf"), tl.float32)
+    for k in range(0, NC):
+        i = base + k * INNER + off
+        m = tl.maximum(m, tl.load(X + i, mask=mk,
+                                  other=float("-inf")).to(tl.float32))
+    z = tl.zeros([BLOCK], tl.float32)
+    for k in range(0, NC):
+        i = base + k * INNER + off
+        v = tl.load(X + i, mask=mk, other=0.0).to(tl.float32)
+        z += exp_fast(v - m, FAST)
+    tl.store(MB + po * INNER + off, m, mask=mk)
+    tl.store(ZB + po * INNER + off, z, mask=mk)
+
+
+@triton.jit
+def _sbs_fwd_lsm_lse(MB, ZB, N, BLOCK: tl.constexpr):
+    """lse = max + log(sum exp); the only place a log is computed."""
+    pid = tl.program_id(0)
+    off = pid * BLOCK + tl.arange(0, BLOCK)
+    mk = off < N
+    m = tl.load(MB + off, mask=mk, other=0.0)
+    z = tl.load(ZB + off, mask=mk, other=1.0)
+    tl.store(MB + off, m + tl.log(z), mask=mk)
+
+
+@triton.jit
+def _sbs_fwd_lsm_apply(Y, X, MB, NC, INNER, BLOCK: tl.constexpr):
+    pb = tl.program_id(0)
+    po = tl.program_id(1)
+    lanes = tl.arange(0, BLOCK)
+    off = pb * BLOCK + lanes
+    mk = off < INNER
+    base = po * NC * INNER
+    lse = tl.load(MB + po * INNER + off, mask=mk, other=0.0)
+    for k in range(0, NC):
+        i = base + k * INNER + off
+        v = tl.load(X + i, mask=mk, other=0.0).to(tl.float32)
+        tl.store(Y + i, (v - lse).to(Y.dtype.element_ty), mask=mk)
 
 
 def sbs_enabled() -> bool:
@@ -217,3 +288,40 @@ def sbs_lsm_backward(grad_output, output, dim, input_dtype, grad_input=None):
     fast = exp_flag() if output.dtype in _DTYPE16 else 0
     return _sbs_run(_sbs_bwd_lsm, grad_output, output, dim, input_dtype,
                     grad_input, fast=fast)
+
+
+def sbs_lsm_forward(inp, out, dim):
+    """Return `out` (log_softmax over a non-last dim) or None (gate declined).
+
+    Same gate as the backward, but keyed on the input: the composed walk this
+    replaces measured 268 ms at (4,2048,512) bf16 dim=1 and 444 ms at
+    (8,4096,256) - three reads plus one write of the tensor is a small price.
+    """
+    if not sbs_enabled():
+        return None
+    if inp.ndim < 2 or not inp.is_contiguous():
+        return None
+    if inp.dtype not in _DTYPES:
+        return None
+    if not isinstance(out, torch.Tensor) or not out.is_contiguous():
+        return None
+    if out.shape != inp.shape or out.dtype != inp.dtype:
+        return None
+    outer, n_cols, inner, d = _sbs_geom(inp.shape, dim)
+    if n_cols < 2 or d == inp.ndim - 1:
+        return None
+    if inner < _MIN_INNER and inp.numel() > _SMALL_NUMEL:
+        return None
+    blk = _sbs_block(inner)
+    fast = exp_flag() if inp.dtype in _DTYPE16 else 0
+    dev = inp.device
+    ncols = outer * inner
+    mb = torch.empty((ncols,), dtype=torch.float32, device=dev)
+    zb = torch.empty((ncols,), dtype=torch.float32, device=dev)
+    grid = (triton.cdiv(inner, blk), outer)
+    with nested_dispatch(inp.numel()):
+        _sbs_fwd_lsm_stats[grid](mb, zb, inp, n_cols, inner, FAST=fast, BLOCK=blk)
+        _sbs_fwd_lsm_lse[(triton.cdiv(ncols, _LSE_BLOCK),)](
+            mb, zb, ncols, BLOCK=_LSE_BLOCK)
+        _sbs_fwd_lsm_apply[grid](out, inp, mb, n_cols, inner, BLOCK=blk)
+    return out
