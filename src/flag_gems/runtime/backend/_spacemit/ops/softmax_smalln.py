@@ -70,11 +70,25 @@ the board (probe scripts /tmp/w135_probe.py, /tmp/w135_probe2.py):
     the per-column split is one K-term `tl.where`/`tl.sum` combine per program.
     Both the backward stats and the forward's sum-exp pass use it.
 
+  * wave140: that 7.1 GB/s was never the ceiling - it is 32-BYTE ALIGNMENT of
+    the step.  7.1 GB/s is exactly the K whose step (126, 504 B) is not a
+    multiple of 32 B; K = 8/16/24 take step 120 (480 B = 15 x 32 B) and measure
+    10.4.  A step that is a multiple of lcm(K, 32/esize) keeps the phase
+    invariant and aligns every load: K=5 3.44 -> 2.35 ms, K=6 3.50 -> 2.70,
+    K=7 4.11 -> 3.11, K=11 7.03 -> 5.30, K=13 8.42 -> 5.58 (1.30-1.51x).  It
+    only pays where the wasted lanes stay under a third of the width (K=9's
+    step 72 gives 1.02x, so it keeps the plain step) and it is applied to the
+    BACKWARD stats pass only: the forward's sum-exp pass is exp-bound (0.5-0.9
+    ns/elem) and gains nothing.  Meanwhile on the apply passes the additive
+    `where` chain became a nested one (K-1 selects, no adds): 6-8% off the
+    backward apply, where the chain is ~30% of the pass.
+
 Gates: inner in 5..31 minus (2, 3, 4, 8, 16), numel >= 65536, n_cols >= 8,
 outer >= 2, f32/f16/bf16, contiguous.  Kill switch: FLAGGEMS_SPACEMIT_SMN=0,
 and FLAGGEMS_SPACEMIT_SMNF=0 puts the strided reduction tile back (A/B only).
 """
 
+import math
 import os
 
 import torch
@@ -86,6 +100,7 @@ from .fastmath import exp_fast
 
 _KILL = "FLAGGEMS_SPACEMIT_SMN"
 _KILL_FLAT = "FLAGGEMS_SPACEMIT_SMNF"
+_KILL_W140 = "FLAGGEMS_SPACEMIT_SMNW"
 _MIN_N = 1 << 16
 _KS = frozenset(range(5, 32)) - {8, 16}
 _MAX_BLOCK = 1024
@@ -105,6 +120,15 @@ def smnf_enabled() -> bool:
     return os.environ.get(_KILL_FLAT, "1") != "0"
 
 
+def smnw_enabled() -> bool:
+    """wave140 switches (aligned backward step + nested apply chain)."""
+    return os.environ.get(_KILL_W140, "1") != "0"
+
+
+def _nest_flag() -> int:
+    return 1 if smnw_enabled() else 0
+
+
 def _red_step(k):
     """Largest multiple of k below _RED_LANES: the flat reduction's stride.
 
@@ -112,6 +136,26 @@ def _red_step(k):
     constant arange(_RED_LANES) % k and only the final combine splits columns.
     """
     return (_RED_LANES // k) * k
+
+
+def _red_step_aligned(k, esize):
+    """The step for the backward stats pass: as `_red_step`, but 32-B aligned.
+
+    wave140: a load only vectorises across its whole width when it starts on a
+    32-byte boundary, and the plain step is a multiple of 8 elements only when
+    8 | k (k = 8, 16, 24, 40 ...).  Those K measure 10.4 GB/s on the stats
+    stream while K = 5/6/7/11/13/17 sit at 6.0-7.3.  A step that is a multiple
+    of lcm(k, 32/esize) keeps the phase invariant AND the alignment: K=5
+    3.44 -> 2.35 ms, K=6 3.50 -> 2.70, K=7 4.11 -> 3.11, K=11 7.03 -> 5.30,
+    K=13 8.42 -> 5.58.  Below 88 lanes the wasted tail lanes cost more than the
+    alignment gains (K=9: 72 gives 1.02x), so keep the plain step there.
+    The forward's sum-exp pass stays on the plain step: it is exp-bound and
+    gains nothing (K=9/11 lose 5-30% to the extra waste).
+    """
+    align = 32 // esize
+    l = k * align // math.gcd(k, align)
+    s = (_RED_LANES // l) * l
+    return s if s >= 88 else _red_step(k)
 
 
 def _inner_of(shape, dim):
@@ -309,7 +353,7 @@ def _smn_bwd_stats(O, G, SB, NC, K: tl.constexpr, K2: tl.constexpr, R: tl.conste
 
 @triton.jit
 def _smn_apply_fwd(Y, X, CLS, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
-                   BLOCK: tl.constexpr):
+                   BLOCK: tl.constexpr, NEST: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
     base = pid_m * NC * K
@@ -318,16 +362,25 @@ def _smn_apply_fwd(Y, X, CLS, ZB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
     idx = pid_c * BLOCK + lanes
     mk = idx < total
     cls = tl.load(CLS + ((pid_c * BLOCK) % K) * BLOCK + lanes).to(tl.int32)
-    s = tl.zeros([BLOCK], tl.float32)
-    for c in tl.static_range(K):
-        s += tl.where(cls == c, 1.0 / tl.load(ZB + pid_m * K2 + c), 0.0)
+    if NEST:
+        # wave140: nested, not additive - K-1 selects and no adds.  The
+        # additive chain pays K extra adds per lane; on the backward apply the
+        # chain is ~30% of the pass and this takes 6-8% off it (14.86 -> 13.75
+        # ms at K=24).
+        s = tl.full([BLOCK], 1.0 / tl.load(ZB + pid_m * K2), tl.float32)
+        for c in tl.static_range(1, K):
+            s = tl.where(cls == c, 1.0 / tl.load(ZB + pid_m * K2 + c), s)
+    else:
+        s = tl.zeros([BLOCK], tl.float32)
+        for c in tl.static_range(K):
+            s += tl.where(cls == c, 1.0 / tl.load(ZB + pid_m * K2 + c), 0.0)
     v = tl.load(X + base + idx, mask=mk, other=0.0).to(tl.float32)
     tl.store(Y + base + idx, (exp_fast(v - M0, 1) * s).to(Y.dtype.element_ty), mask=mk)
 
 
 @triton.jit
 def _smn_apply_bwd(D, O, G, CLS, SB, NC, K: tl.constexpr, K2: tl.constexpr,
-                   BLOCK: tl.constexpr):
+                   BLOCK: tl.constexpr, NEST: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_c = tl.program_id(1)
     base = pid_m * NC * K
@@ -336,9 +389,14 @@ def _smn_apply_bwd(D, O, G, CLS, SB, NC, K: tl.constexpr, K2: tl.constexpr,
     idx = pid_c * BLOCK + lanes
     mk = idx < total
     cls = tl.load(CLS + ((pid_c * BLOCK) % K) * BLOCK + lanes).to(tl.int32)
-    sc = tl.zeros([BLOCK], tl.float32)
-    for c in tl.static_range(K):
-        sc += tl.where(cls == c, tl.load(SB + pid_m * K2 + c), 0.0)
+    if NEST:
+        sc = tl.full([BLOCK], tl.load(SB + pid_m * K2), tl.float32)
+        for c in tl.static_range(1, K):
+            sc = tl.where(cls == c, tl.load(SB + pid_m * K2 + c), sc)
+    else:
+        sc = tl.zeros([BLOCK], tl.float32)
+        for c in tl.static_range(K):
+            sc += tl.where(cls == c, tl.load(SB + pid_m * K2 + c), 0.0)
     o = tl.load(O + base + idx, mask=mk, other=0.0).to(tl.float32)
     g = tl.load(G + base + idx, mask=mk, other=0.0).to(tl.float32)
     tl.store(D + base + idx, (o * (g - sc)).to(D.dtype.element_ty), mask=mk)
@@ -381,7 +439,7 @@ def smn_forward(inp, out, dim):
         return None
     with nested_dispatch(inp.numel()):
         _smn_apply_fwd[(outer, _apply_grid(n_cols * k, blk))](
-            out, inp, cls, zb, n_cols, top, k, k2, BLOCK=blk)
+            out, inp, cls, zb, n_cols, top, k, k2, BLOCK=blk, NEST=_nest_flag())
     return out
 
 
@@ -406,13 +464,18 @@ def smn_backward(grad_output, output, dim, input_dtype, grad_input=None):
         dx = grad_input
     sb = torch.empty((outer, k2), dtype=torch.float32, device=dev)
     cls = _cls_table(k, blk, dev)
+    # wave140: the backward stats pass takes the 32-B-aligned step (see
+    # _red_step_aligned); the forward's sum-exp pass is exp-bound and keeps the
+    # plain step.
+    step_b = _red_step_aligned(k, output.element_size()) if smnw_enabled() \
+        else _red_step(k)
     with nested_dispatch(output.numel()):
-        if smnf_enabled() and n_cols * k >= 4 * _red_step(k):
+        if smnf_enabled() and n_cols * k >= 4 * step_b:
             _smn_red_flat[(outer,)](output, g, sb, n_cols, 0.0, k, k2,
-                                    LANES=_RED_LANES, STEP=_red_step(k), MODE=0)
+                                    LANES=_RED_LANES, STEP=step_b, MODE=0)
         else:
             _smn_bwd_stats[(outer,)](output, g, sb, n_cols, k, k2, R=_RED_R,
                                      RK=k2 >= 32)
         _smn_apply_bwd[(outer, _apply_grid(n_cols * k, blk))](
-            dx, output, g, cls, sb, n_cols, k, k2, BLOCK=blk)
+            dx, output, g, cls, sb, n_cols, k, k2, BLOCK=blk, NEST=_nest_flag())
     return dx
