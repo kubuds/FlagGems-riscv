@@ -58,8 +58,21 @@ the board (probe scripts /tmp/w135_probe.py, /tmp/w135_probe2.py):
     (outer, NCH*BLOCK chunk) for the apply: the per-program fixed cost is
     ~7 us, so 2000 single-chunk programs would cost more than the data.
 
+  * wave139 REPLACES the strided reduction tile: a strided row (element
+    (c,r) at c + r*K) is at most a 28-byte load whatever the tile shape, so the
+    masked tile reads at 2.4-3.2 GB/s and widening/unmasking/orienting it does
+    not help (unmasked [R,K2] 1.2, [K2,R] 1.7, a [K2,H,64] one-hot mask matrix
+    0.23 GB/s).  The flat stream instead loads _RED_LANES=128 contiguous lanes
+    with a step that is a multiple of K, so lane->column stays the constant
+    `lanes % K` and one plain accumulate does the whole pass: 2.98 GB/s -> 7.1
+    (K=7 f32, 8.9 -> 4.03 ms) and 10.4 GB/s at K=24.  LANES=128 is the
+    register-resident width (256 ties, 512 drops to 3.7 GB/s, 1024 to 2.5);
+    the per-column split is one K-term `tl.where`/`tl.sum` combine per program.
+    Both the backward stats and the forward's sum-exp pass use it.
+
 Gates: inner in 5..31 minus (2, 3, 4, 8, 16), numel >= 65536, n_cols >= 8,
-outer >= 2, f32/f16/bf16, contiguous.  Kill switch: FLAGGEMS_SPACEMIT_SMN=0.
+outer >= 2, f32/f16/bf16, contiguous.  Kill switch: FLAGGEMS_SPACEMIT_SMN=0,
+and FLAGGEMS_SPACEMIT_SMNF=0 puts the strided reduction tile back (A/B only).
 """
 
 import os
@@ -72,11 +85,13 @@ from ._dispatch import nested_dispatch
 from .fastmath import exp_fast
 
 _KILL = "FLAGGEMS_SPACEMIT_SMN"
+_KILL_FLAT = "FLAGGEMS_SPACEMIT_SMNF"
 _MIN_N = 1 << 16
 _KS = frozenset(range(5, 32)) - {8, 16}
 _MAX_BLOCK = 1024
 _MAX_NP = 16
-_RED_R = 32       # rows per strided tile
+_RED_R = 32       # rows per strided tile (fallback)
+_RED_LANES = 128  # lanes per flat reduction load: 128 is the register-resident width
 _Z_FLOOR = 1e-30  # a column sum below this (or NaN) falls back
 
 _CLS = {}
@@ -84,6 +99,19 @@ _CLS = {}
 
 def smn_enabled() -> bool:
     return os.environ.get(_KILL, "1") != "0"
+
+
+def smnf_enabled() -> bool:
+    return os.environ.get(_KILL_FLAT, "1") != "0"
+
+
+def _red_step(k):
+    """Largest multiple of k below _RED_LANES: the flat reduction's stride.
+
+    Every load then starts on a multiple of k, so the lane -> column map is the
+    constant arange(_RED_LANES) % k and only the final combine splits columns.
+    """
+    return (_RED_LANES // k) * k
 
 
 def _inner_of(shape, dim):
@@ -143,6 +171,53 @@ def _smn_max(X, MB, N, BLOCK: tl.constexpr, NP: tl.constexpr):
         v = tl.load(X + idx, mask=idx < N, other=float("-inf")).to(tl.float32)
         acc = tl.maximum(acc, v)
     tl.store(MB + pid, tl.max(acc, axis=0))
+
+
+@triton.jit
+def _smn_red_flat(X, G, SB, NC, M0, K: tl.constexpr, K2: tl.constexpr,
+                  LANES: tl.constexpr, STEP: tl.constexpr, MODE: tl.constexpr):
+    """Column statistics as a flat 1-D stream over the (NC, K) slab.
+
+    Element index o+u of a contiguous slab sits in column (o+u) % K.  With STEP
+    a multiple of K every load starts on a phase boundary, so one contiguous
+    accumulate carries the constant pattern lanes % K and only the final
+    combine splits by column; at most K-1 of LANES lanes are waste.  The strided
+    [K2,R] tile this replaces issues 7 useful lanes out of 16 and reads at
+    2.4-3.2 GB/s; this runs at 7.1 GB/s f32 and 10.4 GB/s at K=24.
+
+    MODE 0 = sum y*g (softmax backward), MODE 1 = sum exp(x - M0) (log_softmax
+    forward).  No log in here: see _sbs_fwd_lsm_lse for why a log poisons a
+    vector kernel on this backend.
+    """
+    pid = tl.program_id(0)
+    base = pid * NC * K
+    total = NC * K
+    lanes = tl.arange(0, LANES)
+    acc = tl.zeros([LANES], tl.float32)
+    nmain = total - total % STEP
+    for o in range(0, nmain, STEP):
+        i = o + lanes
+        v = tl.load(X + base + i).to(tl.float32)
+        if MODE == 0:
+            acc += v * tl.load(G + base + i).to(tl.float32)
+        else:
+            acc += exp_fast(v - M0, 1)
+    if nmain < total:
+        i = nmain + lanes
+        mk = i < total
+        v = tl.load(X + base + i, mask=mk, other=0.0).to(tl.float32)
+        if MODE == 0:
+            acc += v * tl.load(G + base + i, mask=mk, other=0.0).to(tl.float32)
+        else:
+            acc += exp_fast(tl.where(mk, v - M0, -30.0), 1)
+    cls = lanes % K
+    cc = tl.arange(0, K2)
+    s = tl.zeros([K2], tl.float32)
+    for c in tl.static_range(K):
+        s += tl.where(cc == c,
+                      tl.sum(tl.where((cls == c) & (lanes < STEP), acc, 0.0), axis=0),
+                      0.0)
+    tl.store(SB + pid * K2 + cc, s)
 
 
 @triton.jit
@@ -290,8 +365,18 @@ def smn_forward(inp, out, dim):
         _smn_max[(_MAX_NP,)](inp, mb, inp.numel(), BLOCK=_MAX_BLOCK, NP=_MAX_NP)
     top = float(mb.max().item())
     with nested_dispatch(inp.numel()):
-        _smn_fwd_sum[(outer,)](inp, zb, n_cols, top, k, k2, R=_RED_R, RK=k2 >= 32)
-    zmin = float(zb[:, :k].min().item())
+        if smnf_enabled() and n_cols * k >= 4 * _red_step(k):
+            _smn_red_flat[(outer,)](inp, inp, zb, n_cols, top, k, k2,
+                                    LANES=_RED_LANES, STEP=_red_step(k), MODE=1)
+        else:
+            _smn_fwd_sum[(outer,)](inp, zb, n_cols, top, k, k2, R=_RED_R,
+                                   RK=k2 >= 32)
+    # numpy, not a gemmed reduction: `zb[:, :k].min()` is a STRIDED slice and
+    # under use_gems() it reads the wrong elements (probe: true min 5.000346,
+    # gemmed strided min 5.005395; on zb it returned 0.0 against a real 24.4),
+    # which silently declined this whole forward and left the 162 ms column
+    # walk in place.  wave139.
+    zmin = float(zb[:, :k].numpy().min())
     if not (zmin > _Z_FLOOR):  # also rejects NaN
         return None
     with nested_dispatch(inp.numel()):
@@ -322,8 +407,12 @@ def smn_backward(grad_output, output, dim, input_dtype, grad_input=None):
     sb = torch.empty((outer, k2), dtype=torch.float32, device=dev)
     cls = _cls_table(k, blk, dev)
     with nested_dispatch(output.numel()):
-        _smn_bwd_stats[(outer,)](output, g, sb, n_cols, k, k2, R=_RED_R,
-                                 RK=k2 >= 32)
+        if smnf_enabled() and n_cols * k >= 4 * _red_step(k):
+            _smn_red_flat[(outer,)](output, g, sb, n_cols, 0.0, k, k2,
+                                    LANES=_RED_LANES, STEP=_red_step(k), MODE=0)
+        else:
+            _smn_bwd_stats[(outer,)](output, g, sb, n_cols, k, k2, R=_RED_R,
+                                     RK=k2 >= 32)
         _smn_apply_bwd[(outer, _apply_grid(n_cols * k, blk))](
             dx, output, g, cls, sb, n_cols, k, k2, BLOCK=blk)
     return dx
