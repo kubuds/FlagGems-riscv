@@ -38,7 +38,12 @@ from .mm import mm, mm_out
 from .min import min_dim
 from .mv import mv
 from .native_layer_norm import layer_norm_backward, native_layer_norm
-from .log_softmax import log_softmax, log_softmax_out
+from .log_softmax import (
+    log_softmax,
+    log_softmax_backward,
+    log_softmax_backward_out,
+    log_softmax_out,
+)
 from .prod import prod, prod_dim
 from .logsumexp import logsumexp
 from .norm import norm, norm_scalar, norm_scalaropt_dim
@@ -258,6 +263,8 @@ __all__ = [
     "mean_dim",
     "max_dim",
     "log_softmax",
+    "log_softmax_backward",
+    "log_softmax_backward_out",
     "log_softmax_out",
     "prod",
     "prod_dim",

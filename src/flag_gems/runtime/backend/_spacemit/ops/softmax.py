@@ -566,6 +566,32 @@ def softmax(self, dim, half_to_float=False):
     return out_2d.view_as(inp)
 
 
+def _sb_composed16_enabled() -> bool:
+    """wave137: 16-bit backward takes the composed walk, not the fused generic
+    kernel (see log_softmax.py for the evidence)."""
+    return os.environ.get("FLAGGEMS_SPACEMIT_SOFTMAX_BWD_COMPOSED16", "1") != "0"
+
+
+def _sb_composed16(g, y) -> bool:
+    return (
+        _sb_composed16_enabled()
+        and y.dtype in (torch.float16, torch.bfloat16)
+        and g.dtype == y.dtype
+        and y.numel() > 0
+    )
+
+
+def _sb_composed(g, y, dim, input_dtype, grad_input=None):
+    yf = y.float()
+    gf = g.float()
+    s = torch.sum(gf * yf, dim=dim, keepdim=True)
+    dx = yf * (gf - s)
+    if grad_input is None:
+        grad_input = torch.empty_like(y, dtype=input_dtype)
+    grad_input.copy_(dx)
+    return grad_input
+
+
 def softmax_backward(grad_output, output, dim, input_dtype):
     # wave3 (campaign 1014night): direct two-loop kernels for the last-dim case.
     if _sb_fast_enabled() and _sb_ok(grad_output, output, dim, input_dtype):
@@ -582,6 +608,8 @@ def softmax_backward(grad_output, output, dim, input_dtype):
     smn = _smn_backward(grad_output, output, dim, input_dtype)
     if smn is not None:
         return smn
+    if _sb_composed16(grad_output, output):
+        return _sb_composed(grad_output, output, dim, input_dtype)
     logger.debug("GEMS_SPACEMIT SOFTMAX_VJP")
     with nested_dispatch(grad_output.numel()):
         return common_softmax_backward(grad_output, output, dim, input_dtype)
@@ -607,6 +635,10 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     smn = _smn_backward(grad_output, output, dim, input_dtype, grad_input=grad_input)
     if smn is not None:
         return smn
+    if _sb_composed16(grad_output, output) and isinstance(grad_input, torch.Tensor):
+        return _sb_composed(
+            grad_output, output, dim, input_dtype, grad_input=grad_input
+        )
     logger.debug("GEMS_SPACEMIT SOFTMAX_BACKWARD_OUT")
     return common_softmax_backward_out(
         grad_output, output, dim, input_dtype, grad_input=grad_input
