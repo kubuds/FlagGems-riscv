@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 
 import torch
 import triton
@@ -170,23 +171,53 @@ def mean_dim_kernel_plain(X, Mean, N, TILE_N: tl.constexpr):
     tl.store(Mean + row, acc / N)
 
 
+@triton.jit
+def _mean_nin_kernel(X, Out, N, K, TK: tl.constexpr):
+    """wave145: mean over a non-inner axis, no dim_compress copy.
+
+    Column block pid_k of row block pid_m: TK contiguous elements per row, N
+    rows, stride K.  TK divides K (caller guarantees it), so there is no mask
+    and the load is a straight 1-D vector read of TK*esize bytes.
+    """
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    base = pid_m * N * K + pid_k * TK
+    ks = tl.arange(0, TK)
+    acc = tl.zeros([TK], dtype=tl.float32)
+    for n in range(0, N):
+        acc += tl.load(X + base + n * K + ks).to(tl.float32)
+    tl.store(Out + pid_m * K + pid_k * TK + ks, (acc / N).to(Out.dtype.element_ty))
+
+
+def _nin_tile(k, dtype):
+    """Tile width for _mean_nin_kernel: 1024 for f32, 512 for 16-bit (measured
+    best on (64,1024,1024) dim=1: f32 16.9 vs 27.9 ms; f16 14.2 vs 19.7)."""
+    for tk in ((1024, 512, 256, 128) if dtype == torch.float32 else (512, 256, 128)):
+        if k % tk == 0:
+            return tk
+    return None
+
+
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
     logger.debug("GEMS_SPACEMIT MEAN_DIM")
 
-    # wave145 (measured, do NOT re-try blind): a non-inner reduction (the
-    # reduced axis is not the last one) pays dim_compress first - a permute +
-    # contiguous copy of the whole tensor - and under use_gems() that copy runs
-    # on the gems copy kernel at 43 MB/s, which is what makes (1024,1024,1024)
-    # dim=1 cost 92 s.  The generic flag_gems mean_dim reads the original layout
-    # (its non-inner vec kernel walks N rows of K contiguous elements, grid
-    # (M, K/512)) and is 60-250x faster - but it returns wrong values depending
-    # on process history: (64,1024,1024) f32 dim=1 came out 0/16384 elements
-    # wrong in one process and 7.7e-2 absolute wrong in another, 6/6 launches
-    # in a third.  That is the same launch-sequence-sensitive family as the
-    # softmax 2nd-launch bug (wave144), so the delegation was reverted.  Any
-    # future fast non-inner route must be validated with 3 fresh processes x 6
-    # launches against numpy fp64 before it ships, and must not reuse the
-    # generic non-inner vec kernel as-is.
+    # wave145: a non-inner reduction (the reduced axis is not the last one)
+    # used to pay dim_compress first - a permute + contiguous copy of the whole
+    # tensor - and under use_gems() that copy runs on the gems copy kernel at
+    # 43 MB/s, which is what made (1024,1024,1024) dim=1 cost 92 s (the same
+    # row-sum kernel alone costs 0.46 s on that shape).  The copy-free route is
+    # _mean_nin_kernel below: one program per (row block, TK column block), N
+    # strided loads of TK contiguous elements, f32 accumulator.  Measured on the
+    # public op (interleaved best-of-5, ms): (64,1024,1024) f32 dim=1
+    # 5331 -> 16.9, (256,1024,1024) 22479 -> 66.4, (8,4096,4096) 11466 -> 45.1,
+    # (4096,4096) dim=0 1455 -> 6.3, (1024,4096) dim=0 366 -> 1.8;
+    # f16 1035 -> 14.2, bf16 1040 -> 14.7.  3 fresh processes x 6 launches track
+    # numpy fp64.  Do NOT delegate to the generic flag_gems mean_dim instead: its
+    # non-inner vec kernel is the same speed class but returned wrong values
+    # depending on process history ((64,1024,1024) f32 0/16384 elements wrong in
+    # one process, 7.7e-2 absolute in another, 6/6 launches in a third; bf16
+    # produced NaN), the wave144 launch-sequence family.
+    # `FLAGGEMS_SPACEMIT_MEANNIN=0` restores dim_compress.
 
     if dtype is None:
         dtype = x.dtype
@@ -198,6 +229,28 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
 
     shape = list(x.shape)
     dim = [d % x.ndim for d in dim]
+    if (
+        x.is_contiguous()
+        and len(dim) == 1
+        and dim[0] != x.ndim - 1
+        and os.environ.get("FLAGGEMS_SPACEMIT_MEANNIN", "1") != "0"
+    ):
+        d0 = dim[0]
+        M0 = 1
+        for sz in shape[:d0]:
+            M0 *= sz
+        N0 = shape[d0]
+        K0 = x.numel() // (M0 * N0)
+        tk = _nin_tile(K0, x.dtype)
+        if tk is not None and N0 >= 2 and x.numel() >= (1 << 20):
+            shape[d0] = 1
+            out0 = torch.empty(shape, dtype=dtype, device=x.device)
+            with torch_device_fn.device(x.device):
+                _mean_nin_kernel[(M0, K0 // tk)](x, out0, N0, K0, TK=tk)
+            if not keepdim:
+                out0 = out0.squeeze(d0)
+            return out0
+
     x = dim_compress(x, dim)
     N = 1
     for i in dim:
