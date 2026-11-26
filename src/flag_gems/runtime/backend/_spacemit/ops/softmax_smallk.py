@@ -74,16 +74,36 @@ _APPLY_BLOCK = 2048  # apply/stat-apply: NCH chunks of this per program
 _APPLY_NCH = 3
 
 
-def _apply_cfg(k, nc_k):
+def _apply_cfg(k, nc_k, dtype=None):
     """wave136: chunk size per inner length.  K >= 4 wants 4 chunks of 4096
     (K=4 fwd 7.58 -> 6.87 / bwd 5.03 -> 4.12; K=16 20.8 -> 17.9 / 14.6 -> 12.1;
     (512,4096,8) 45.9 -> 34.5 / 32.7 -> 22.9); K=2 keeps 2048x3 (4.66 vs 5.94).
     BLOCK 16384 is a loss here (22.9 ms at K=2) - the reshape is [BLOCK//K, K].
     The chunk count is clamped to what the slab needs: at (64,1024,4) the slab is
     one 4096 block per outer, and asking for 4 chunks made three of them fully
-    masked (2.02 vs 1.63 ms)."""
+    masked (2.02 vs 1.63 ms).
+
+    wave142 (correctness): a 16-bit apply kernel compiled with BLOCK=4096 goes
+    silently wrong on its *second* launch in a process - the first
+    `stream_threads` programs (rows 0..7 at outer=200, all rows at outer=4)
+    compute from a garbage shift vector, then the third launch onwards is clean
+    again.  Reproduced on f16 and bf16 at K=4/8/16 for both the forward and the
+    backward apply, with and without the stats kernel in between, and with a
+    numpy read straight after the launch (so it is real memory, not a lazy read).
+    BLOCK=2048 and BLOCK=8192 are clean in the same harness, and f32 at 4096 is
+    clean too.  The 16-bit rule below is BLOCK 2048 (K=4) or 8192 (K>=8) with
+    NCH = cdiv(nc_k, BLOCK) - one program per outer slab where it fits; measured
+    on the public entries (interleaved best-of-5, ms, fwd/bwd): (200,2560,4)
+    5.98/3.22 -> 5.33/2.95, (200,2560,8) 10.19/5.43 -> 9.21/4.62, (200,2560,16)
+    15.29/8.90 -> 11.99/7.09, (512,4096,8) 29.20/16.70 -> 26.89/14.80; the one
+    measured loss is a small slab, (16,1024,16) 1.45/0.57 -> 1.53/0.60.
+    `FLAGGEMS_SPACEMIT_SMK4096=1` restores the old block for A/B."""
     if k < 4 or nc_k < 8192:
         return _APPLY_BLOCK, _APPLY_NCH       # unchanged wave134 behaviour
+    if dtype is not None and dtype != torch.float32 and \
+            os.environ.get("FLAGGEMS_SPACEMIT_SMK4096", "0") != "1":
+        blk = 2048 if k == 4 else 8192
+        return blk, min(8, triton.cdiv(nc_k, blk))
     return 4096, min(4, triton.cdiv(nc_k, 4096))
 
 
@@ -226,7 +246,7 @@ def smk_forward(inp, out, dim):
     if out.dtype != inp.dtype or not out.is_contiguous():
         return None
     outer, n_cols, k = _smk_geom(inp, dim)
-    blk, nch0 = _apply_cfg(k, n_cols * k)
+    blk, nch0 = _apply_cfg(k, n_cols * k, inp.dtype)
     nch = triton.cdiv(n_cols * k, nch0 * blk)
     dev = inp.device
     mb = torch.empty((outer, k), dtype=torch.float32, device=dev)
@@ -255,7 +275,7 @@ def smk_backward(grad_output, output, dim, input_dtype, grad_input=None):
         return None
     g = grad_output.contiguous()
     outer, n_cols, k = _smk_geom(output, dim)
-    blk, nch0 = _apply_cfg(k, n_cols * k)
+    blk, nch0 = _apply_cfg(k, n_cols * k, output.dtype)
     nch = triton.cdiv(n_cols * k, nch0 * blk)
     dev = output.device
     if grad_input is None:
