@@ -111,6 +111,21 @@ def _apply_cfg(k, nc_k, dtype=None):
     while f32 NCH=3 and every 16-bit variant tested stay clean.  The cap of 16
     keeps the static chunk loop bounded on wide slabs.
     `FLAGGEMS_SPACEMIT_SMK2=0` restores the 2048x3 K=2 chunk.
+
+    wave144 (mechanism, measured): the corruption is neither a launch-count
+    rule nor a missing kernel-to-kernel dependency.  A launch is synchronous
+    ((200,8192,2) f16 stats launch 2.0 ms, the readback right after 0.03 ms),
+    and the same call sequence is wrong in 3 of 3 fresh processes but correct
+    in 3 of 3 as soon as ANY extra work sits in the apply's path - a Python
+    closure around the launch that touches no data, a 1 ms sleep, a numpy read
+    of sb, or an unrelated triton launch all hide it.  The nested dispatch and
+    the safe (SPINE_TRITON_FORCE_NESTED_DISPATCH_1D=0) path are both affected.
+    The kernel therefore reads a slot whose content is left over from the
+    previous launch (host stack or runtime scratch) and the outcome depends on
+    the exact launch sequence, which is why one harness reports clean and
+    production fails.  Consequence: a config counts as safe only after 3 fresh
+    processes x 6 launches through the real public entry, repeated after any
+    edit in this file; f32 K=2 therefore stays on 2048 x 3.
     """
     if k == 2 and nc_k >= 8192 and dtype is not None and \
             dtype != torch.float32 and \

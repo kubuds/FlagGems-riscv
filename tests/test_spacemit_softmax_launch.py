@@ -132,3 +132,12 @@ def test_smallk_second_launch_is_correct():
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "SCANOK" in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_smalln_32768_tier_selection():
+    """wave144: the 16-bit 32768 chunk tier is a fill-rate rule, not a size rule."""
+    smn = _spacemit_op("softmax_smalln")
+    assert smn._apply_block(61440, 2) == 32768   # K=24, 2560 cols, fill 0.94
+    assert smn._apply_block(98304, 2) == 32768   # K=24, 4096 cols, fill 1.00
+    assert smn._apply_block(33280, 2) == 16384   # K=13, fill 0.51
+    assert smn._apply_block(61440, 4) == 16384   # f32 keeps 16384
