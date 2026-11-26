@@ -44,8 +44,10 @@ wave10 (1016pm):
 
 Coverage: f32/f16, contiguous, single trailing dim OR fully-flat reduction,
 numel >= 65536, row width in {512,1024,2048,4096,32768}, M divisible by the
-route's K (halving K is tried first). Everything else falls through to the
-generic implementations unchanged.
+route's K (halving K is tried first). wave146 adds the middle-axis route
+(_var_nin_kernel / _var_nin_kernel_m, no dim_compress copy) for any single
+non-first, non-last dim of a 3-D+ contiguous tensor with K >= 128. Everything
+else falls through to the generic implementations unchanged.
 
 Kill switch: FLAGGEMS_SPACEMIT_VAR_FAST=0 (fast paths only; the var_dim
 signature fix is always active).
@@ -368,3 +370,139 @@ def var_flat_launch(x, corr, want_mean=False, sqrt=False):
     if want_mean:
         return var_t, torch.tensor(m, dtype=x.dtype, device=x.device)
     return var_t
+
+
+# ---------------- wave146: middle-axis reduce, no dim_compress copy ----------
+# A single middle axis used to fall through to the generic route, which pays
+# dim_compress first (permute + contiguous of the whole tensor) and under
+# use_gems() that copy runs on the gems copy kernel at 43 MB/s: (64,1024,1024)
+# f32 dim=1 var cost 5775 ms against 563 ms for eager torch, var_mean 5769 vs
+# 536, f16 830 vs 210, (8,4096,4096) f32 12489 vs 1829.  _var_nin_kernel reads
+# the original layout instead - one program per (row block, TK column block),
+# N strided loads of TK contiguous elements, mean pass then squared-deviation
+# pass, both f32-accumulated (same numerics as the generic two-pass welford
+# kernel).  TK divides K (caller guarantees it), so no mask anywhere.
+
+
+@triton.jit
+def _var_nin_kernel(
+    X, Var, Mean, N, K, CORR,
+    SQRT: tl.constexpr, TK: tl.constexpr,
+):
+    """Two passes over the original layout; the mean is ALWAYS stored.
+
+    Do not make the mean store conditional on the op wanting it: with the
+    store removed (var/std rather than var_mean) the compiler stops keeping the
+    mean-pass accumulator as a vector and the second loop goes per-lane -
+    (64,1024,1024) f32 38.4 -> 122.1 ms at TK=1024, f16 (32,1024,1024)
+    14.3 -> 23.5 ms at TK=512.  var/std pass a scratch f32 slab instead.
+    """
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    base = pid_m * N * K + pid_k * TK
+    ks = tl.arange(0, TK)
+    acc = tl.zeros([TK], dtype=tl.float32)
+    for n in range(0, N):
+        acc += tl.load(X + base + n * K + ks).to(tl.float32)
+    mean = acc / N
+    acc_q = tl.zeros([TK], dtype=tl.float32)
+    for n in range(0, N):
+        d = tl.load(X + base + n * K + ks).to(tl.float32) - mean
+        acc_q += d * d
+    val = acc_q / (N - CORR)
+    if SQRT:
+        val = tl.sqrt(val)
+    off = pid_m * K + pid_k * TK + ks
+    tl.store(Var + off, val.to(Var.dtype.element_ty))
+    tl.store(Mean + off, mean.to(Mean.dtype.element_ty))
+
+
+def _vnin_tile(k, dtype):
+    """Tile width for _var_nin_kernel: 1024 for f32, 512 for 16-bit (same rule
+    as the wave145 non-inner mean; re-measured on this kernel below)."""
+    for tk in ((1024, 512, 256, 128) if dtype == torch.float32 else (512, 256, 128)):
+        if k % tk == 0:
+            return tk
+    return None
+
+
+@triton.jit
+def _var_nin_kernel_m(X, Var, Mean, N, K, CORR, SQRT: tl.constexpr, TK: tl.constexpr):
+    """Masked twin of _var_nin_kernel for K without a 128-wide divisor.
+
+    (16,1000,1000) f32 dim=1: 685 ms on the dim_compress fallback (0.11x of
+    eager 73) -> 32.7 ms at TK=512.  Keep TK off single-block shapes: K=1000
+    with TK=1024 (one nearly-empty block, 1024 lanes, 24 masked) measured
+    102.7 ms, so the rule below never picks TK > next_pow2(K).
+    """
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    ks = pid_k * TK + tl.arange(0, TK)
+    km = ks < K
+    base = pid_m * N * K
+    acc = tl.zeros([TK], dtype=tl.float32)
+    for n in range(0, N):
+        acc += tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+    mean = acc / N
+    acc_q = tl.zeros([TK], dtype=tl.float32)
+    for n in range(0, N):
+        v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+        d = tl.where(km, v - mean, 0.0)
+        acc_q += d * d
+    val = acc_q / (N - CORR)
+    if SQRT:
+        val = tl.sqrt(val)
+    off = pid_m * K + ks
+    tl.store(Var + off, val.to(Var.dtype.element_ty), mask=km)
+    tl.store(Mean + off, mean.to(Mean.dtype.element_ty), mask=km)
+
+
+def _vnin_masked_tile(k):
+    """(TK) for the masked path: 512 below K=2048, 1024 from there, never wider
+    than next_pow2(K) (a single mostly-masked block is 3x slower)."""
+    tk = 512 if k < 2048 else 1024
+    p2 = triton.next_power_of_2(k)
+    return min(tk, p2)
+
+
+def _vnin_cfg(k, dtype):
+    """(TK, masked) for the middle-axis route, or None when out of scope."""
+    tk = _vnin_tile(k, dtype)
+    if tk is not None:
+        return tk, False
+    if k >= 128:
+        return _vnin_masked_tile(k), True
+    return None
+
+
+def var_nin_launch(x, var_out, mean_out, M, N, K, corr, want_mean, sqrt) -> bool:
+    """Middle-dim var/std/var_mean on the original layout (no copy).
+
+    Returns False (caller falls through) when the shape or correction is out
+    of scope.  var_out/mean_out are the op's own output buffers (an M*K
+    contiguous slab, whatever the keepdim shape).  When the op does not want
+    the mean we still store it, into a scratch f32 slab: the store is what
+    keeps the mean pass in vector form (see _var_nin_kernel).
+    """
+    if N < 2 or N - float(corr) <= 0:
+        return False
+    cfg = _vnin_cfg(int(K), x.dtype)
+    if cfg is None:
+        return False
+    tk, masked = cfg
+    mo = mean_out
+    if mo is None:
+        mo = torch.empty(int(M) * int(K), dtype=torch.float32, device=x.device)
+    kern = _var_nin_kernel_m if masked else _var_nin_kernel
+    with torch_device_fn.device(x.device):
+        kern[(int(M), triton.cdiv(int(K), tk))](
+            x,
+            var_out,
+            mo,
+            int(N),
+            int(K),
+            float(corr),
+            SQRT=bool(sqrt),
+            TK=tk,
+        )
+    return True

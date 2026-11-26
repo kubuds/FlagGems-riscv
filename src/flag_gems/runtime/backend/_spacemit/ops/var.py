@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """spacemit vendor override: var / var_dim / var_correction / var_mean / std
-(campaign 1015pm wave7; wave10 additions).
+(campaign 1015pm wave7; wave10 additions; wave146 middle-axis route).
 
 1) Correctness fix (unconditional): aten.var.dim's schema is
    ``var.dim(Tensor self, int[1]? dim, bool unbiased, bool keepdim)`` - all
@@ -58,6 +58,7 @@ from .var_fast import (
     var_dim_mmk_launch,
     var_fast_enabled,
     var_flat_launch,
+    var_nin_launch,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,9 @@ def _fast_reduce(x, dim, corr, keepdim, want_mean=False, sqrt=False):
         c = _col_target(x, dim)
         if c is not None:
             return _col_reduce(x, c, corr, keepdim, want_mean, sqrt)
+        n = _nin_target(x, dim)
+        if n is not None:
+            return _nin_reduce(x, n, dim, corr, keepdim, want_mean, sqrt)
         return None
     M, N = t
     if N - float(corr) <= 0:
@@ -161,6 +165,63 @@ def _col_reduce(x, t, corr, keepdim, want_mean=False, sqrt=False):
             want_mean,
             sqrt,
         )
+    if not handled:
+        return None
+    if want_mean:
+        return var_out, mean_out
+    return var_out
+
+
+def _nin_target(x, dim):
+    """wave146: (M, N, K) when reducing a single MIDDLE axis of a contiguous
+    tensor (1..ndim-2).  dim=0 belongs to _col_target and the last axis to
+    _trailing_target; this is only reached when both declined.  Before it, a
+    middle-axis reduce fell through to the generic route and paid dim_compress
+    first - a permute + contiguous copy at 43 MB/s under use_gems(), which cost
+    more than the whole eager op ((64,1024,1024) f32 dim=1 var 5775 vs 563 ms).
+    """
+    if not var_fast_enabled():
+        return None
+    if x.dtype not in _FAST_DTYPES or not x.is_contiguous():
+        return None
+    if dim is None or x.numel() < _FAST_MIN_NUMEL:
+        return None
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    if len(dims) != 1 or x.ndim < 3:
+        return None
+    d = dims[0] % x.ndim
+    if d == 0 or d == x.ndim - 1:
+        return None
+    M = 1
+    for s in x.shape[:d]:
+        M *= s
+    N = x.shape[d]
+    if M <= 0 or N <= 1:
+        return None
+    K = x.numel() // (M * N)
+    if K <= 0:
+        return None
+    return int(M), int(N), int(K)
+
+
+def _nin_reduce(x, t, dim, corr, keepdim, want_mean=False, sqrt=False):
+    """wave146: var/std/var_mean over a middle axis on the original layout."""
+    M, N, K = t
+    if N - float(corr) <= 0:
+        return None
+    d = (dim if isinstance(dim, int) else dim[0]) % x.ndim
+    shape = list(x.shape)
+    if keepdim:
+        shape[d] = 1
+    else:
+        shape.pop(d)
+    var_out = torch.empty(shape, dtype=x.dtype, device=x.device)
+    mean_out = (
+        torch.empty(shape, dtype=x.dtype, device=x.device) if want_mean else None
+    )
+    handled = var_nin_launch(
+        x, var_out, mean_out, M, N, K, corr, want_mean, sqrt
+    )
     if not handled:
         return None
     if want_mean:
