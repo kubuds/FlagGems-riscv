@@ -97,7 +97,26 @@ def _apply_cfg(k, nc_k, dtype=None):
     5.98/3.22 -> 5.33/2.95, (200,2560,8) 10.19/5.43 -> 9.21/4.62, (200,2560,16)
     15.29/8.90 -> 11.99/7.09, (512,4096,8) 29.20/16.70 -> 26.89/14.80; the one
     measured loss is a small slab, (16,1024,16) 1.45/0.57 -> 1.53/0.60.
-    `FLAGGEMS_SPACEMIT_SMK4096=1` restores the old block for A/B."""
+    `FLAGGEMS_SPACEMIT_SMK4096=1` restores the old block for A/B.
+
+    wave143 (K=2 and the same silent-miscompile family): K=2 was still on the
+    wave134 2048x3 chunking, which leaves 2..16 programs per slab once nc_k
+    grows.  One program per outer slab - 2048 x cdiv(nc_k, 2048) - measured on
+    the public entries (interleaved best-of-5, ms, fwd/bwd): (200,4096,2) f16
+    6.79/3.99 -> 5.42/2.97, (200,8192,2) 9.83/5.85 -> 7.03/3.90, (200,16384,2)
+    15.29/10.11 -> 9.86/5.79; bf16 the same 20-28%, small-outer shapes
+    (4,8192,2) 1.24/0.47 -> 1.20/0.46.  f32 must NOT follow: BLOCK=2048 with
+    NCH >= 4 compiles into the same second-launch corruption ((200,4096,2) f32
+    dx 5e-8 -> 7.5e-3 on launch 2 at NCH=4, and (200,8192,2) 5.9e-3 at NCH=8),
+    while f32 NCH=3 and every 16-bit variant tested stay clean.  The cap of 16
+    keeps the static chunk loop bounded on wide slabs.
+    `FLAGGEMS_SPACEMIT_SMK2=0` restores the 2048x3 K=2 chunk.
+    """
+    if k == 2 and nc_k >= 8192 and dtype is not None and \
+            dtype != torch.float32 and \
+            os.environ.get("FLAGGEMS_SPACEMIT_SMK4096", "0") != "1" and \
+            os.environ.get("FLAGGEMS_SPACEMIT_SMK2", "1") != "0":
+        return 2048, min(16, triton.cdiv(nc_k, 2048))
     if k < 4 or nc_k < 8192:
         return _APPLY_BLOCK, _APPLY_NCH       # unchanged wave134 behaviour
     if dtype is not None and dtype != torch.float32 and \
