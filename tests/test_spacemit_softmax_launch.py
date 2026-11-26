@@ -200,3 +200,61 @@ def test_smallk_k2_f32_slab_config_is_clean():
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "SCANOK" in proc.stdout, proc.stdout + proc.stderr
+
+
+_SMN8_SCRIPT = textwrap.dedent(
+    """
+    import numpy as np
+    import torch
+    import triton
+    from triton.backends.spine_triton.driver import CPUDriver
+
+    triton.runtime.driver.set_active(CPUDriver())
+    import flag_gems  # noqa: E402
+
+    CASES = [(torch.float16, (200, 4096, 24)), (torch.bfloat16, (200, 2560, 24))]
+    bad = 0
+    with flag_gems.use_gems():
+        for dt, shape in CASES:
+            torch.manual_seed(0)
+            x = torch.randn(shape, dtype=dt)
+            g = torch.randn_like(x)
+            xn = x.double().numpy()
+            m = xn.max(1, keepdims=True)
+            e_ = np.exp(xn - m)
+            ref = e_ / e_.sum(1, keepdims=True)
+            refd = ref * (g.double().numpy() - (ref * g.double().numpy()).sum(1, keepdims=True))
+            for r in range(8):
+                y = torch.softmax(x, 1)
+                dx = torch.ops.aten._softmax_backward_data(g, y, 1, dt)
+                ey = float(np.abs(y.double().numpy() - ref).max())
+                ed = float(np.abs(dx.double().numpy() - refd).max())
+                print("%s r%d y=%.2e dx=%.2e" % (shape, r, ey, ed), flush=True)
+                if ey > 2e-2 or ed > 3e-2:
+                    bad += 1
+    print("SCANOK" if bad == 0 else "SCANBAD %d" % bad, flush=True)
+    raise SystemExit(0 if bad == 0 else 1)
+    """
+)
+
+
+def test_smalln_32768_tier_launch_stress():
+    """wave145: the 16-bit 32768 chunk tier must survive 8 launches in a fresh
+    process (wave144 measured 4 launches by hand; this pins it)."""
+    pytest.importorskip("torch")
+    smn = _spacemit_op("softmax_smalln")
+    assert smn._apply_block(98304, 2) == 32768
+    pytest.importorskip("triton.backends.spine_triton.driver")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(root, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-c", _SMN8_SCRIPT],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=1200,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SCANOK" in proc.stdout, proc.stdout + proc.stderr

@@ -173,6 +173,21 @@ def mean_dim_kernel_plain(X, Mean, N, TILE_N: tl.constexpr):
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
     logger.debug("GEMS_SPACEMIT MEAN_DIM")
 
+    # wave145 (measured, do NOT re-try blind): a non-inner reduction (the
+    # reduced axis is not the last one) pays dim_compress first - a permute +
+    # contiguous copy of the whole tensor - and under use_gems() that copy runs
+    # on the gems copy kernel at 43 MB/s, which is what makes (1024,1024,1024)
+    # dim=1 cost 92 s.  The generic flag_gems mean_dim reads the original layout
+    # (its non-inner vec kernel walks N rows of K contiguous elements, grid
+    # (M, K/512)) and is 60-250x faster - but it returns wrong values depending
+    # on process history: (64,1024,1024) f32 dim=1 came out 0/16384 elements
+    # wrong in one process and 7.7e-2 absolute wrong in another, 6/6 launches
+    # in a third.  That is the same launch-sequence-sensitive family as the
+    # softmax 2nd-launch bug (wave144), so the delegation was reverted.  Any
+    # future fast non-inner route must be validated with 3 fresh processes x 6
+    # launches against numpy fp64 before it ships, and must not reuse the
+    # generic non-inner vec kernel as-is.
+
     if dtype is None:
         dtype = x.dtype
     if dim is None:
