@@ -190,11 +190,29 @@ def _mean_nin_kernel(X, Out, N, K, TK: tl.constexpr):
 
 
 def _nin_tile(k, dtype):
-    """Tile width for _mean_nin_kernel: 1024 for f32, 512 for 16-bit (measured
-    best on (64,1024,1024) dim=1: f32 16.9 vs 27.9 ms; f16 14.2 vs 19.7)."""
-    for tk in ((1024, 512, 256, 128) if dtype == torch.float32 else (512, 256, 128)):
+    """Tile width for _mean_nin_kernel: f32 min(K, 2048); 16-bit
+    clamp(K//2, 256, 2048).
+
+    wave146: the flat 1024/512 rule was measured on K=1024 only and is not the
+    optimum once the inner width grows - the tile is a straight 1-D read of
+    TK*esize bytes, so it needs to scale with K.  Kernel-level ms, (shape, M)
+    f32: (16,1024,2048) TK=2048 8.4 vs 1024 13.4; (8,4096,4096) 2048 33.8 vs
+    1024 44.4 vs 512 66.5; (32,1024,512) 512 4.4 vs 256 6.8; (64,1024,1024)
+    1024 16.9 vs 512 27.9.  16-bit: (8,4096,4096) f16 2048 28.5 vs 1024 33.1
+    vs 512 52.2, bf16 28.1; (16,1024,2048) f16 1024 14.3 vs 512 16.0;
+    (16,1024,1024) f16 512 3.8 vs 1024 5.1; (64,1024,512) f16 256 7.9 vs 512
+    10.0; (64,1024,256) f16 256 5.2 vs 128 5.4.  Falls back to the largest
+    power-of-two divisor below the target, then None (dim_compress).
+    """
+    if dtype == torch.float32:
+        target = min(k, 2048)
+    else:
+        target = min(max(k // 2, 256), 2048)
+    tk = 1 << (target.bit_length() - 1)
+    while tk >= 128:
         if k % tk == 0:
             return tk
+        tk //= 2
     return None
 
 

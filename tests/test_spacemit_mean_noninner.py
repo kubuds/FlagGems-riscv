@@ -45,12 +45,17 @@ def _spacemit_op(name):
 def test_nin_tile_selection():
     torch = pytest.importorskip("torch")
     mn = _spacemit_op("mean")
-    # f32 prefers 1024-wide tiles, 16-bit 512 (measured on (64,1024,1024) dim=1)
+    # wave146: the tile scales with K - f32 min(K, 2048), 16-bit
+    # clamp(K//2, 256, 2048); a flat 1024/512 was only right at K=1024
     assert mn._nin_tile(1024, torch.float32) == 1024
-    assert mn._nin_tile(4096, torch.float32) == 1024
     assert mn._nin_tile(512, torch.float32) == 512
-    assert mn._nin_tile(20480, torch.float32) == 1024
+    assert mn._nin_tile(2048, torch.float32) == 2048
+    assert mn._nin_tile(4096, torch.float32) == 2048
+    assert mn._nin_tile(20480, torch.float32) == 2048
     assert mn._nin_tile(1024, torch.float16) == 512
+    assert mn._nin_tile(2048, torch.float16) == 1024
+    assert mn._nin_tile(4096, torch.bfloat16) == 2048
+    assert mn._nin_tile(512, torch.float16) == 256
     assert mn._nin_tile(256, torch.bfloat16) == 256
     # nothing divides -> the kernel cannot run without masks, stay on the copy
     assert mn._nin_tile(1000, torch.float32) is None
@@ -68,7 +73,8 @@ _NIN_SCRIPT = textwrap.dedent(
     import flag_gems  # noqa: E402
 
     CASES = [((64, 1024, 1024), torch.float32, 1), ((64, 1024, 1024), torch.float16, 1),
-             ((16, 512, 512), torch.bfloat16, 1), ((1024, 4096), torch.float32, 0)]
+             ((16, 512, 512), torch.bfloat16, 1), ((1024, 4096), torch.float32, 0),
+             ((16, 1024, 2048), torch.float32, 1), ((8, 4096, 4096), torch.float16, 1)]
     bad = 0
     with flag_gems.use_gems():
         for shape, dt, dim in CASES:
