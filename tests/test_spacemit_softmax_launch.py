@@ -51,15 +51,18 @@ def test_smallk_16bit_apply_never_uses_block_4096():
                 assert nch >= 1
 
 
-def test_smallk_f32_apply_config_unchanged():
+def test_smallk_f32_apply_config():
     torch = pytest.importorskip("torch")
     smk = _spacemit_op("softmax_smallk")
-    # f32 is clean at 4096 and keeps the wave134 configuration.
+    # f32 is clean at 4096 and keeps the wave134 configuration for K >= 4.
     assert smk._apply_cfg(8, 20480, torch.float32) == (4096, 4)
-    # K=2 f32 stays on 2048x3: BLOCK=2048 with NCH >= 4 hits the same
-    # second-launch miscompile (dx 5e-8 -> 7.5e-3 on launch 2), see wave143.
-    assert smk._apply_cfg(2, 16384, torch.float32) == (2048, 3)
-    # Below the wave134 thresholds every dtype keeps the 2048 x 3 chunk.
+    # K=2 f32: 2048 with NCH >= 4 hits the second-launch miscompile (wave143),
+    # 4096 does not (wave145), so K=2 rides 4096 one program per outer slab.
+    assert smk._apply_cfg(2, 16384, torch.float32) == (4096, 4)
+    assert smk._apply_cfg(2, 8192, torch.float32) == (4096, 2)
+    assert smk._apply_cfg(2, 32768, torch.float32) == (4096, 4)   # capped at 4
+    # Narrow slabs stay on the wave134 chunk for every dtype.
+    assert smk._apply_cfg(2, 4096, torch.float32) == (2048, 3)
     assert smk._apply_cfg(8, 4096, torch.float16) == (2048, 3)
 
 
@@ -141,3 +144,59 @@ def test_smalln_32768_tier_selection():
     assert smn._apply_block(98304, 2) == 32768   # K=24, 4096 cols, fill 1.00
     assert smn._apply_block(33280, 2) == 16384   # K=13, fill 0.51
     assert smn._apply_block(61440, 4) == 16384   # f32 keeps 16384
+
+
+
+_K2F_SCRIPT = textwrap.dedent(
+    """
+    import torch
+    import triton
+    from triton.backends.spine_triton.driver import CPUDriver
+
+    triton.runtime.driver.set_active(CPUDriver())
+    import flag_gems  # noqa: E402
+
+    torch.manual_seed(0)
+    x = torch.randn((200, 8192, 2), dtype=torch.float32)
+    g = torch.randn_like(x)
+    ref = torch.softmax(x.double(), 1)
+    refd = ref * (g.double() - (ref * g.double()).sum(1, keepdim=True))
+    bad = 0
+    with flag_gems.use_gems():
+        for r in range(6):
+            y = torch.softmax(x, 1)
+            dx = torch.ops.aten._softmax_backward_data(g, y, 1, torch.float32)
+            ey = (y.double() - ref).abs().max().item()
+            ed = (dx.double() - refd).abs().max().item()
+            print("r%d y=%.2e dx=%.2e" % (r, ey, ed), flush=True)
+            if ey > 1e-5 or ed > 1e-5:
+                bad += 1
+    print("SCANOK" if bad == 0 else "SCANBAD %d" % bad, flush=True)
+    raise SystemExit(0 if bad == 0 else 1)
+    """
+)
+
+
+def test_smallk_k2_f32_slab_config_is_clean():
+    """wave145: the f32 K=2 one-program-per-slab config must survive the
+    second launch in a fresh process (public entries, 6 launches)."""
+    pytest.importorskip("torch")
+    smk = _spacemit_op("softmax_smallk")
+    import torch as _t
+    assert smk._apply_cfg(2, 16384, _t.float32)[0] == 4096
+    pytest.importorskip("triton.backends.spine_triton.driver")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(root, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env.pop("FLAGGEMS_SPACEMIT_SMK2F", None)
+    env.pop("FLAGGEMS_SPACEMIT_SMK4096", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", _K2F_SCRIPT],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SCANOK" in proc.stdout, proc.stdout + proc.stderr

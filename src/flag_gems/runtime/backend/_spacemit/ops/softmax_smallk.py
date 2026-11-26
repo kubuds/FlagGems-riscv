@@ -112,6 +112,23 @@ def _apply_cfg(k, nc_k, dtype=None):
     keeps the static chunk loop bounded on wide slabs.
     `FLAGGEMS_SPACEMIT_SMK2=0` restores the 2048x3 K=2 chunk.
 
+    wave145 (f32 K=2, the wave143 19-24%): BLOCK 4096 is clean for f32 while
+    2048 with NCH >= 4 is not, so K=2 f32 takes 4096 x min(4, cdiv(nc_k, 4096))
+    - one program per outer slab up to a 4-chunk cap.  Public entries
+    (interleaved best-of-5, ms, fwd/bwd): (200,4096,2) 7.13/4.40 -> 6.10/3.38,
+    (200,8192,2) 10.45/7.27 -> 8.33/5.78, (200,16384,2) 18.64/12.86 ->
+    14.33/9.90 (-14%/-23%, -20%/-20%, -23%/-23%); errors bit-identical to the
+    2048 x 3 route.  Stress: 3 fresh processes x 6 launches through the public
+    entry are clean on (200,4096,2), (512,4096,2), (200,8192,2), (200,16384,2),
+    (4,8192,2); nc_k < 8192 keeps 2048 x 3.
+    Fusing stats+apply into ONE launch was measured as the structural
+    alternative and rejected: it removes the second-launch hazard by
+    construction (no kernel reads a shift vector another launch wrote) and is
+    correct in 3/3 fresh processes, but one program per outer is 2.2x slower on
+    16-bit ((200,8192,2) f16 bwd 3.74 -> 8.4 ms) and only flat on f32, because
+    the apply pass loses the 8x program parallelism the chunked grid provides.
+    `FLAGGEMS_SPACEMIT_SMK2F=0` restores 2048 x 3 for K=2 f32.
+
     wave144 (mechanism, measured): the corruption is neither a launch-count
     rule nor a missing kernel-to-kernel dependency.  A launch is synchronous
     ((200,8192,2) f16 stats launch 2.0 ms, the readback right after 0.03 ms),
@@ -132,6 +149,9 @@ def _apply_cfg(k, nc_k, dtype=None):
             os.environ.get("FLAGGEMS_SPACEMIT_SMK4096", "0") != "1" and \
             os.environ.get("FLAGGEMS_SPACEMIT_SMK2", "1") != "0":
         return 2048, min(16, triton.cdiv(nc_k, 2048))
+    if k == 2 and nc_k >= 8192 and dtype == torch.float32 and \
+            os.environ.get("FLAGGEMS_SPACEMIT_SMK2F", "1") != "0":
+        return 4096, min(4, triton.cdiv(nc_k, 4096))
     if k < 4 or nc_k < 8192:
         return _APPLY_BLOCK, _APPLY_NCH       # unchanged wave134 behaviour
     if dtype is not None and dtype != torch.float32 and \
