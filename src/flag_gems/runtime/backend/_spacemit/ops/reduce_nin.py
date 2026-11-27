@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""wave147/148: copy-free amax / amin / norm over a non-inner axis.
+"""wave147/148/149: copy-free amax / amin / norm over a non-inner axis.
 
 The generic route for a non-last reduce calls dim_compress() first: permute +
 contiguous, which under use_gems() runs on this backend's copy kernel at
@@ -23,31 +23,54 @@ against 6.0.
 
 These kernels read the original layout: one program per (row block, TK column
 block), N strided loads of TK contiguous elements, f32 accumulator. TK divides
-K on the unmasked kernel; the _m twins mask the tail (K without a 128-wide
-divisor, e.g. 1000 or 999).
+K on the unmasked kernel; the masked variant masks the tail (K without a
+128-wide divisor, e.g. 1000 or 999).
 
 Coverage: contiguous f32/f16/bf16, single dim, ndim >= 2, numel >= 65536,
 K >= 2. dim=0 rides the same kernel (M=1, one program per TK column block over
 the outer axis). Everything else falls through to the generic implementations.
 
-wave148 (a) narrow trailing dims, K < 64: the sweet spot is half a row per
-program - (4,2048,2048,8) f32 dim=2 amax 3699.7 ms generic -> 176.2 with TK=4
-(TK=8 was 450, TK=2 260); K=16 takes TK=8 (80.8 vs 114.1 at TK=4), K=24 TK=8
-(37.1 vs 55.0), K=12 TK=4 (50.9 vs 71.4 at 8), K=32 TK=16 (177.1 vs 1064.6 at
-TK=32; f16 213.0 vs 1128.9), K=40 TK=8-16 (48.7/53.6 vs 90.2 at 32), K=48
-TK=16 (37.3 vs 57.5 at 8), K=56 TK=8-16 (67.8/69.6 vs 93.8 at 32).  Hence
-narrow K uses clamp(floor_pow2(K/2), 2, 16) = the half-row rule.
-K >= 64 keeps the wave147 tiers (K=64 f32 full-row is the best of that family;
-f16 K=64 is a known 16-bit full-row cliff, left for a later wave).
-wave148 (b) ord=1 / +inf / -inf over a non-inner axis: abs-sum / abs-max /
-abs-min ride the same skeleton (the last-dim row kernels of wave19 only cover
-the inner axis).
+Tile selection
+--------------
+wave148: narrow trailing dims, K < 64: half a row per program -
+(4,2048,2048,8) f32 dim=2 amax 3699.7 ms generic -> 176.2 with TK=4 (TK=8 was
+450, TK=2 260); K=16 takes TK=8 (80.8 vs 114.1 at TK=4), K=24 TK=8 (37.1 vs
+55.0), K=12 TK=4 (50.9 vs 71.4 at 8), K=32 TK=16 (177.1 vs 1064.6 at TK=32),
+K=40 TK=8-16 (48.7/53.6 vs 90.2 at 32), K=48 TK=16 (37.3 vs 57.5 at 8), K=56
+TK=8-16 (67.8/69.6 vs 93.8 at 32).  Hence narrow K uses
+clamp(floor_pow2(K/2), 2, 16).
 
-f32 sums are single-pass and N-long axes lose accuracy (6.9e-6 relative at
-N=40999 against the 1.3e-6 norm contract), so ssq/abssum on f32 fall back to
-the generic route when N > 4096.  max/min are exact and take any N.
+wave149: 16-bit K in [64, 128) takes TK=32, not the full row.  Full row was
+172.6 ms at K=64 against 74.3 (TK=32) and 55.0 (TK=16); with the unroll below
+TK=32 wins outright (31.6 bf16 / 32.4 f16 against 35.2 at TK=16).  K=96:
+TK=32 28.9 vs TK=16 35.0.  K=128 keeps the full row (16.6 vs 31.5 at TK=64).
+f32 K=64 keeps the full row (16.9; TK=32 75.4).
 
-Kill switch: FLAGGEMS_SPACEMIT_REDNIN=0.
+Unrolling
+---------
+wave149: the narrow-K loops were bound by loop overhead - one 8-32 B load per
+iteration.  Loading U rows per iteration into a part accumulator is
+bit-identical for max/min and strictly more accurate for the sums (two-level
+accumulation).  Measured (ms, cur -> best):
+(4,2048,2048,8) f32 amax 201 -> 125.5 (U=8), f16 194 -> 88.1 (U=8);
+(2,2048,2048,8,4) f16 204 -> 122.8 (U=4); (2,1024,1024,36) 131.9 -> 100.0;
+(1,1024,1024,64) f32 16.9 -> 11.1 (U=4), f16 172.6 -> 32.4 (TK=32, U=4);
+(4,2048,2048,8) ssq 196.3 -> 113.2 (U=8).
+Large tiles do not unroll: (64,1024,1024) TK=1024 f32 max 16.5 -> 74.5 at U=2
+and ssq 18.7 -> 77.5; K=128 16-bit max 16.6 -> 27.4 at U=2.  So U=8 for
+TK<=8, U=4 for TK<=64, and for TK>=128 U=2 only on 16-bit sums (ssq (1,1024,
+512,128) f16 18.2 -> 13.7), U=1 everywhere else.
+
+Long f32 sums
+-------------
+Single-pass f32 accumulation drifts past the norm contract on long axes
+(6.9e-6 relative on (200,40999,3) dim=1 ord=2 against 1.3e-6).  wave149 keeps
+the fast route with a two-level accumulator: the unrolled part stays f32 and
+the outer accumulator is f64 when N > 4096.  (200,40999,3) 92.6 -> 77.0 ms,
+error 7.4e-6 -> 3.7e-8; (64,16384,64) 19.8 -> 13.3 ms, 3.5e-6 -> 5.9e-8;
+(4,65536,32) 6.2 -> 5.0 ms.  Exact ops (max/min) never need the f64 carrier.
+
+Kill switch: FLAGGEMS_SPACEMIT_REDNIN=0; FLAGGEMS_SPACEMIT_NINU=0 forces U=1.
 """
 
 import os
@@ -63,11 +86,10 @@ _MIN_NUMEL = 65536
 _MIN_K = 2
 _NARROW_K = 64
 _NARROW_MAX_TK = 16
-# wave148: f32 sums are accumulated in one pass; a long axis drifts past the
-# norm contract (measured 6.9e-6 relative on (200,40999,3) dim=1 ord=2, limit
-# 1.3e-6).  Exact ops (max/min) are unaffected and keep any N.
+# wave149: f32 sums switch the outer accumulator to f64 above this length; the
+# f32 inner part is at most U terms, so the drift stays at the rounding floor.
 _ACC_OPS = ("ssq", "abssum")
-_MAX_ACC_N = 4096
+_ACC64_N = 4096
 
 
 def reduce_nin_enabled() -> bool:
@@ -75,172 +97,257 @@ def reduce_nin_enabled() -> bool:
 
 
 @triton.jit
-def _nin_max_kernel(X, Out, N, K, TK: tl.constexpr):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    base = pid_m * N * K + pid_k * TK
-    ks = tl.arange(0, TK)
-    acc = tl.full([TK], float("-inf"), tl.float32)
-    for n in range(0, N):
-        acc = tl.maximum(acc, tl.load(X + base + n * K + ks).to(tl.float32))
-    tl.store(Out + pid_m * K + pid_k * TK + ks, acc.to(Out.dtype.element_ty))
-
-
-@triton.jit
-def _nin_min_kernel(X, Out, N, K, TK: tl.constexpr):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    base = pid_m * N * K + pid_k * TK
-    ks = tl.arange(0, TK)
-    acc = tl.full([TK], float("inf"), tl.float32)
-    for n in range(0, N):
-        acc = tl.minimum(acc, tl.load(X + base + n * K + ks).to(tl.float32))
-    tl.store(Out + pid_m * K + pid_k * TK + ks, acc.to(Out.dtype.element_ty))
-
-
-@triton.jit
-def _nin_ssq_kernel(X, Out, N, K, TK: tl.constexpr):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    base = pid_m * N * K + pid_k * TK
-    ks = tl.arange(0, TK)
-    acc = tl.zeros([TK], dtype=tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks).to(tl.float32)
-        acc += v * v
-    tl.store(Out + pid_m * K + pid_k * TK + ks, tl.sqrt(acc).to(Out.dtype.element_ty))
-
-
-@triton.jit
-def _nin_max_kernel_m(X, Out, N, K, TK: tl.constexpr):
+def _nin_max_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
     ks = pid_k * TK + tl.arange(0, TK)
     km = ks < K
     base = pid_m * N * K
     acc = tl.full([TK], float("-inf"), tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks, mask=km, other=float("-inf")).to(tl.float32)
-        acc = tl.maximum(acc, v)
-    tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    if U == 1:
+        for n in range(0, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=float("-inf")).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            acc = tl.maximum(acc, v)
+    else:
+        full = (N // U) * U
+        for n0 in range(0, full, U):
+            for j in tl.static_range(U):
+                if KM:
+                    v = tl.load(X + base + (n0 + j) * K + ks, mask=km, other=float("-inf")).to(tl.float32)
+                else:
+                    v = tl.load(X + base + (n0 + j) * K + ks).to(tl.float32)
+                acc = tl.maximum(acc, v)
+        for n in range(full, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=float("-inf")).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            acc = tl.maximum(acc, v)
+    if KM:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    else:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty))
 
 
 @triton.jit
-def _nin_min_kernel_m(X, Out, N, K, TK: tl.constexpr):
+def _nin_min_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
     ks = pid_k * TK + tl.arange(0, TK)
     km = ks < K
     base = pid_m * N * K
     acc = tl.full([TK], float("inf"), tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks, mask=km, other=float("inf")).to(tl.float32)
-        acc = tl.minimum(acc, v)
-    tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    if U == 1:
+        for n in range(0, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=float("inf")).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            acc = tl.minimum(acc, v)
+    else:
+        full = (N // U) * U
+        for n0 in range(0, full, U):
+            for j in tl.static_range(U):
+                if KM:
+                    v = tl.load(X + base + (n0 + j) * K + ks, mask=km, other=float("inf")).to(tl.float32)
+                else:
+                    v = tl.load(X + base + (n0 + j) * K + ks).to(tl.float32)
+                acc = tl.minimum(acc, v)
+        for n in range(full, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=float("inf")).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            acc = tl.minimum(acc, v)
+    if KM:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    else:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty))
 
 
 @triton.jit
-def _nin_ssq_kernel_m(X, Out, N, K, TK: tl.constexpr):
+def _nin_absmax_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
     ks = pid_k * TK + tl.arange(0, TK)
     km = ks < K
     base = pid_m * N * K
     acc = tl.zeros([TK], dtype=tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
-        acc += v * v
-    tl.store(Out + pid_m * K + ks, tl.sqrt(acc).to(Out.dtype.element_ty), mask=km)
+    if U == 1:
+        for n in range(0, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            acc = tl.maximum(acc, tl.abs(v))
+    else:
+        full = (N // U) * U
+        for n0 in range(0, full, U):
+            for j in tl.static_range(U):
+                if KM:
+                    v = tl.load(X + base + (n0 + j) * K + ks, mask=km, other=0.0).to(tl.float32)
+                else:
+                    v = tl.load(X + base + (n0 + j) * K + ks).to(tl.float32)
+                acc = tl.maximum(acc, tl.abs(v))
+        for n in range(full, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            acc = tl.maximum(acc, tl.abs(v))
+    if KM:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    else:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty))
 
 
 @triton.jit
-def _nin_absmax_kernel(X, Out, N, K, TK: tl.constexpr):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    base = pid_m * N * K + pid_k * TK
-    ks = tl.arange(0, TK)
-    acc = tl.zeros([TK], dtype=tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks).to(tl.float32)
-        acc = tl.maximum(acc, tl.abs(v))
-    tl.store(Out + pid_m * K + pid_k * TK + ks, acc.to(Out.dtype.element_ty))
-
-
-@triton.jit
-def _nin_absmin_kernel(X, Out, N, K, TK: tl.constexpr):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    base = pid_m * N * K + pid_k * TK
-    ks = tl.arange(0, TK)
-    acc = tl.full([TK], float("inf"), tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks).to(tl.float32)
-        acc = tl.minimum(acc, tl.abs(v))
-    tl.store(Out + pid_m * K + pid_k * TK + ks, acc.to(Out.dtype.element_ty))
-
-
-@triton.jit
-def _nin_abssum_kernel(X, Out, N, K, TK: tl.constexpr):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    base = pid_m * N * K + pid_k * TK
-    ks = tl.arange(0, TK)
-    acc = tl.zeros([TK], dtype=tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks).to(tl.float32)
-        acc += tl.abs(v)
-    tl.store(Out + pid_m * K + pid_k * TK + ks, acc.to(Out.dtype.element_ty))
-
-
-@triton.jit
-def _nin_absmax_kernel_m(X, Out, N, K, TK: tl.constexpr):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    ks = pid_k * TK + tl.arange(0, TK)
-    km = ks < K
-    base = pid_m * N * K
-    acc = tl.zeros([TK], dtype=tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
-        acc = tl.maximum(acc, tl.abs(v))
-    tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
-
-
-@triton.jit
-def _nin_absmin_kernel_m(X, Out, N, K, TK: tl.constexpr):
+def _nin_absmin_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
     ks = pid_k * TK + tl.arange(0, TK)
     km = ks < K
     base = pid_m * N * K
     acc = tl.full([TK], float("inf"), tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks, mask=km, other=float("inf")).to(tl.float32)
-        acc = tl.minimum(acc, tl.abs(v))
-    tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    if U == 1:
+        for n in range(0, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=float("inf")).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            acc = tl.minimum(acc, tl.abs(v))
+    else:
+        full = (N // U) * U
+        for n0 in range(0, full, U):
+            for j in tl.static_range(U):
+                if KM:
+                    v = tl.load(X + base + (n0 + j) * K + ks, mask=km, other=float("inf")).to(tl.float32)
+                else:
+                    v = tl.load(X + base + (n0 + j) * K + ks).to(tl.float32)
+                acc = tl.minimum(acc, tl.abs(v))
+        for n in range(full, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=float("inf")).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            acc = tl.minimum(acc, tl.abs(v))
+    if KM:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    else:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty))
 
 
 @triton.jit
-def _nin_abssum_kernel_m(X, Out, N, K, TK: tl.constexpr):
+def _nin_ssq_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.constexpr, ACC64: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
     ks = pid_k * TK + tl.arange(0, TK)
     km = ks < K
     base = pid_m * N * K
-    acc = tl.zeros([TK], dtype=tl.float32)
-    for n in range(0, N):
-        v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
-        acc += tl.abs(v)
-    tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    if ACC64:
+        acc = tl.zeros([TK], dtype=tl.float64)
+    else:
+        acc = tl.zeros([TK], dtype=tl.float32)
+    if U == 1:
+        for n in range(0, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            if ACC64:
+                acc += (v * v).to(tl.float64)
+            else:
+                acc += v * v
+    else:
+        full = (N // U) * U
+        for n0 in range(0, full, U):
+            part = tl.zeros([TK], dtype=tl.float32)
+            for j in tl.static_range(U):
+                if KM:
+                    v = tl.load(X + base + (n0 + j) * K + ks, mask=km, other=0.0).to(tl.float32)
+                else:
+                    v = tl.load(X + base + (n0 + j) * K + ks).to(tl.float32)
+                part += v * v
+            if ACC64:
+                acc += part.to(tl.float64)
+            else:
+                acc += part
+        for n in range(full, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            if ACC64:
+                acc += (v * v).to(tl.float64)
+            else:
+                acc += v * v
+    if KM:
+        tl.store(Out + pid_m * K + ks, tl.sqrt(acc).to(Out.dtype.element_ty), mask=km)
+    else:
+        tl.store(Out + pid_m * K + ks, tl.sqrt(acc).to(Out.dtype.element_ty))
 
 
+@triton.jit
+def _nin_abssum_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.constexpr, ACC64: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    ks = pid_k * TK + tl.arange(0, TK)
+    km = ks < K
+    base = pid_m * N * K
+    if ACC64:
+        acc = tl.zeros([TK], dtype=tl.float64)
+    else:
+        acc = tl.zeros([TK], dtype=tl.float32)
+    if U == 1:
+        for n in range(0, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            if ACC64:
+                acc += tl.abs(v).to(tl.float64)
+            else:
+                acc += tl.abs(v)
+    else:
+        full = (N // U) * U
+        for n0 in range(0, full, U):
+            part = tl.zeros([TK], dtype=tl.float32)
+            for j in tl.static_range(U):
+                if KM:
+                    v = tl.load(X + base + (n0 + j) * K + ks, mask=km, other=0.0).to(tl.float32)
+                else:
+                    v = tl.load(X + base + (n0 + j) * K + ks).to(tl.float32)
+                part += tl.abs(v)
+            if ACC64:
+                acc += part.to(tl.float64)
+            else:
+                acc += part
+        for n in range(full, N):
+            if KM:
+                v = tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks).to(tl.float32)
+            if ACC64:
+                acc += tl.abs(v).to(tl.float64)
+            else:
+                acc += tl.abs(v)
+    if KM:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty), mask=km)
+    else:
+        tl.store(Out + pid_m * K + ks, acc.to(Out.dtype.element_ty))
+
+
+# op -> (kernel, is_sum)
 _KERNELS = {
-    "max": (_nin_max_kernel, _nin_max_kernel_m),
-    "min": (_nin_min_kernel, _nin_min_kernel_m),
-    "ssq": (_nin_ssq_kernel, _nin_ssq_kernel_m),
-    "absmax": (_nin_absmax_kernel, _nin_absmax_kernel_m),
-    "absmin": (_nin_absmin_kernel, _nin_absmin_kernel_m),
-    "abssum": (_nin_abssum_kernel, _nin_abssum_kernel_m),
+    "max": (_nin_max_kernel, False),
+    "min": (_nin_min_kernel, False),
+    "ssq": (_nin_ssq_kernel, True),
+    "absmax": (_nin_absmax_kernel, False),
+    "absmin": (_nin_absmin_kernel, False),
+    "abssum": (_nin_abssum_kernel, True),
 }
 
 
@@ -253,9 +360,14 @@ def _want_tile(k, dtype):
 
     wave148: narrow K (a trailing dim of 2..31) uses the measured step
     function _narrow_tk - see the module docstring for the sweep.
+
+    wave149: 16-bit K in [64, 128) is a full-row cliff (172.6 ms at K=64) and
+    takes a half row, TK=32.
     """
     if k < _NARROW_K:
         return _narrow_tk(k)
+    if dtype != torch.float32 and k < 128:
+        return 32
     if dtype == torch.float32:
         return min(k, 2048)
     return min(max(k // 2, 256), 2048)
@@ -297,6 +409,23 @@ def nin_cfg(k, dtype):
     return _masked_tile(k), True
 
 
+def nin_unroll(tk, dtype, is_sum):
+    """Rows per iteration (wave149).  See the unrolling section above.
+
+    FLAGGEMS_SPACEMIT_NINU=0 forces one row per iteration (the wave148 shape),
+    for A/B and as a rollback for the unrolled loops.
+    """
+    if os.environ.get("FLAGGEMS_SPACEMIT_NINU", "1") == "0":
+        return 1
+    if tk <= 8:
+        return 8
+    if tk <= 64:
+        return 4
+    if is_sum and dtype != torch.float32:
+        return 2
+    return 1
+
+
 def reduce_nin_target(x, dim):
     """(M, N, K) when reducing one axis of a contiguous tensor with K inner
     elements kept contiguous on both sides of the reduced axis."""
@@ -326,16 +455,17 @@ def reduce_nin_target(x, dim):
 
 
 def reduce_nin_launch(x, out, op, M, N, K, tk=None, masked=None):
-    if op in _ACC_OPS and x.dtype == torch.float32 and N > _MAX_ACC_N:
-        # Long f32 sum: the single-pass accumulator is not accurate enough for
-        # the norm contract; let the caller take the generic (blocked) route.
-        return False
     cfg = nin_cfg(K, x.dtype) if tk is None else (tk, bool(masked))
     if cfg is None:
         return False
     tk, masked = cfg
-    kern = _KERNELS[op][1 if masked else 0]
+    kern, is_sum = _KERNELS[op]
+    u = nin_unroll(tk, x.dtype, is_sum)
     grid = (M, triton.cdiv(K, tk))
+    kwargs = {"TK": tk, "U": u, "KM": masked, "num_warps": 4}
+    if is_sum:
+        # Long f32 axes: f64 outer accumulator keeps the norm contract.
+        kwargs["ACC64"] = bool(x.dtype == torch.float32 and N > _ACC64_N)
     with torch_device_fn.device(x.device):
-        kern[grid](x, out, N, K, TK=tk, num_warps=4)
+        kern[grid](x, out, N, K, **kwargs)
     return True

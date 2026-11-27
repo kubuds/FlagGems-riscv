@@ -22,11 +22,13 @@ contiguous copy of the whole tensor - and under ``use_gems()`` that copy runs at
 
 ``reduce_nin`` reads the original layout instead: one program per (row block, TK
 column block), N strided loads of TK contiguous elements, f32 accumulator.  The
-masked twin covers K without a 128-wide divisor (1000, 999).
+masked variant covers K without a 128-wide divisor (1000, 999).  wave149 adds
+row unrolling (U rows per iteration, U=8/4/2/1 by tile width) and an f64 outer
+accumulator for f32 sums over axes longer than 4096.
 
 The launch stress below exists because correctness on this backend depends on
-the exact launch sequence (wave141-144): one process, 5 shapes x 6 launches per
-op.  The campaign runs it in three fresh processes.
+the exact launch sequence (wave141-144): one process, several shapes x 6
+launches per op.  The campaign runs it in three fresh processes.
 """
 
 import os
@@ -69,9 +71,21 @@ def test_reduce_nin_tile_selection():
     assert rn.nin_cfg(36, torch.float32) == (16, True)
     assert rn.nin_cfg(48, torch.float32) == (16, False)
     assert rn.nin_cfg(56, torch.float16) == (16, True)
-    # K >= 64 keeps the wave147 tiers
+    # K >= 64 keeps the wave147 tiers; wave149 gives 16-bit K in [64, 128)
+    # a half row (full row was 172.6 ms at K=64)
     assert rn.nin_cfg(64, torch.float32) == (64, False)
+    assert rn.nin_cfg(64, torch.float16) == (32, False)
+    assert rn.nin_cfg(96, torch.bfloat16) == (32, False)
+    assert rn.nin_cfg(128, torch.float16) == (128, False)
+    assert rn.nin_cfg(128, torch.float32) == (128, False)
     assert rn.nin_cfg(1000, torch.float32) == (512, True)
+    # wave149 unroll rule: 8 (TK<=8), 4 (TK<=64), 2 (16-bit sums, TK>=128), 1
+    assert rn.nin_unroll(4, torch.float32, False) == 8
+    assert rn.nin_unroll(16, torch.float32, False) == 4
+    assert rn.nin_unroll(64, torch.bfloat16, True) == 4
+    assert rn.nin_unroll(128, torch.float16, True) == 2
+    assert rn.nin_unroll(128, torch.float32, True) == 1
+    assert rn.nin_unroll(2048, torch.float16, False) == 1
 
 
 def test_reduce_nin_target_shapes():
@@ -184,7 +198,8 @@ _NIN_NARROW_SCRIPT = textwrap.dedent(
 
     CASES = [((4, 256, 256, 8), torch.float32, 2), ((2, 256, 256, 8), torch.float16, 2),
              ((2, 256, 256, 36), torch.float32, 2), ((2, 256, 256, 56), torch.bfloat16, 2),
-             ((16, 256, 512), torch.float32, 1), ((8, 512, 256), torch.float16, 1)]
+             ((16, 256, 512), torch.float32, 1), ((8, 512, 256), torch.float16, 1),
+             ((2, 40999, 3), torch.float32, 1), ((4, 8192, 128), torch.float32, 1)]
     TOL = {torch.float32: 2e-5, torch.float16: 1e-3, torch.bfloat16: 8e-3}
     bad = 0
     with flag_gems.use_gems():
@@ -234,30 +249,40 @@ _NIN_NARROW_SCRIPT = textwrap.dedent(
 )
 
 
-def test_reduce_nin_long_f32_axis_guard():
-    """f32 ssq/abssum over a long axis keep the generic (blocked) route.
+def test_reduce_nin_long_f32_axis_accuracy():
+    """Long f32 axes ride the fast route with the f64 outer accumulator.
 
-    (200, 40999, 3) dim=1 ord=2 drifted to 6.9e-6 relative with the single-pass
-    accumulator, over the 1.3e-6 rtol of the norm contract (wave148).
+    wave148 needed a guard here: the single-pass f32 accumulator drifted to
+    6.9e-6 relative on (200, 40999, 3) dim=1 ord=2, over the 1.3e-6 norm
+    contract.  wave149 keeps the fast route with a two-level accumulator (f32
+    part of at most U rows, f64 outer), which measured 3.7e-8.
     """
+    np = pytest.importorskip("numpy")
     torch = pytest.importorskip("torch")
     rn = _spacemit_op("reduce_nin")
+    torch.manual_seed(0)
     x = torch.randn(2, 40999, 3)
     out = torch.empty(2, 3)
-    assert rn.reduce_nin_launch(x, out, "ssq", 2, 40999, 3) is False
-    assert rn.reduce_nin_launch(x, out, "abssum", 2, 40999, 3) is False
+    assert rn.reduce_nin_launch(x, out, "ssq", 2, 40999, 3) is True
+    assert rn.reduce_nin_launch(x, out, "abssum", 2, 40999, 3) is True
     # exact ops are unaffected
     assert rn.reduce_nin_launch(x, out, "max", 2, 40999, 3) is True
-    # 16-bit sums have a loose contract and stay on the fast route
-    xh = x.half()
-    assert rn.reduce_nin_launch(xh, torch.empty(2, 3, dtype=torch.float32), "ssq", 2, 40999, 3) is True
+    # masked f32 sum over a long axis (K=999 has no 128-wide divisor)
+    y = torch.randn(2, 8192, 999)
+    outy = torch.empty(2, 999)
+    assert rn.reduce_nin_launch(y, outy, "ssq", 2, 8192, 999) is True
+    rn.reduce_nin_launch(y, outy, "ssq", 2, 8192, 999)
+    xd = y.numpy().astype(np.float64)
+    ref = np.sqrt((xd * xd).sum(axis=1))
+    rel = float(np.abs(outy.numpy() - ref).max() / np.abs(ref).max())
+    assert rel < 1e-6, "masked long-axis ssq rel %.2e" % rel
     # N at the limit still rides the fast route
-    y = torch.randn(2, 4096, 256)
-    assert rn.reduce_nin_launch(y, torch.empty(2, 256), "ssq", 2, 4096, 256) is True
+    z = torch.randn(2, 4096, 256)
+    assert rn.reduce_nin_launch(z, torch.empty(2, 256), "ssq", 2, 4096, 256) is True
 
 
 def test_reduce_nin_narrow_and_ord_launch_stress():
-    """Fresh process: narrow K (8/36/56) and non-inner ord=1/+-inf, 6 launches."""
+    """Fresh process: narrow K (8/36/56), 16-bit K=64, long f32 axes, ord=1/+-inf."""
     torch = pytest.importorskip("torch")
     rn = _spacemit_op("reduce_nin")
     assert rn.nin_cfg(8, torch.float32) == (4, False)
