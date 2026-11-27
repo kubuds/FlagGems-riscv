@@ -1,0 +1,156 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for the SpacemiT copy-free non-inner amax/amin/norm (wave147).
+
+A non-last reduce in the generic route runs ``dim_compress`` first - a permute +
+contiguous copy of the whole tensor - and under ``use_gems()`` that copy runs at
+43 MB/s on the gems copy kernel, so the copy alone cost more than the eager op:
+``(64, 1024, 1024)`` f32 dim=1 amax was 2551-5736 ms against eager 157, and
+``(2, 512, 4096)`` (4 MB!) was 402-6956 ms against eager 6.0.
+
+``reduce_nin`` reads the original layout instead: one program per (row block, TK
+column block), N strided loads of TK contiguous elements, f32 accumulator.  The
+masked twin covers K without a 128-wide divisor (1000, 999).
+
+The launch stress below exists because correctness on this backend depends on
+the exact launch sequence (wave141-144): one process, 5 shapes x 6 launches per
+op.  The campaign runs it in three fresh processes.
+"""
+
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+
+def _spacemit_op(name):
+    flag_gems = pytest.importorskip("flag_gems")
+    if getattr(flag_gems, "vendor_name", None) != "spacemit":
+        pytest.skip("SpacemiT backend not active")
+    return pytest.importorskip("flag_gems.runtime.backend._spacemit.ops." + name)
+
+
+def test_reduce_nin_tile_selection():
+    torch = pytest.importorskip("torch")
+    rn = _spacemit_op("reduce_nin")
+    # f32 min(K, 2048); 16-bit clamp(K//2, 256, 2048); power-of-two divisors
+    assert rn._tile(1024, torch.float32) == 1024
+    assert rn._tile(2048, torch.float32) == 2048
+    assert rn._tile(16384, torch.float32) == 2048
+    assert rn._tile(4096, torch.float32) == 2048
+    assert rn._tile(1024, torch.float16) == 512
+    assert rn._tile(4096, torch.bfloat16) == 2048
+    assert rn._tile(512, torch.float16) == 256
+    # K without a 128-wide divisor -> masked twin, not dim_compress
+    assert rn.nin_cfg(1000, torch.float32) == (512, True)
+    assert rn.nin_cfg(999, torch.bfloat16) == (512, True)
+    # K below 32 stays on the generic route
+    assert rn.nin_cfg(8, torch.float32) is None
+
+
+def test_reduce_nin_target_shapes():
+    torch = pytest.importorskip("torch")
+    rn = _spacemit_op("reduce_nin")
+    x = torch.empty(64, 1024, 1024)
+    assert rn.reduce_nin_target(x, 1) == (64, 1024, 1024)
+    assert rn.reduce_nin_target(x, -2) == (64, 1024, 1024)
+    y = torch.empty(4, 2048, 2048, 8)
+    assert rn.reduce_nin_target(y, 1) == (4, 2048, 16384)
+    # K=8 (trailing width under 32) is left to the generic route
+    assert rn.reduce_nin_target(y, 2) is None
+    # last dim / 1-D / flat are out of scope
+    assert rn.reduce_nin_target(y, 3) is None
+    assert rn.reduce_nin_target(torch.empty(4096, 4096), 1) is None
+    assert rn.reduce_nin_target(torch.empty(65536), 0) is None
+    # non-contiguous input is left alone
+    z = torch.empty(64, 1024, 2048).transpose(1, 2)
+    assert rn.reduce_nin_target(z, 1) is None
+    # tiny tensors are left alone
+    assert rn.reduce_nin_target(torch.empty(2, 8, 64), 1) is None
+
+
+_NIN_SCRIPT = textwrap.dedent(
+    """
+    import numpy as np
+    import torch
+    import triton
+    from triton.backends.spine_triton.driver import CPUDriver
+
+    triton.runtime.driver.set_active(CPUDriver())
+    import flag_gems  # noqa: E402
+
+    CASES = [((16, 1024, 1024), torch.float32, 1), ((8, 1024, 2048), torch.float16, 1),
+             ((16, 1000, 1000), torch.float32, 1), ((16, 999, 999), torch.bfloat16, 1),
+             ((1024, 4096), torch.float32, 0)]
+    TOL = {torch.float32: 1e-5, torch.float16: 6e-4, torch.bfloat16: 5e-3}
+    bad = 0
+    with flag_gems.use_gems():
+        for shape, dt, dim in CASES:
+            torch.manual_seed(0)
+            x = torch.randn(shape, dtype=torch.float32).to(dt)
+            xd = x.double().numpy()
+            ref = {
+                "amax": xd.max(axis=dim),
+                "amin": xd.min(axis=dim),
+                "norm": np.sqrt((xd * xd).sum(axis=dim)),
+            }
+            worst = {"amax": 0.0, "amin": 0.0, "norm": 0.0}
+            for r in range(6):
+                got = {
+                    "amax": torch.amax(x, dim=dim).double().numpy(),
+                    "amin": torch.amin(x, dim=dim).double().numpy(),
+                    "norm": torch.norm(x, p=2, dim=dim).double().numpy(),
+                }
+                for name, o in got.items():
+                    if np.isnan(o).any() or np.isinf(o).any():
+                        print(shape, name, r, "NAN", flush=True)
+                        bad += 1
+                        continue
+                    rel = float(np.abs(o - ref[name]).max()) / max(
+                        1e-30, float(np.abs(ref[name]).max())
+                    )
+                    worst[name] = max(worst[name], rel)
+                    if not (rel < TOL[dt]):
+                        print(shape, name, r, "rel %.2e" % rel, flush=True)
+                        bad += 1
+            print(shape, "worst", {k: "%.2e" % v for k, v in worst.items()}, flush=True)
+    print("SCANOK" if bad == 0 else "SCANBAD %d" % bad, flush=True)
+    raise SystemExit(0 if bad == 0 else 1)
+    """
+)
+
+
+def test_reduce_nin_survives_six_launches():
+    """Fresh process, 6 launches per case per op, numpy fp64 reference."""
+    torch = pytest.importorskip("torch")
+    rn = _spacemit_op("reduce_nin")
+    assert rn.nin_cfg(1000, torch.float32) == (512, True)
+    pytest.importorskip("triton.backends.spine_triton.driver")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(root, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env.pop("FLAGGEMS_SPACEMIT_REDNIN", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", _NIN_SCRIPT],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=1200,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SCANOK" in proc.stdout, proc.stdout + proc.stderr

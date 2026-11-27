@@ -27,6 +27,11 @@ wave20 adds ord=0 (non-zero count). This is also a bug fix: the generic
 implementation does `len(dim)` on an int dim and raises
 `TypeError: object of type 'int' has no len()` for every ord it does not
 specialise (probe174 hit it on ord=0).
+
+wave147: ord=2 over a non-inner axis reads the original layout (reduce_nin)
+instead of letting `_generic_vector_norm` run dim_compress first - that copy is
+43 MB/s under use_gems(), so (64,1024,1024) f32 dim=1 cost 5651 ms against
+eager 346.  torch.norm(p=2) and torch.linalg.vector_norm both land here.
 """
 
 import torch
@@ -49,6 +54,7 @@ from .norm_fast import (
     norm_rows_launch,
 )
 from .norm_pow import lp_flat_launch, lp_rows_launch
+from .reduce_nin import reduce_nin_launch, reduce_nin_target
 
 # wave22: generic p carriers.  mode -> (P, NEG)
 # Negative orders cost 1.5x the positive ones because 1.0/x lowers through a
@@ -152,17 +158,34 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                 return out.reshape([1] * nd) if keepdim else out
         else:
             dims = list(dim) if isinstance(dim, (list, tuple)) else [dim]
-            if len(dims) == 1 and isinstance(dims[0], int) and (dims[0] % nd) == nd - 1:
-                N = x.shape[nd - 1]
-                M = x.numel() // N if N else 0
-                shape = list(x.shape)
-                shape[nd - 1] = 1
-                out = torch.empty(shape, dtype=_acc_dtype(x), device=x.device)
-                if pow_spec is not None:
-                    ok = lp_rows_launch(x, out.view(-1), M, N, *pow_spec)
-                else:
-                    ok = _ROW_LAUNCH[mode](x, out.view(-1), M, N)
-                if ok:
-                    out = _cast(out, x)
-                    return out if keepdim else out.squeeze(nd - 1)
+            if len(dims) == 1 and isinstance(dims[0], int):
+                d = dims[0] % nd
+                if d == nd - 1:
+                    N = x.shape[nd - 1]
+                    M = x.numel() // N if N else 0
+                    shape = list(x.shape)
+                    shape[nd - 1] = 1
+                    out = torch.empty(shape, dtype=_acc_dtype(x), device=x.device)
+                    if pow_spec is not None:
+                        ok = lp_rows_launch(x, out.view(-1), M, N, *pow_spec)
+                    else:
+                        ok = _ROW_LAUNCH[mode](x, out.view(-1), M, N)
+                    if ok:
+                        out = _cast(out, x)
+                        return out if keepdim else out.squeeze(nd - 1)
+                elif mode == "l2":
+                    # wave147: middle / first axis - read the original layout
+                    # instead of paying dim_compress (43 MB/s) before reducing.
+                    # (64,1024,1024) f32 dim=1 was 5651 ms against eager 346.
+                    t = reduce_nin_target(x, dim)
+                    if t is not None:
+                        M, N, K = t
+                        shape = list(x.shape)
+                        if keepdim:
+                            shape[d] = 1
+                        else:
+                            del shape[d]
+                        out = torch.empty(shape, dtype=_acc_dtype(x), device=x.device)
+                        if reduce_nin_launch(x, out, "ssq", M, N, K):
+                            return _cast(out, x)
     return _generic_vector_norm(x, ord=ord, dim=dim, keepdim=keepdim, dtype=dtype)
