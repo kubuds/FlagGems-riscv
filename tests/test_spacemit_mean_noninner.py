@@ -60,6 +60,9 @@ def test_nin_tile_selection():
     # nothing divides -> the kernel cannot run without masks, stay on the copy
     assert mn._nin_tile(1000, torch.float32) is None
     assert mn._nin_tile(96, torch.float16) is None
+    # wave147: K without a 128-wide divisor now rides the masked twin
+    assert mn._nin_masked_tile(1000) == 512
+    assert mn._nin_masked_tile(3000) == 1024
 
 
 _NIN_SCRIPT = textwrap.dedent(
@@ -74,7 +77,9 @@ _NIN_SCRIPT = textwrap.dedent(
 
     CASES = [((64, 1024, 1024), torch.float32, 1), ((64, 1024, 1024), torch.float16, 1),
              ((16, 512, 512), torch.bfloat16, 1), ((1024, 4096), torch.float32, 0),
-             ((16, 1024, 2048), torch.float32, 1), ((8, 4096, 4096), torch.float16, 1)]
+             ((16, 1024, 2048), torch.float32, 1), ((8, 4096, 4096), torch.float16, 1),
+             ((16, 1000, 1000), torch.float32, 1), ((16, 1000, 1000), torch.bfloat16, 1),
+             ((8, 3000, 3000), torch.float32, 1)]
     bad = 0
     with flag_gems.use_gems():
         for shape, dt, dim in CASES:

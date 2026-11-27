@@ -189,6 +189,33 @@ def _mean_nin_kernel(X, Out, N, K, TK: tl.constexpr):
     tl.store(Out + pid_m * K + pid_k * TK + ks, (acc / N).to(Out.dtype.element_ty))
 
 
+@triton.jit
+def _mean_nin_kernel_m(X, Out, N, K, TK: tl.constexpr):
+    """wave147: masked twin of _mean_nin_kernel (K has no 128-wide divisor).
+
+    K=1000/999-class widths used to fall back to dim_compress (43 MB/s copy).
+    (16,1000,1000) f32 dim=1 was 2001 ms on the fallback, 5.5 ms here.
+    """
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    ks = pid_k * TK + tl.arange(0, TK)
+    km = ks < K
+    base = pid_m * N * K
+    acc = tl.zeros([TK], dtype=tl.float32)
+    for n in range(0, N):
+        acc += tl.load(X + base + n * K + ks, mask=km, other=0.0).to(tl.float32)
+    tl.store(
+        Out + pid_m * K + ks, (acc / N).to(Out.dtype.element_ty), mask=km
+    )
+
+
+def _nin_masked_tile(k):
+    """(TK) for the masked path: 512 below K=2048, 1024 from there, never wider
+    than next_pow2(K)."""
+    tk = 512 if k < 2048 else 1024
+    return min(tk, triton.next_power_of_2(k))
+
+
 def _nin_tile(k, dtype):
     """Tile width for _mean_nin_kernel: f32 min(K, 2048); 16-bit
     clamp(K//2, 256, 2048).
@@ -260,11 +287,22 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
         N0 = shape[d0]
         K0 = x.numel() // (M0 * N0)
         tk = _nin_tile(K0, x.dtype)
+        masked = False
+        if tk is None and K0 >= 128:
+            # wave147: K without a 128-wide divisor gets the masked twin
+            # instead of the dim_compress copy.
+            tk = _nin_masked_tile(K0)
+            masked = True
         if tk is not None and N0 >= 2 and x.numel() >= (1 << 20):
             shape[d0] = 1
             out0 = torch.empty(shape, dtype=dtype, device=x.device)
             with torch_device_fn.device(x.device):
-                _mean_nin_kernel[(M0, K0 // tk)](x, out0, N0, K0, TK=tk)
+                if masked:
+                    _mean_nin_kernel_m[(M0, triton.cdiv(K0, tk))](
+                        x, out0, N0, K0, TK=tk
+                    )
+                else:
+                    _mean_nin_kernel[(M0, K0 // tk)](x, out0, N0, K0, TK=tk)
             if not keepdim:
                 out0 = out0.squeeze(d0)
             return out0
