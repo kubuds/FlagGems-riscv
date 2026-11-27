@@ -58,8 +58,20 @@ def test_reduce_nin_tile_selection():
     # K without a 128-wide divisor -> masked twin, not dim_compress
     assert rn.nin_cfg(1000, torch.float32) == (512, True)
     assert rn.nin_cfg(999, torch.bfloat16) == (512, True)
-    # K below 32 stays on the generic route
-    assert rn.nin_cfg(8, torch.float32) is None
+    # wave148: narrow K follows the half-row rule clamp(floor_pow2(K/2), 2, 16)
+    assert rn.nin_cfg(2, torch.float32) == (2, False)
+    assert rn.nin_cfg(4, torch.float16) == (2, False)
+    assert rn.nin_cfg(6, torch.float32) == (2, False)
+    assert rn.nin_cfg(8, torch.float32) == (4, False)
+    assert rn.nin_cfg(12, torch.bfloat16) == (4, False)
+    assert rn.nin_cfg(24, torch.float32) == (8, False)
+    assert rn.nin_cfg(32, torch.float16) == (16, False)
+    assert rn.nin_cfg(36, torch.float32) == (16, True)
+    assert rn.nin_cfg(48, torch.float32) == (16, False)
+    assert rn.nin_cfg(56, torch.float16) == (16, True)
+    # K >= 64 keeps the wave147 tiers
+    assert rn.nin_cfg(64, torch.float32) == (64, False)
+    assert rn.nin_cfg(1000, torch.float32) == (512, True)
 
 
 def test_reduce_nin_target_shapes():
@@ -70,8 +82,9 @@ def test_reduce_nin_target_shapes():
     assert rn.reduce_nin_target(x, -2) == (64, 1024, 1024)
     y = torch.empty(4, 2048, 2048, 8)
     assert rn.reduce_nin_target(y, 1) == (4, 2048, 16384)
-    # K=8 (trailing width under 32) is left to the generic route
-    assert rn.reduce_nin_target(y, 2) is None
+    # wave148: a trailing width of 8 now rides the narrow-K route
+    assert rn.reduce_nin_target(y, 2) == (8192, 2048, 8)
+    assert rn.reduce_nin_target(torch.empty(2, 64, 64, 1), 2) is None
     # last dim / 1-D / flat are out of scope
     assert rn.reduce_nin_target(y, 3) is None
     assert rn.reduce_nin_target(torch.empty(4096, 4096), 1) is None
@@ -146,6 +159,117 @@ def test_reduce_nin_survives_six_launches():
     env.pop("FLAGGEMS_SPACEMIT_REDNIN", None)
     proc = subprocess.run(
         [sys.executable, "-c", _NIN_SCRIPT],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=1200,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SCANOK" in proc.stdout, proc.stdout + proc.stderr
+
+
+# wave148: narrow trailing dims (K < 64) and the non-inner ord=1 / +-inf
+# orders.  (4,256,256,8) is the same family as the 537 MB (4,2048,2048,8)
+# case that motivated the narrow route, scaled down to test size.
+_NIN_NARROW_SCRIPT = textwrap.dedent(
+    """
+    import numpy as np
+    import torch
+    import triton
+    from triton.backends.spine_triton.driver import CPUDriver
+
+    triton.runtime.driver.set_active(CPUDriver())
+    import flag_gems  # noqa: E402
+
+    CASES = [((4, 256, 256, 8), torch.float32, 2), ((2, 256, 256, 8), torch.float16, 2),
+             ((2, 256, 256, 36), torch.float32, 2), ((2, 256, 256, 56), torch.bfloat16, 2),
+             ((16, 256, 512), torch.float32, 1), ((8, 512, 256), torch.float16, 1)]
+    TOL = {torch.float32: 2e-5, torch.float16: 1e-3, torch.bfloat16: 8e-3}
+    bad = 0
+    with flag_gems.use_gems():
+        for shape, dt, dim in CASES:
+            torch.manual_seed(0)
+            x = torch.randn(shape, dtype=torch.float32).to(dt)
+            xd = x.double().numpy()
+            xa = np.abs(xd)
+            ref = {
+                "amax": xd.max(axis=dim),
+                "amin": xd.min(axis=dim),
+                "p2": np.sqrt((xd * xd).sum(axis=dim)),
+                "p1": xa.sum(axis=dim),
+                "pinf": xa.max(axis=dim),
+                "pninf": xa.min(axis=dim),
+            }
+            worst = {k: 0.0 for k in ref}
+            for r in range(6):
+                got = {
+                    "amax": torch.amax(x, dim=dim).double().numpy(),
+                    "amin": torch.amin(x, dim=dim).double().numpy(),
+                    "p2": torch.norm(x, p=2, dim=dim).double().numpy(),
+                    "p1": torch.norm(x, p=1, dim=dim).double().numpy(),
+                    "pinf": torch.linalg.vector_norm(
+                        x, ord=float("inf"), dim=dim
+                    ).double().numpy(),
+                    "pninf": torch.linalg.vector_norm(
+                        x, ord=float("-inf"), dim=dim
+                    ).double().numpy(),
+                }
+                for name, o in got.items():
+                    if np.isnan(o).any() or np.isinf(o).any():
+                        print(shape, name, r, "NAN", flush=True)
+                        bad += 1
+                        continue
+                    rel = float(np.abs(o - ref[name]).max()) / max(
+                        1e-30, float(np.abs(ref[name]).max())
+                    )
+                    worst[name] = max(worst[name], rel)
+                    if not (rel < TOL[dt]):
+                        print(shape, name, r, "rel %.2e" % rel, flush=True)
+                        bad += 1
+            print(shape, "worst", {k: "%.2e" % v for k, v in worst.items()}, flush=True)
+    print("SCANOK" if bad == 0 else "SCANBAD %d" % bad, flush=True)
+    raise SystemExit(0 if bad == 0 else 1)
+    """
+)
+
+
+def test_reduce_nin_long_f32_axis_guard():
+    """f32 ssq/abssum over a long axis keep the generic (blocked) route.
+
+    (200, 40999, 3) dim=1 ord=2 drifted to 6.9e-6 relative with the single-pass
+    accumulator, over the 1.3e-6 rtol of the norm contract (wave148).
+    """
+    torch = pytest.importorskip("torch")
+    rn = _spacemit_op("reduce_nin")
+    x = torch.randn(2, 40999, 3)
+    out = torch.empty(2, 3)
+    assert rn.reduce_nin_launch(x, out, "ssq", 2, 40999, 3) is False
+    assert rn.reduce_nin_launch(x, out, "abssum", 2, 40999, 3) is False
+    # exact ops are unaffected
+    assert rn.reduce_nin_launch(x, out, "max", 2, 40999, 3) is True
+    # 16-bit sums have a loose contract and stay on the fast route
+    xh = x.half()
+    assert rn.reduce_nin_launch(xh, torch.empty(2, 3, dtype=torch.float32), "ssq", 2, 40999, 3) is True
+    # N at the limit still rides the fast route
+    y = torch.randn(2, 4096, 256)
+    assert rn.reduce_nin_launch(y, torch.empty(2, 256), "ssq", 2, 4096, 256) is True
+
+
+def test_reduce_nin_narrow_and_ord_launch_stress():
+    """Fresh process: narrow K (8/36/56) and non-inner ord=1/+-inf, 6 launches."""
+    torch = pytest.importorskip("torch")
+    rn = _spacemit_op("reduce_nin")
+    assert rn.nin_cfg(8, torch.float32) == (4, False)
+    assert rn.nin_cfg(36, torch.float32) == (16, True)
+    assert rn.reduce_nin_target(torch.empty(4, 256, 256, 8), 2) == (1024, 256, 8)
+    pytest.importorskip("triton.backends.spine_triton.driver")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(root, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env.pop("FLAGGEMS_SPACEMIT_REDNIN", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", _NIN_NARROW_SCRIPT],
         cwd=root,
         env=env,
         capture_output=True,

@@ -32,6 +32,9 @@ wave147: ord=2 over a non-inner axis reads the original layout (reduce_nin)
 instead of letting `_generic_vector_norm` run dim_compress first - that copy is
 43 MB/s under use_gems(), so (64,1024,1024) f32 dim=1 cost 5651 ms against
 eager 346.  torch.norm(p=2) and torch.linalg.vector_norm both land here.
+wave148: ord=1 / +inf / -inf over a non-inner axis take the same route
+(abs-sum / abs-max / abs-min kernels); the wave19 row kernels only cover the
+inner axis, so those orders still fell into the 43 MB/s copy.
 """
 
 import torch
@@ -69,6 +72,9 @@ _POW = {
     "lpm3": (3, True),
     "lpm4": (4, True),
 }
+
+# wave148: non-inner orders that ride the reduce_nin skeleton.
+_NIN_OP = {"l2": "ssq", "l1": "abssum", "linf": "absmax", "lneg": "absmin"}
 
 _ROW_LAUNCH = {
     "l2": norm_rows_launch,
@@ -173,10 +179,12 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                     if ok:
                         out = _cast(out, x)
                         return out if keepdim else out.squeeze(nd - 1)
-                elif mode == "l2":
-                    # wave147: middle / first axis - read the original layout
-                    # instead of paying dim_compress (43 MB/s) before reducing.
-                    # (64,1024,1024) f32 dim=1 was 5651 ms against eager 346.
+                elif mode in _NIN_OP:
+                    # wave147/148: middle / first axis - read the original
+                    # layout instead of paying dim_compress (43 MB/s) before
+                    # reducing. (64,1024,1024) f32 dim=1 was 5651 ms against
+                    # eager 346 for ord=2; ord=1/inf had no non-inner path at
+                    # all until wave148.
                     t = reduce_nin_target(x, dim)
                     if t is not None:
                         M, N, K = t
@@ -186,6 +194,6 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                         else:
                             del shape[d]
                         out = torch.empty(shape, dtype=_acc_dtype(x), device=x.device)
-                        if reduce_nin_launch(x, out, "ssq", M, N, K):
+                        if reduce_nin_launch(x, out, _NIN_OP[mode], M, N, K):
                             return _cast(out, x)
     return _generic_vector_norm(x, ord=ord, dim=dim, keepdim=keepdim, dtype=dtype)
