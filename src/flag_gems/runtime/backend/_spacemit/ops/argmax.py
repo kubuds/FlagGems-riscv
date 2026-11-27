@@ -26,6 +26,7 @@ from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_min
 
 from ._dispatch import nested_dispatch
+from .reduce_nin import reduce_nin_arg_launch, reduce_nin_target
 
 logger = logging.getLogger(__name__)
 
@@ -459,6 +460,17 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                 return out_index
 
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), K)
+        if K > 1:
+            # wave150: middle / first axis with K > 1 - read the original
+            # layout instead of the 2-D stride-K block kernel (4-6x slower
+            # than eager: (64,1024,1024) f32 dim=1 2318 ms against 446).
+            t = reduce_nin_target(inp, dim)
+            if t is not None and t[0] > 1:
+                m2, n2, k2 = t
+                if reduce_nin_arg_launch(
+                    inp, out_index.reshape(-1), "argmax", m2, n2, k2
+                ):
+                    return out_index
         with torch_device_fn.device(inp.device):
             argmax_kernel[grid](
                 inp,

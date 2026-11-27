@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 # ties; NaN propagates as the minimum (first NaN wins).
 
 from ._dispatch import nested_dispatch
+from .reduce_nin import reduce_nin_arg_launch, reduce_nin_target
 
 
 @triton.jit
@@ -432,6 +433,16 @@ def argmin(inp, dim=None, keepdim=False, *, dtype=None):
             return out_index
 
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), K)
+    if fast and K > 1:
+        # wave150: middle / first axis with K > 1 - same layout reuse as the
+        # argmax side (generic 2-D stride-K kernel is 4-6x slower than eager).
+        t = reduce_nin_target(inp, dim)
+        if t is not None and t[0] > 1:
+            m2, n2, k2 = t
+            if reduce_nin_arg_launch(
+                inp, out_index.reshape(-1), "argmin", m2, n2, k2
+            ):
+                return out_index
     with torch_device_fn.device(inp.device):
         argmin_kernel[grid](
             inp,
