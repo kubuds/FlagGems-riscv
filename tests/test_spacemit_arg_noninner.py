@@ -72,6 +72,10 @@ def test_arg_nin_tile_selection():
     assert rn.arg_cfg(26) == (16, True, 4)
     assert rn.arg_cfg(56, torch.float16) == (16, True, 4)
     assert rn.arg_cfg(36, torch.bfloat16) == (16, True, 4)
+    # wave153: 16-bit K=32/36 stay on TK=16 U=64 (kernel sweep: K=32 123.5 ms
+    # against 154 at TK=8 and 615 at TK=32; K=36 166.4 against 187/292).
+    assert rn.arg_cfg(32, torch.float16) == (16, False, 4)
+    assert rn.arg_cfg(32, torch.bfloat16) == (16, False, 4)
     # K >= 64: half a row but never below 64 wide, so K=64 keeps the full row
     # (1.9 ms against 7.8 at TK=32); K=1024 TK=512 29.3 against 69.9 at 1024;
     # K=2048 TK=1024 63.8 against 71.5 at 2048.  wave151/152: K=64 U=8 for f32

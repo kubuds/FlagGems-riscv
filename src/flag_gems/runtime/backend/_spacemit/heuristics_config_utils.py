@@ -214,6 +214,20 @@ def softmax_heur_tile_k_bwd(args):
     # 2048 above it, and 2048-wide blocks past that.  Measured on K=256/512/
     # 1024/2048/7680: 1.5/1.5/2.3/2.3/2.5 ms against 12.3/4.8/4.3/4.1/2.5 for
     # the tile sizes the wave131 ladder picked.
+    #
+    # wave153: this is why the 128-column entry was the worst of that table.
+    # The backend lowers any f32 tile wider than 64 elements into a serial run
+    # of 64-lane RVV ops (vle.nxv4f32 with a runtime VL, seen in the .llir),
+    # and a pure streaming kernel measures 15.5 GB/s at 256 B tiles, ~5 GB/s
+    # for every tile from 512 B to 4 KB, and 22-27 GB/s from 8 KB up --
+    # independent of num_warps (1/2/4/8 within noise) and of writing the
+    # chunks as a runtime loop or as static unrolls.  128 columns is the first
+    # width past the 256 B grain, so it pays the loop without reaching the
+    # wide-tile path.  Swapping in whole-row for 512 < K <= 1024 does NOT help
+    # unconditionally: at M=1 the 64-column tile won K=768 (7.4 against 11.6 ms
+    # on the 5-stream apply shape) and K=960 (8.3 against 10.6) but lost K=640
+    # (16.1 against 12.7) and K=896 (17.8 against 10.6), so the shape decides
+    # and no M-only rule is safe; keep this one.
     if args.get("ROW1D"):
         k = args["K"]
         if k <= 512:

@@ -468,6 +468,14 @@ def _nin_argmin_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.c
 # 117.4 -> 103.5, (2,1024,1024,16) 60.8 -> 58.6, f16 K=16 79.9 -> 77.2,
 # f16 K=56 114.8 -> 112.1; max(dim) K=56 245.8 -> 217.3.  The 16-bit rule
 # stays on the wave151 half-row (K=56 TK=16 111 against TK=8 136).
+#
+# wave153 negative results, do not retry blindly: (a) a "flat 1-D load then
+# tl.reshape([U, K])" kernel is both slower and WRONG on this backend -- with
+# a masked contiguous load K=8 U=512 returned 361 ms and mismatched indices,
+# K=16 U=1024 matched only at 195 ms against 58 ms for this tile; reshape of a
+# loaded vector does not preserve the row-major mapping.  (b) Bigger row
+# tiles do not reach the backend's >=8 KB fast grain here: K=8 U=128 236.2 ms
+# against U=64 237.2, K=56 U=128 203.9 against 205.0 (0.5%, noise).
 
 
 @triton.jit
@@ -724,6 +732,14 @@ def arg_cfg(k, dtype=torch.float32):
     U=64 (K=8 big 250 -> 236, K=56 117 -> 102, K=16 60 -> 58, no regression
     in the f32/f16 sweep).  K=64 f32 goes to U=8 (26.3 against 26.9); 16-bit
     keeps U=4 (110 against 110).
+
+    wave153: the 16-bit K=32/36 corner is already at its optimum.  Kernel
+    sweep, ms: K=32 f16/bf16 best at TK=16 U=64 (123.5/123.4; TK=8 U=64 154,
+    TK=32 U=64 615); K=36 f16/bf16 best at TK=16 U=64 (166.4/166.4; TK=8 187,
+    TK=32 292).  U=128 is a tie at K=32 (123.6) and a 1% loss at K=36 (168.8).
+    Wider row tiles do not reach a faster regime either: at K=8 the U sweep
+    16..2048 bottoms at U=128 (236.2 against 237.2 at 64), at K=56 U=64 205.0
+    against U=128 203.9; all within 0.5%.
     """
     if k < _NARROW_K:
         tk = _narrow_arg_tk(k, dtype)

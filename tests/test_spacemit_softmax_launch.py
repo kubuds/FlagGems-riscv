@@ -258,3 +258,20 @@ def test_smalln_32768_tier_launch_stress():
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "SCANOK" in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_row1d_tile_only_uses_the_fast_grains():
+    """wave153: on this backend an f32 tile of 512 B-4 KB streams at ~5 GB/s,
+    while exactly 256 B (64 lanes) and >=8 KB run 3-5x faster; ``num_warps``
+    makes no difference (1/2/4/8 measured within noise).  The ROW1D rule must
+    therefore emit only 64 lanes, the whole row, or a 2048-wide block --
+    never 128..1024 unless that is the whole row."""
+    pytest.importorskip("torch")
+    hc = pytest.importorskip(
+        "flag_gems.runtime.backend._spacemit.heuristics_config_utils"
+    )
+    for k in (64, 128, 256, 512):
+        assert hc.softmax_heur_tile_k_bwd({"ROW1D": 1, "K": k, "M": 1}) == 64
+    assert hc.softmax_heur_tile_k_bwd({"ROW1D": 1, "K": 1024, "M": 1}) == 1024
+    assert hc.softmax_heur_tile_k_bwd({"ROW1D": 1, "K": 2048, "M": 1}) == 2048
+    assert hc.softmax_heur_tile_k_bwd({"ROW1D": 1, "K": 7680, "M": 1}) == 2048
