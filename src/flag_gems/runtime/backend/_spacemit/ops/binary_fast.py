@@ -441,8 +441,11 @@ def add(A, B, *, alpha=1):
 
 
 def add_(A, B, *, alpha=1):
-    if _fast_enabled() and alpha == 1 and _ok2(A, B):
-        _launch2(_add_kernel, _add_kernel_m, A, B, A)
+    if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
+        if alpha == 1:
+            _launch2(_add_kernel, _add_kernel_m, A, B, A)
+        else:
+            _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, A, alpha)
         return A
     return _en.add_(A, B, alpha=alpha)
 
@@ -454,8 +457,11 @@ def sub(A, B, *, alpha=1):
 
 
 def sub_(A, B, *, alpha=1):
-    if _fast_enabled() and alpha == 1 and _ok2(A, B):
-        _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
+    if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
+        if alpha == 1:
+            _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
+        else:
+            _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, A, alpha)
         return A
     return _en.sub_(A, B, alpha=alpha)
 
@@ -467,8 +473,11 @@ def subtract(A, B, *, alpha=1):
 
 
 def subtract_(A, B, *, alpha=1):
-    if _fast_enabled() and alpha == 1 and _ok2(A, B):
-        _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
+    if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
+        if alpha == 1:
+            _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
+        else:
+            _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, A, alpha)
         return A
     return _en.subtract_(A, B, alpha=alpha)
 

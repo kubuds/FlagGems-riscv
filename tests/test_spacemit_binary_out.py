@@ -133,6 +133,29 @@ def test_binary_out_aliasing_and_fallbacks():
     assert torch.equal(oi, ref7)
 
 
+@pytest.mark.parametrize("dt", ["float32", "float16"])
+def test_binary_inplace_alpha_matches_generic(dt, monkeypatch):
+    """a.add_(g, alpha=2) must equal the generic add_ it replaces, bitwise."""
+    import torch
+
+    flag_gems = _spacemit()
+    dtype = getattr(torch, dt)
+    a, g = _np_pair((1 << 20,), dtype, 21)
+    monkeypatch.setenv("FLAGGEMS_SPACEMIT_BINARY_FAST", "0")
+    with flag_gems.use_gems():
+        ref = torch.add(a, g, alpha=2)
+        ref_sub = torch.sub(a, g, alpha=-0.5)
+    monkeypatch.setenv("FLAGGEMS_SPACEMIT_BINARY_FAST", "1")
+    t = a.clone()
+    with flag_gems.use_gems():
+        t.add_(g, alpha=2)
+    ts = a.clone()
+    with flag_gems.use_gems():
+        ts.sub_(g, alpha=-0.5)
+    assert torch.equal(t, ref)
+    assert torch.equal(ts, ref_sub)
+
+
 _OUT_STRESS = textwrap.dedent(
     """
     import numpy as np
@@ -160,7 +183,6 @@ _OUT_STRESS = textwrap.dedent(
         for it in range(6):
             for shape, dt, a, b, ref_add, ref_sub, ref_a2 in CASES:
                 o = torch.empty(shape, dtype=dt)
-                tol = 0.0 if dt == torch.float32 else 2e-2
                 torch.add(a, b, out=o)
                 if not torch.equal(o, ref_add):
                     bad += 1
@@ -169,6 +191,10 @@ _OUT_STRESS = textwrap.dedent(
                     bad += 1
                 torch.add(a, b, alpha=2, out=o)
                 if not torch.equal(o, ref_a2):
+                    bad += 1
+                t = a.clone()
+                t.add_(b, alpha=2)
+                if not torch.equal(t, ref_a2):
                     bad += 1
     print("SCANOK" if bad == 0 else "SCANBAD %d" % bad, flush=True)
     raise SystemExit(0 if bad == 0 else 1)
