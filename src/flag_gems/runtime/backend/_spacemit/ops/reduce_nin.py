@@ -446,6 +446,94 @@ def _nin_argmin_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.c
         tl.store(Out + pid_m * K + ks, idx.to(tl.int64))
 
 
+# ---------------- wave151: narrow-K arg tile (tree combine) ----------------
+# The serial kernel above spends three vector ops per reduce step (compare,
+# select, max) and is instruction-bound on narrow K: (4,2048,2048,8) f32
+# dim=2 measures 268 ms against 90 ms for the value-only kernel with the same
+# loads.  Loading a [U, TK] tile per step and combining it with a
+# (value, index) tl.reduce tree cuts the step count per element from three to
+# two per row and wins 22-29% across the narrow family (kernel level, ms):
+#   (4,2048,2048,8)  K=8  268 -> 208 (U=16, TK=4)
+#   (2,40999,3)      K=3    2.42 -> 1.86 (U=8, TK=2 masked)
+#   (2,1024,1024,36) K=36 222 -> 157 (U=16, TK=16 masked)
+#   (2,1024,1024,32) K=32 105 -> 74 (U=16, TK=16)
+# The tail (N % U rows) stays on the serial step.  K=1 stays on the generic
+# route (reduce_nin_target requires K >= 2); U=16 was wrong there in the probe
+# and this kernel is never selected for it.  `FLAGGEMS_SPACEMIT_ARG_TILE=0`
+# restores the serial kernel.
+
+
+@triton.jit
+def _argmax_pair(v1, i1, v2, i2):
+    # Ties keep the smaller index: on this backend the reduce lowering does not
+    # guarantee operand order (an all-equal tile returned its last row with a
+    # plain `v2 > v1`), so the index decides ties explicitly.
+    gt = (v2 > v1) | ((v2 == v1) & (i2 < i1))
+    return tl.maximum(v1, v2), tl.where(gt, i2, i1)
+
+
+@triton.jit
+def _argmin_pair(v1, i1, v2, i2):
+    lt = (v2 < v1) | ((v2 == v1) & (i2 < i1))
+    return tl.minimum(v1, v2), tl.where(lt, i2, i1)
+
+
+@triton.jit
+def _nin_argtile_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr,
+                        KM: tl.constexpr, MAX: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    ks = pid_k * TK + tl.arange(0, TK)
+    km = ks < K
+    base = pid_m * N * K
+    if MAX:
+        acc = tl.full([TK], float("-inf"), tl.float32)
+    else:
+        acc = tl.full([TK], float("inf"), tl.float32)
+    idx = tl.zeros([TK], dtype=tl.int32)
+    ni = tl.broadcast_to(tl.arange(0, U)[:, None], (U, TK))
+    full = (N // U) * U
+    for n0 in range(0, full, U):
+        offs = (n0 + tl.arange(0, U))[:, None] * K + ks[None, :]
+        if KM:
+            if MAX:
+                v = tl.load(X + base + offs, mask=km[None, :],
+                            other=float("-inf")).to(tl.float32)
+            else:
+                v = tl.load(X + base + offs, mask=km[None, :],
+                            other=float("inf")).to(tl.float32)
+        else:
+            v = tl.load(X + base + offs).to(tl.float32)
+        if MAX:
+            cm, ci = tl.reduce((v, ni), 0, _argmax_pair)
+            idx = tl.where(cm > acc, n0 + ci, idx)
+            acc = tl.maximum(acc, cm)
+        else:
+            cm, ci = tl.reduce((v, ni), 0, _argmin_pair)
+            idx = tl.where(cm < acc, n0 + ci, idx)
+            acc = tl.minimum(acc, cm)
+    for n in range(full, N):
+        if KM:
+            if MAX:
+                v = tl.load(X + base + n * K + ks, mask=km,
+                            other=float("-inf")).to(tl.float32)
+            else:
+                v = tl.load(X + base + n * K + ks, mask=km,
+                            other=float("inf")).to(tl.float32)
+        else:
+            v = tl.load(X + base + n * K + ks).to(tl.float32)
+        if MAX:
+            idx = tl.where(v > acc, n, idx)
+            acc = tl.maximum(acc, v)
+        else:
+            idx = tl.where(v < acc, n, idx)
+            acc = tl.minimum(acc, v)
+    if KM:
+        tl.store(Out + pid_m * K + ks, idx.to(tl.int64), mask=km)
+    else:
+        tl.store(Out + pid_m * K + ks, idx.to(tl.int64))
+
+
 # op -> (kernel, is_sum)
 _KERNELS = {
     "max": (_nin_max_kernel, False),
@@ -592,6 +680,9 @@ def arg_cfg(k):
     K >= 64 but never below 64 wide (K=64 keeps the full row: 1.9 ms against
     7.8 at TK=32), half a row clamped to [2, 16] for K < 64 (wave148 rule) with
     the wave149 unroll.  Sweep numbers in the kernel comment above.
+
+    wave151: K=64 takes U=4 (f32 28.3 -> 26.1 ms; 16-bit 112 -> 110), U=8 is
+    worse (41 ms f32).  Narrow K is routed to the tile kernel instead.
     """
     if k < _NARROW_K:
         tk = _narrow_tk(k)
@@ -600,19 +691,32 @@ def arg_cfg(k):
     tk = max(1 << (want.bit_length() - 1), 64)
     if k % tk:
         tk = min(1024, 1 << (k.bit_length() - 1))
-    return tk, k % tk != 0, (2 if tk == 64 else 1)
+    return tk, k % tk != 0, (4 if tk == 64 and k == 64 else (2 if tk == 64 else 1))
 
 
 def reduce_nin_arg_launch(x, out, op, M, N, K, tk=None, masked=None, u=None, num_warps=4):
     """argmax/argmin over a non-inner axis; `out` is an int64 [M, K] view."""
-    if tk is None:
+    auto = tk is None
+    if auto:
         tk, masked, u = arg_cfg(K)
     if tk < 2:
         return False
-    if u is None:
-        u = 1
-    kern = _ARG_KERNELS[op]
     grid = (M, triton.cdiv(K, tk))
     with torch_device_fn.device(x.device):
+        if (
+            auto
+            and K < _NARROW_K
+            and N >= 64
+            and os.environ.get("FLAGGEMS_SPACEMIT_ARG_TILE", "1") != "0"
+        ):
+            # wave151: tree-combined narrow-K tile (see the kernel comment).
+            _nin_argtile_kernel[grid](
+                x, out, N, K, TK=tk, U=(16 if tk >= 8 else 8),
+                KM=bool(masked), MAX=(op == "argmax"), num_warps=num_warps,
+            )
+            return True
+        if u is None:
+            u = 1
+        kern = _ARG_KERNELS[op]
         kern[grid](x, out, N, K, TK=tk, U=u, KM=bool(masked), num_warps=num_warps)
     return True

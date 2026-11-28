@@ -32,6 +32,11 @@ routes.
 The launch stress below exists because correctness on this backend depends on
 the exact launch sequence (wave141-144): one process, several shapes x 6
 launches per op.  The campaign runs it in three fresh processes.
+
+wave151 adds a narrow-K (K < 64) tile kernel: a [U, TK] load per step with a
+(value, index) ``tl.reduce`` tree, 22-30% faster than the serial step on
+K=3..36 while returning the same indices.  ``FLAGGEMS_SPACEMIT_ARG_TILE=0``
+restores the serial kernel; the test below compares both on the same tensors.
 """
 
 import os
@@ -63,13 +68,40 @@ def test_arg_nin_tile_selection():
     assert rn.arg_cfg(56) == (16, True, 4)
     # K >= 64: half a row but never below 64 wide, so K=64 keeps the full row
     # (1.9 ms against 7.8 at TK=32); K=1024 TK=512 29.3 against 69.9 at 1024;
-    # K=2048 TK=1024 63.8 against 71.5 at 2048.
-    assert rn.arg_cfg(64) == (64, False, 2)
+    # K=2048 TK=1024 63.8 against 71.5 at 2048.  wave151: K=64 U=4 (26.1 ms
+    # against 28.3 at U=2 for f32; U=8 regresses to 41).
+    assert rn.arg_cfg(64) == (64, False, 4)
     assert rn.arg_cfg(128) == (64, False, 2)
     assert rn.arg_cfg(256) == (128, False, 1)
     assert rn.arg_cfg(1024) == (512, False, 1)
     assert rn.arg_cfg(2048) == (1024, False, 1)
     assert rn.arg_cfg(1000) == (512, True, 1)
+
+
+def test_arg_nin_narrow_tile_equals_serial(monkeypatch):
+    """wave151 narrow-K tile kernel must give the same indices as the serial one."""
+    torch = pytest.importorskip("torch")
+    flag_gems = pytest.importorskip("flag_gems")
+    if getattr(flag_gems, "vendor_name", None) != "spacemit":
+        pytest.skip("SpacemiT backend not active")
+    _spacemit_op("reduce_nin")
+    cases = [((4, 64, 64, 8), 2), ((2, 128, 128, 32), 2),
+             ((2, 64, 96, 36), 2), ((64, 512, 3), 1), ((512, 64, 5), 1)]
+    for shape, dim in cases:
+        torch.manual_seed(0)
+        x = torch.randn(shape, dtype=torch.float32)
+        ref_max = torch.argmax(x, dim=dim)
+        ref_min = torch.argmin(x, dim=dim)
+        monkeypatch.setenv("FLAGGEMS_SPACEMIT_ARG_TILE", "0")
+        with flag_gems.use_gems():
+            a_max = torch.argmax(x, dim=dim)
+            a_min = torch.argmin(x, dim=dim)
+        monkeypatch.setenv("FLAGGEMS_SPACEMIT_ARG_TILE", "1")
+        with flag_gems.use_gems():
+            b_max = torch.argmax(x, dim=dim)
+            b_min = torch.argmin(x, dim=dim)
+        assert torch.equal(a_max, ref_max) and torch.equal(b_max, ref_max), shape
+        assert torch.equal(a_min, ref_min) and torch.equal(b_min, ref_min), shape
 
 
 def test_arg_nin_dispatch_covers_the_generic_path():
@@ -103,6 +135,8 @@ _ARG_SCRIPT = textwrap.dedent(
              ((16, 1000, 1000), torch.float32, 1),
              ((2, 512, 512, 36), torch.bfloat16, 2),
              ((4, 512, 512, 8), torch.float32, 2),
+             ((2, 512, 512, 32), torch.float32, 2),
+             ((4, 512, 512, 2), torch.float32, 2),
              ((1, 512, 512, 64), torch.float16, 2),
              ((2, 40999, 3), torch.float32, 1)]
     bad = 0
