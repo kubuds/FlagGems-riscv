@@ -164,36 +164,48 @@ def _launch_ip(A, scale):
 
 def log(A):
     if _fast_enabled() and _ok(A):
+        if A.dtype == torch.float16:
+            return _launch16_out(A, torch.empty_like(A), _LN2)
         return _launch_out(A, torch.empty_like(A), _LN2)
     return _en.log(A)
 
 
 def log_(A):
     if _fast_enabled() and _ok(A):
+        if A.dtype == torch.float16:
+            return _launch16_ip(A, _LN2)
         return _launch_ip(A, _LN2)
     return _en.log_(A)
 
 
 def log2(A):
     if _fast_enabled() and _ok(A):
+        if A.dtype == torch.float16:
+            return _launch16_out(A, torch.empty_like(A), 1.0)
         return _launch_out(A, torch.empty_like(A), 1.0)
     return _c_log2(A)
 
 
 def log2_(A):
     if _fast_enabled() and _ok(A):
+        if A.dtype == torch.float16:
+            return _launch16_ip(A, 1.0)
         return _launch_ip(A, 1.0)
     return _c_log2_(A)
 
 
 def log10(A):
     if _fast_enabled() and _ok(A):
+        if A.dtype == torch.float16:
+            return _launch16_out(A, torch.empty_like(A), _LOG10_2)
         return _launch_out(A, torch.empty_like(A), _LOG10_2)
     return _c_log10(A)
 
 
 def log10_(A):
     if _fast_enabled() and _ok(A):
+        if A.dtype == torch.float16:
+            return _launch16_ip(A, _LOG10_2)
         return _launch_ip(A, _LOG10_2)
     return _c_log10_(A)
 
@@ -209,6 +221,104 @@ def log10_out(A, *, out=None):
         and out.dtype == A.dtype
         and out.is_contiguous()
     ):
-        _launch_out(A, out, _LOG10_2)
+        if A.dtype == torch.float16:
+            _launch16_out(A, out, _LOG10_2)
+        else:
+            _launch_out(A, out, _LOG10_2)
         return out
     return _c_log10_out(A, out=out)
+
+
+# =============================================================================
+# wave155: f16 log on the same f32 carrier, with a shorter polynomial.
+#
+# The f32 path above pays 9 fma for 1.1e-7 accuracy.  An f16 store only has
+# 4.9e-4 relative resolution, so a regression-through-zero degree-4 fit of
+# log2(1+f)/f on [1/sqrt2-1, sqrt2-1] (max abs 2.6e-5 in log2 = 1.8e-5 in ln,
+# 0.04 f16 ulp) is enough: 4 fma + 1 mul.  The f16 input can never be an f32
+# subnormal after conversion, so the subnormal rescale is skipped; the
+# zero/negative/inf/NaN selects stay.  Measured 16.8M f16: 14.55 -> 8.19 ms
+# (1.78x), 2.3% of elements differ by exactly 1 ulp, 0 bad at f16 tolerance.
+# -----------------------------------------------------------------------------
+
+_BLOCK16 = 65536
+
+
+@triton.jit
+def _log16_core(x):
+    xi = x.to(tl.int32, bitcast=True)
+    e = ((xi >> 23) & 0xFF) - 127
+    m = ((xi & 0x007FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
+    big = m > 1.4142135623730951
+    m = tl.where(big, m * 0.5, m)
+    e = e + tl.where(big, 1, 0).to(tl.int32)
+    f = m - 1.0
+    q = 2.556668716e-01
+    q = q * f - 3.911231730e-01
+    q = q * f + 4.852140572e-01
+    q = q * f - 7.205412109e-01
+    q = q * f + 1.442647575e00
+    res = e.to(tl.float32) + f * q
+    inf_cls = (xi & 0x7F800000) == 0x7F800000
+    mant_nz = (xi & 0x007FFFFF) != 0
+    res = tl.where(inf_cls & mant_nz, float("nan"), res)
+    res = tl.where(inf_cls & ((xi & 0x007FFFFF) == 0), float("inf"), res)
+    res = tl.where((xi < 0) & ((xi << 1) != 0), float("nan"), res)
+    res = tl.where((xi << 1) == 0, float("-inf"), res)
+    return res
+
+
+@triton.jit
+def _log16_out_nm(x_ptr, y_ptr, SCALE: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    r = (_log16_core(x) * SCALE).to(y_ptr.dtype.element_ty)
+    tl.store(y_ptr + offs, r)
+
+
+@triton.jit
+def _log16_out_m(x_ptr, y_ptr, n, SCALE: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
+    r = (_log16_core(x) * SCALE).to(y_ptr.dtype.element_ty)
+    tl.store(y_ptr + offs, r, mask=m)
+
+
+@triton.jit
+def _log16_ip_nm(x_ptr, SCALE: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    r = (_log16_core(x) * SCALE).to(x_ptr.dtype.element_ty)
+    tl.store(x_ptr + offs, r)
+
+
+@triton.jit
+def _log16_ip_m(x_ptr, n, SCALE: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
+    r = (_log16_core(x) * SCALE).to(x_ptr.dtype.element_ty)
+    tl.store(x_ptr + offs, r, mask=m)
+
+
+def _launch16_out(A, out, scale):
+    n = out.numel()
+    grid = (triton.cdiv(n, _BLOCK16),)
+    with nested_dispatch(n):
+        if n % _BLOCK16 == 0:
+            _log16_out_nm[grid](A, out, SCALE=scale, BLOCK=_BLOCK16)
+        else:
+            _log16_out_m[grid](A, out, n, SCALE=scale, BLOCK=_BLOCK16)
+    return out
+
+
+def _launch16_ip(A, scale):
+    n = A.numel()
+    grid = (triton.cdiv(n, _BLOCK16),)
+    with nested_dispatch(n):
+        if n % _BLOCK16 == 0:
+            _log16_ip_nm[grid](A, SCALE=scale, BLOCK=_BLOCK16)
+        else:
+            _log16_ip_m[grid](A, n, SCALE=scale, BLOCK=_BLOCK16)
+    return A

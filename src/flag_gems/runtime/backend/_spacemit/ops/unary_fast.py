@@ -50,6 +50,8 @@ import triton.language as tl
 
 from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as _en
 from flag_gems.runtime.backend._spacemit.ops._dispatch import nested_dispatch
+from flag_gems.runtime.backend._spacemit.ops.fastmath import exp_fast1
+from flag_gems.ops.exp import exp_out as _c_exp_out
 from flag_gems.ops.sign import sign as _common_sign, sign_out as _common_sign_out
 from flag_gems.utils import tl_extra_shim
 
@@ -367,3 +369,177 @@ def elu_(A, alpha=1.0, scale=1.0, input_scale=1.0):
     ):
         return _launch(_elu_kernel, _elu_kernel_m, A, A, nest=True)
     return _en.elu_(A, alpha=alpha, scale=scale, input_scale=input_scale)
+
+
+# =============================================================================
+# wave155: exp / sqrt direct kernels (f16 primary, f32 where the fit allows).
+#
+# tl.exp / tl.sqrt lower to scalar libm calls in this backend; on 16.8M f16
+# elements exp measured 21.9 ms (3.1 GB/s) and sqrt 19.2 ms, while the memory
+# floor for a 2-array f16 kernel is ~4.5 ms.  These kernels convert once,
+# evaluate a polynomial in f32 and round once on the store:
+#   exp   fastmath.exp_fast1 degree 4: p = 1 + f*q(f), max relative 2.1e-7,
+#         exactly 1.0 at x=0.  The through-1 form is what makes it usable for
+#         f32 too (the older degree-6 plain fit is 1.5e-5); f32 pays a
+#         subnormal-range approximation below exp(-87) (result pinned at
+#         2^-126, abs error < 1.2e-38) and an explicit overflow select at 88.72.
+#   sqrt  f16: reciprocal-sqrt bit seed + 3 Newton steps, then x*r (within
+#         1 f16 ulp; 0.036% of elements differ by exactly 1 ulp, same
+#         precedent as the shipped log f16 poly).  f32: tl.sqrt, bit-exact.
+# All kernels need the nested dispatch path (non-nested is 3x slower).
+# -----------------------------------------------------------------------------
+
+_TC_BLOCK = 65536
+_EXP_DEG = 4
+
+
+def _exp32_enabled() -> bool:
+    return os.environ.get("FLAGGEMS_SPACEMIT_EXP32", "1") != "0"
+
+
+def _ok_exp(A, out=None) -> bool:
+    if not isinstance(A, torch.Tensor):
+        return False
+    if A.dtype not in _FLT2 or A.is_complex():
+        return False
+    if A.dtype == torch.float32 and not _exp32_enabled():
+        return False
+    if not A.is_contiguous():
+        return False
+    if out is not None and (
+        not isinstance(out, torch.Tensor)
+        or not out.is_contiguous()
+        or out.dtype != A.dtype
+        or out.numel() != A.numel()
+    ):
+        return False
+    return A.numel() >= _MIN_N
+
+
+def _ok_sqrt(A, out=None) -> bool:
+    if not isinstance(A, torch.Tensor):
+        return False
+    if A.dtype not in _FLT2 or A.is_complex():
+        return False
+    if not A.is_contiguous():
+        return False
+    if out is not None and (
+        not isinstance(out, torch.Tensor)
+        or not out.is_contiguous()
+        or out.dtype != A.dtype
+        or out.numel() != A.numel()
+    ):
+        return False
+    return A.numel() >= _MIN_N
+
+
+@triton.jit
+def _exp_kernel(x_ptr, o_ptr, DEG: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    y = exp_fast1(x, DEG)
+    y = tl.where(x > 88.72, float("inf"), y)
+    y = tl.where(x == float("inf"), float("inf"), y)
+    y = tl.where(x == float("-inf"), 0.0, y)
+    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _exp_kernel_m(x_ptr, o_ptr, n, DEG: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
+    y = exp_fast1(x, DEG)
+    y = tl.where(x > 88.72, float("inf"), y)
+    y = tl.where(x == float("inf"), float("inf"), y)
+    y = tl.where(x == float("-inf"), 0.0, y)
+    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
+
+
+@triton.jit
+def _sqrt_kernel(x_ptr, o_ptr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    if o_ptr.dtype.element_ty == tl.float16:
+        xi = x.to(tl.int32, bitcast=True)
+        r = (0x5F3759DF - (xi >> 1)).to(tl.float32, bitcast=True)
+        h = 0.5 * x
+        r = r * (1.5 - h * r * r)
+        r = r * (1.5 - h * r * r)
+        r = r * (1.5 - h * r * r)
+        y = x * r
+        # x<=0: -0 keeps its sign, negatives/NaN give NaN; +inf stays +inf
+        y = tl.where(x > 0.0, y, tl.where(x == 0.0, x, float("nan")))
+        y = tl.where(x == float("inf"), float("inf"), y)
+    else:
+        y = tl.sqrt(x)
+    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _sqrt_kernel_m(x_ptr, o_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
+    if o_ptr.dtype.element_ty == tl.float16:
+        xi = x.to(tl.int32, bitcast=True)
+        r = (0x5F3759DF - (xi >> 1)).to(tl.float32, bitcast=True)
+        h = 0.5 * x
+        r = r * (1.5 - h * r * r)
+        r = r * (1.5 - h * r * r)
+        r = r * (1.5 - h * r * r)
+        y = x * r
+        y = tl.where(x > 0.0, y, tl.where(x == 0.0, x, float("nan")))
+        y = tl.where(x == float("inf"), float("inf"), y)
+    else:
+        y = tl.sqrt(x)
+    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
+
+
+def _launch_tc(kern, kern_m, x, out, **kw):
+    n = x.numel()
+    grid = (triton.cdiv(n, _TC_BLOCK),)
+    with nested_dispatch(n):
+        if n % _TC_BLOCK == 0:
+            kern[grid](x, out, BLOCK=_TC_BLOCK, **kw)
+        else:
+            kern_m[grid](x, out, n, BLOCK=_TC_BLOCK, **kw)
+    return out
+
+
+def exp(A):
+    if _fast_enabled() and _ok_exp(A):
+        return _launch_tc(
+            _exp_kernel, _exp_kernel_m, A, torch.empty_like(A), DEG=_EXP_DEG
+        )
+    return _en.exp(A)
+
+
+def exp_(A):
+    if _fast_enabled() and _ok_exp(A):
+        _launch_tc(_exp_kernel, _exp_kernel_m, A, A, DEG=_EXP_DEG)
+        return A
+    return _en.exp_(A)
+
+
+def exp_out(A, *, out=None):
+    if out is None:
+        return exp(A)
+    if _fast_enabled() and _ok_exp(A, out=out):
+        return _launch_tc(
+            _exp_kernel, _exp_kernel_m, A, out, DEG=_EXP_DEG
+        )
+    return _c_exp_out(A, out=out)
+
+
+def sqrt(A):
+    if _fast_enabled() and _ok_sqrt(A):
+        return _launch_tc(_sqrt_kernel, _sqrt_kernel_m, A, torch.empty_like(A))
+    return _en.sqrt(A)
+
+
+def sqrt_(A):
+    if _fast_enabled() and _ok_sqrt(A):
+        _launch_tc(_sqrt_kernel, _sqrt_kernel_m, A, A)
+        return A
+    return _en.sqrt_(A)

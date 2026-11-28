@@ -164,6 +164,11 @@ from .unary_fast import (
     sign_out,
     elu,
     elu_,
+    exp,
+    exp_,
+    exp_out,
+    sqrt,
+    sqrt_,
 )
 
 # Direct-kernel binary fast paths (campaign 1012night, wave2b).

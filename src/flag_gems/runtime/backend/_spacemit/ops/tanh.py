@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
@@ -23,9 +24,18 @@ from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 
 from flag_gems.runtime.backend._spacemit.ops._dispatch import nested_dispatch
+from flag_gems.runtime.backend._spacemit.ops.fastmath import exp_fast1
 
 logger = logging.getLogger(__name__)
 _tanh = tl_extra_shim.tanh
+
+
+def _fast16_enabled() -> bool:
+    return os.environ.get("FLAGGEMS_SPACEMIT_TRANSCEND16", "1") != "0"
+
+
+def _fast32_enabled() -> bool:
+    return os.environ.get("FLAGGEMS_SPACEMIT_TRANSCEND32", "1") != "0"
 
 # Direct-kernel fast path for floating dtypes (campaign 1011am). The generic
 # pointwise wrapper costs ~1.9 ms extra per call on K3 (1M: 5.39 -> 3.48 ms;
@@ -56,6 +66,64 @@ def tanh_kernel_direct_nomask(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
     y = _tanh(x.to(tl.float32))
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty))
+
+
+# wave155: tanh(x) = 1 - 2/(exp(2x)+1) with exp_fast1 (deg4, exact 1.0 at 0)
+# and a 3-Newton reciprocal (1.8e-7; 2 Newton's 6.7e-6 leaves tanh(0) at
+# 6.5e-6 and misses the f32 rtol).  The libm tanh path cost f16 23.9 ms and
+# f32 22.4 ms at 16.8M elements; this measures ~10 / ~12 ms.  Near 0 the 1-2r
+# subtraction amplifies the exp relative error by 1/tanh: 2.1e-7/|tanh| for
+# f32, still under atol 1e-4; for f16 the bound is 0.6 ulp.  exp(2*0) is
+# exactly 1.0, so tanh(0) is exactly 0.  The upper d clamp keeps the bit-seed
+# positive (d >= 2^127 would bitcast negative -> NaN) and sets tanh(+inf)=1.
+_BLOCK16 = 65536
+
+
+@libentry()
+@triton.jit
+def tanh_kernel_poly(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    e = exp_fast1(2.0 * x, 4)
+    d = 1.0 + e
+    # clamp above as well: d >= 2^127 makes the bit-seed negative -> NaN
+    dc = tl.where(d < 1.0e-38, 1.0e-38, d)
+    dc = tl.where(dc > 1.0e38, 1.0e38, dc)
+    r = (0x7EF311C3 - dc.to(tl.int32, bitcast=True)).to(tl.float32, bitcast=True)
+    r = r * (2.0 - dc * r)
+    r = r * (2.0 - dc * r)
+    r = r * (2.0 - dc * r)
+    y = 1.0 - 2.0 * r
+    y = tl.where(x == float("inf"), 1.0, y)
+    # |x| < 1e-3: tanh(x) = x to 3e-10, removes the 1-2r cancellation noise
+    # (the Newton reciprocal lands r one f32 ulp below 0.5 -> y = 6e-8 at x=0)
+    y = tl.where(tl.abs(x) < 1.0e-3, x, y)
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def tanh_kernel_poly_nomask(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    e = exp_fast1(2.0 * x, 4)
+    d = 1.0 + e
+    # clamp above as well: d >= 2^127 makes the bit-seed negative -> NaN
+    dc = tl.where(d < 1.0e-38, 1.0e-38, d)
+    dc = tl.where(dc > 1.0e38, 1.0e38, dc)
+    r = (0x7EF311C3 - dc.to(tl.int32, bitcast=True)).to(tl.float32, bitcast=True)
+    r = r * (2.0 - dc * r)
+    r = r * (2.0 - dc * r)
+    r = r * (2.0 - dc * r)
+    y = 1.0 - 2.0 * r
+    y = tl.where(x == float("inf"), 1.0, y)
+    # |x| < 1e-3: tanh(x) = x to 3e-10, removes the 1-2r cancellation noise
+    # (the Newton reciprocal lands r one f32 ulp below 0.5 -> y = 6e-8 at x=0)
+    y = tl.where(tl.abs(x) < 1.0e-3, x, y)
     tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty))
 
 
@@ -106,12 +174,18 @@ def _launch_direct(x, out):
     n = x.numel()
     if n == 0:
         return out
+    if (x.dtype == torch.float16 and _fast16_enabled()) or (
+        x.dtype == torch.float32 and _fast32_enabled()
+    ):
+        k_nm, k_m, blk = tanh_kernel_poly_nomask, tanh_kernel_poly, _BLOCK16
+    else:
+        k_nm, k_m, blk = tanh_kernel_direct_nomask, tanh_kernel_direct, _BLOCK
     with torch_device_fn.device(x.device):
         with nested_dispatch(n):
-            if n % _BLOCK == 0:
-                tanh_kernel_direct_nomask[(n // _BLOCK,)](x, out, n, BLOCK=_BLOCK)
+            if n % blk == 0:
+                k_nm[(n // blk,)](x, out, n, BLOCK=blk)
             else:
-                tanh_kernel_direct[(triton.cdiv(n, _BLOCK),)](x, out, n, BLOCK=_BLOCK)
+                k_m[(triton.cdiv(n, blk),)](x, out, n, BLOCK=blk)
     return out
 
 

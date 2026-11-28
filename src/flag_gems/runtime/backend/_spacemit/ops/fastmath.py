@@ -102,6 +102,39 @@ def fastmath_exp_enabled() -> bool:
     return os.environ.get("FLAGGEMS_SPACEMIT_FASTMATH_EXP", "1") != "0"
 
 
+# wave155: exp variant that is exact at 0 -- p = 1 + f*q(f) with f in [0,1).
+# The degree-6 fit above is a plain polynomial in f whose constant term is
+# 1+1.5e-5, so exp(0) lands 1.5e-5 high; sigmoid(0) then misses 0.5 and
+# tanh(0) misses 0 by ~6e-5 (the 1-2r subtraction amplifies it).  Fitting
+# q = (2^f - 1)/f instead makes p(0) exactly 1.0 and lowers the error:
+#   DEG=3: max relative 7.2e-6 (4 q coeffs, 5 fma total)
+#   DEG=4: max relative 2.1e-7 (5 q coeffs) -- accurate enough for f32
+# (compare the degree-6 plain fit: 1.5e-5).  Same exponent clamp/bitcast.
+@triton.jit
+def exp_fast1(y, DEG: tl.constexpr):
+    """exp(y) = 2^n * (1 + f*q(f)), exact 1.0 at y == 0."""
+    yc = y * 1.4426950408889634
+    yc = tl.where(yc < -126.0, -126.0, yc)
+    yc = tl.where(yc > 127.0, 127.0, yc)
+    n = tl.floor(yc)
+    f = yc - n
+    if DEG == 4:
+        q = 1.789665034e-03
+        q = q * f + 9.196802063e-03
+        q = q * f + 5.565866421e-02
+        q = q * f + 2.402068740e-01
+        q = q * f + 6.931475775e-01
+    else:
+        q = 1.277613213e-02
+        q = q * f + 5.342158292e-02
+        q = q * f + 2.406542903e-01
+        q = q * f + 6.931335957e-01
+    p = 1.0 + f * q
+    ni = n.to(tl.int32)
+    scale = ((ni + 127) << 23).to(tl.float32, bitcast=True)
+    return p * scale
+
+
 def exp_flag() -> int:
     """constexpr FAST argument for exp_fast at launch time."""
     return 1 if fastmath_exp_enabled() else 0
