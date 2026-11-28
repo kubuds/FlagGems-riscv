@@ -91,9 +91,43 @@ def test_mean_dim_large_k(shape, dim, keepdim, dtype):
 
 
 MEAN_LARGE_INNERDIM_SHAPES = [
-    (1024, 1024, 1024),  # dim=1 → M=1, N=8, K=65536 (just over limit)
-    (1024, 2048, 1024),  # dim=1 → M=1, N=4, K=262144 (well over limit)
+    (1024, 1024, 1024),  # dim=1 -> 1 G elements
+    (1024, 2048, 1024),  # dim=1 -> 2 G elements
 ]
+
+
+def _mean_dim_ref_chunked(inp, dim, keepdim, slab_elems=1 << 24):
+    """Reference for the large_innerdim cells without a full fp64 upcast.
+
+    utils.to_reference() would allocate an 8-16 GB fp64 copy of a 1-2 G
+    element tensor; on a 32 GB board that does not fit next to the input and
+    the cell looks wedged.  Reduce in slabs along dim 0 instead (the cells
+    below only reduce dim 1, so cat along dim 0 is exact).
+    """
+    if dim != 1:
+        return torch.mean(utils.to_reference(inp, True), dim, keepdim)
+    row = inp.numel() // inp.shape[0]
+    step = max(1, slab_elems // row)
+    parts = []
+    for i in range(0, inp.shape[0], step):
+        part = inp[i:i + step].to(torch.float64)
+        parts.append(torch.mean(part, dim=dim, keepdim=keepdim))
+    return torch.cat(parts, dim=0)
+
+
+def _mean_large_input(shape, dtype):
+    """Cheap deterministic fill for the 1-2 G element cells.
+
+    torch.randn costs 80 s per 1 G elements on the K3 (the generator is not
+    vectorised), which made this cell dominate the whole file.  A prime-period
+    ramp gives every row a different sequence while costing ~8 s at 1 G.
+    """
+    numel = 1
+    for s in shape:
+        numel *= s
+    base = torch.arange(numel, dtype=torch.float32, device=flag_gems.device)
+    base.remainder_(65521).mul_(1.0 / 65521).sub_(0.5)
+    return base.reshape(shape).to(dtype)
 
 
 @pytest.mark.mean_dim
@@ -105,10 +139,9 @@ MEAN_LARGE_INNERDIM_SHAPES = [
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_mean_dim_large_innerdim(shape, dim, keepdim, dtype):
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    inp = _mean_large_input(shape, dtype)
 
-    ref_out = torch.mean(ref_inp, dim, keepdim)
+    ref_out = _mean_dim_ref_chunked(inp, dim, keepdim)
     with flag_gems.use_gems():
         res_out = torch.mean(inp, dim, keepdim)
 
