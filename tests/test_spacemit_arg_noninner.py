@@ -55,22 +55,29 @@ def _spacemit_op(name):
 
 
 def test_arg_nin_tile_selection():
+    torch = pytest.importorskip("torch")
     rn = _spacemit_op("reduce_nin")
-    # narrow K: half a row clamped to [2, 16]; wave149 unroll of 8 (TK<=8) /
-    # 4 (TK<=64).  K=16 TK=8 measured 143 ms against 394 at the full row,
-    # K=8 TK=4 295 against 860, K=32 TK=16 3.4 against 19.4.
+    # narrow K: f32 picks TK by K mod 4 (wave152), 16-bit keeps the wave151
+    # half-row rule.  f32: K=36 TK4 160 ms against TK16 166; K=56 TK8 102
+    # against TK16 117; K=60 TK4 134 against TK16 168; K=26 TK16 114 against
+    # TK8 193.  16-bit K=56 is the opposite: TK16 111 against TK8 136.
     assert rn.arg_cfg(2) == (2, False, 8)
     assert rn.arg_cfg(4) == (2, False, 8)
     assert rn.arg_cfg(8) == (4, False, 8)
-    assert rn.arg_cfg(16) == (8, False, 8)
+    assert rn.arg_cfg(16) == (8, False, 4)
     assert rn.arg_cfg(32) == (16, False, 4)
-    assert rn.arg_cfg(36) == (16, True, 4)
-    assert rn.arg_cfg(56) == (16, True, 4)
+    assert rn.arg_cfg(36) == (4, False, 8)
+    assert rn.arg_cfg(56) == (8, False, 4)
+    assert rn.arg_cfg(60) == (4, False, 8)
+    assert rn.arg_cfg(26) == (16, True, 4)
+    assert rn.arg_cfg(56, torch.float16) == (16, True, 4)
+    assert rn.arg_cfg(36, torch.bfloat16) == (16, True, 4)
     # K >= 64: half a row but never below 64 wide, so K=64 keeps the full row
     # (1.9 ms against 7.8 at TK=32); K=1024 TK=512 29.3 against 69.9 at 1024;
-    # K=2048 TK=1024 63.8 against 71.5 at 2048.  wave151: K=64 U=4 (26.1 ms
-    # against 28.3 at U=2 for f32; U=8 regresses to 41).
-    assert rn.arg_cfg(64) == (64, False, 4)
+    # K=2048 TK=1024 63.8 against 71.5 at 2048.  wave151/152: K=64 U=8 for f32
+    # (26.3 ms against 26.9 at U=4), U=4 for 16-bit (110 against 110).
+    assert rn.arg_cfg(64) == (64, False, 8)
+    assert rn.arg_cfg(64, torch.float16) == (64, False, 4)
     assert rn.arg_cfg(128) == (64, False, 2)
     assert rn.arg_cfg(256) == (128, False, 1)
     assert rn.arg_cfg(1024) == (512, False, 1)
@@ -117,7 +124,7 @@ def test_arg_nin_dispatch_covers_the_generic_path():
     with flag_gems.use_gems():
         assert rn.reduce_nin_arg_launch(x, out, "argmax", *t) is True
     assert rn.reduce_nin_arg_launch(x, out, "argmax", *t) is True
-    assert (tk, masked, u) == (8, False, 8)
+    assert (tk, masked, u) == (8, False, 4)
 
 
 _ARG_SCRIPT = textwrap.dedent(
@@ -138,6 +145,8 @@ _ARG_SCRIPT = textwrap.dedent(
              ((2, 512, 512, 32), torch.float32, 2),
              ((4, 512, 512, 2), torch.float32, 2),
              ((1, 512, 512, 64), torch.float16, 2),
+             ((1, 512, 512, 56), torch.float32, 2),
+             ((2, 512, 512, 26), torch.float32, 2),
              ((2, 40999, 3), torch.float32, 1)]
     bad = 0
     with flag_gems.use_gems():

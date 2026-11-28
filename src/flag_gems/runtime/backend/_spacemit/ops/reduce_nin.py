@@ -461,6 +461,13 @@ def _nin_argmin_kernel(X, Out, N, K, TK: tl.constexpr, U: tl.constexpr, KM: tl.c
 # route (reduce_nin_target requires K >= 2); U=16 was wrong there in the probe
 # and this kernel is never selected for it.  `FLAGGEMS_SPACEMIT_ARG_TILE=0`
 # restores the serial kernel.
+#
+# wave152 raises the tile to U=64 and picks TK per dtype in _narrow_arg_tk.
+# Public entry, same process interleaved A/B, ms (old -> new): (4,2048,2048,8)
+# f32 260.1 -> 236.2, (2,1024,1024,36) 180.8 -> 161.9, (1,1024,1024,56)
+# 117.4 -> 103.5, (2,1024,1024,16) 60.8 -> 58.6, f16 K=16 79.9 -> 77.2,
+# f16 K=56 114.8 -> 112.1; max(dim) K=56 245.8 -> 217.3.  The 16-bit rule
+# stays on the wave151 half-row (K=56 TK=16 111 against TK=8 136).
 
 
 @triton.jit
@@ -673,7 +680,36 @@ _ARG_KERNELS = {
 }
 
 
-def arg_cfg(k):
+def _narrow_arg_tk(k, dtype):
+    """Tile width for the narrow-K tree tile (wave152 sweep).
+
+    f32 wants a different width from 16-bit.  The measured pattern follows
+    K mod 4: values divisible by 4 lose at TK=16 (K=36/40/56/60 take the
+    largest power-of-two divisor), values 2 mod 4 take 16 once K >= 18, and
+    odd values ramp 2 -> 4 -> 8 -> 16 with K.  Sweep (f32, kernel ms):
+      K=56 TK8 102 against TK16 117; K=36 TK4 160 against 166 (TK16 masked);
+      K=40 TK8 73 against 86; K=60 TK4 134 against 168; K=44 TK4 100 against
+      122; K=26 TK16 114 against TK8 193; K=34 TK16 94 against TK4 196;
+      K=33 TK16 94 against TK8 158; K=14 TK8 38 against TK16 106;
+      K=10 TK2 30 against TK16 103; K=9 TK4 67 against TK8 70;
+      K=5 TK4 21, K=3 TK2 14.  16-bit is the opposite at K=56 (TK16 111
+      against TK8 136) and keeps the wave151 half-row rule.
+    """
+    if dtype != torch.float32:
+        return _narrow_tk(k)
+    if k % 4 == 0:
+        cap = 1 << (max(k // 2, 2).bit_length() - 1)
+        return max(2, min(k & -k, cap, _NARROW_MAX_TK))
+    if k % 2:
+        if k <= 3:
+            return 2
+        if k <= 7:
+            return 4
+        return 8 if k <= 31 else 16
+    return 2 if k <= 10 else (8 if k <= 14 else 16)
+
+
+def arg_cfg(k, dtype=torch.float32):
     """(TK, masked, U) for argmax/argmin over a non-inner axis.
 
     The index vector halves the tile against the value route: half a row for
@@ -683,22 +719,29 @@ def arg_cfg(k):
 
     wave151: K=64 takes U=4 (f32 28.3 -> 26.1 ms; 16-bit 112 -> 110), U=8 is
     worse (41 ms f32).  Narrow K is routed to the tile kernel instead.
+
+    wave152: narrow K picks TK per dtype in _narrow_arg_tk and the tile takes
+    U=64 (K=8 big 250 -> 236, K=56 117 -> 102, K=16 60 -> 58, no regression
+    in the f32/f16 sweep).  K=64 f32 goes to U=8 (26.3 against 26.9); 16-bit
+    keeps U=4 (110 against 110).
     """
     if k < _NARROW_K:
-        tk = _narrow_tk(k)
-        return tk, k % tk != 0, (8 if tk <= 8 else 4)
+        tk = _narrow_arg_tk(k, dtype)
+        return tk, k % tk != 0, (8 if tk <= 4 else 4)
     want = min(k // 2, 1024)
     tk = max(1 << (want.bit_length() - 1), 64)
     if k % tk:
         tk = min(1024, 1 << (k.bit_length() - 1))
-    return tk, k % tk != 0, (4 if tk == 64 and k == 64 else (2 if tk == 64 else 1))
+    if tk == 64 and k == 64:
+        return tk, False, (8 if dtype == torch.float32 else 4)
+    return tk, k % tk != 0, (2 if tk == 64 else 1)
 
 
 def reduce_nin_arg_launch(x, out, op, M, N, K, tk=None, masked=None, u=None, num_warps=4):
     """argmax/argmin over a non-inner axis; `out` is an int64 [M, K] view."""
     auto = tk is None
     if auto:
-        tk, masked, u = arg_cfg(K)
+        tk, masked, u = arg_cfg(K, x.dtype)
     if tk < 2:
         return False
     grid = (M, triton.cdiv(K, tk))
@@ -709,9 +752,9 @@ def reduce_nin_arg_launch(x, out, op, M, N, K, tk=None, masked=None, u=None, num
             and N >= 64
             and os.environ.get("FLAGGEMS_SPACEMIT_ARG_TILE", "1") != "0"
         ):
-            # wave151: tree-combined narrow-K tile (see the kernel comment).
+            # wave151/152: tree-combined narrow-K tile (see kernel comment).
             _nin_argtile_kernel[grid](
-                x, out, N, K, TK=tk, U=(16 if tk >= 8 else 8),
+                x, out, N, K, TK=tk, U=64,
                 KM=bool(masked), MAX=(op == "argmax"), num_warps=num_warps,
             )
             return True
