@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
@@ -23,8 +24,13 @@ from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 
 from flag_gems.runtime.backend._spacemit.ops._dispatch import nested_dispatch
+from flag_gems.runtime.backend._spacemit.ops.fastmath import exp_fast1
 
 logger = logging.getLogger(__name__)
+
+
+def _poly_enabled() -> bool:
+    return os.environ.get("FLAGGEMS_SPACEMIT_SILU_FAST", "1") != "0"
 
 div_rn = tl_extra_shim.div_rn
 _silu = tl_extra_shim.silu
@@ -58,6 +64,60 @@ def silu_kernel_nomask(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs)
     x32 = x.to(tl.float32)
     y = x32 / (1.0 + exp(-x32))
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty))
+
+
+# wave156: silu = x * sigmoid(x) through exp_fast1 deg4 + a 3-Newton
+# reciprocal.  The libm exp path costs 22.4 ms (f16) / 21.6 ms (f32) at 16.8M
+# elements; this matches the wave155 sigmoid poly kernel and should land near
+# 10 / 13 ms.  x == +-inf keeps torch's nan (x * 0), x == 0 gives exact 0.
+_BLOCK_POLY = 65536
+
+
+@libentry()
+@triton.jit
+def silu_kernel_poly(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    e = exp_fast1(-x, 4)
+    d = 1.0 + e
+    # clamp above as well: d >= 2^127 makes the bit-seed negative -> NaN
+    dc = tl.where(d < 1.0e-38, 1.0e-38, d)
+    dc = tl.where(dc > 1.0e38, 1.0e38, dc)
+    r = (0x7EF311C3 - dc.to(tl.int32, bitcast=True)).to(tl.float32, bitcast=True)
+    # residual Newton (see fastmath.tanh_fast): textbook r*(2-d*r) stalls one
+    # ulp below 1.0 at d == 1, which would make silu(30) = 29.999998
+    r = r - r * (dc * r - 1.0)
+    r = r - r * (dc * r - 1.0)
+    r = r - r * (dc * r - 1.0)
+    y = x * r
+    # torch silu underflows to -0.0 once exp(-x) overflows (x <= -88.8) and is
+    # nan at -inf (inf * 0); x * 0.0 keeps the IEEE -0 sign that the d-clamp
+    # (r ~ 1e-38) would otherwise lose
+    y = tl.where(x <= -88.8, x * 0.0, y)
+    y = tl.where(x == float("-inf"), float("nan"), y)
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def silu_kernel_poly_nomask(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    e = exp_fast1(-x, 4)
+    d = 1.0 + e
+    dc = tl.where(d < 1.0e-38, 1.0e-38, d)
+    dc = tl.where(dc > 1.0e38, 1.0e38, dc)
+    r = (0x7EF311C3 - dc.to(tl.int32, bitcast=True)).to(tl.float32, bitcast=True)
+    r = r - r * (dc * r - 1.0)
+    r = r - r * (dc * r - 1.0)
+    r = r - r * (dc * r - 1.0)
+    y = x * r
+    y = tl.where(x <= -88.8, x * 0.0, y)
+    y = tl.where(x == float("-inf"), float("nan"), y)
     tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty))
 
 
@@ -101,12 +161,16 @@ def _launch_direct(x, out):
     n = x.numel()
     if n == 0:
         return out
+    poly = _poly_enabled()
+    block = _BLOCK_POLY if poly else _BLOCK
+    kern = silu_kernel_poly if poly else silu_kernel
+    kern_nm = silu_kernel_poly_nomask if poly else silu_kernel_nomask
     with torch_device_fn.device(x.device):
         with nested_dispatch(n):
-            if n % _BLOCK == 0:
-                silu_kernel_nomask[(n // _BLOCK,)](x, out, n, BLOCK=_BLOCK)
+            if n % block == 0:
+                kern_nm[(n // block,)](x, out, n, BLOCK=block)
             else:
-                silu_kernel[(triton.cdiv(n, _BLOCK),)](x, out, n, BLOCK=_BLOCK)
+                kern[(triton.cdiv(n, block),)](x, out, n, BLOCK=block)
     return out
 
 

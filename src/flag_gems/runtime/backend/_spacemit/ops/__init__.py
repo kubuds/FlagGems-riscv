@@ -29,6 +29,7 @@ from .copy import copy_
 # from .thnn_conv2d import thnn_conv2d
 # from .conv_depthwise2d import _conv_depthwise2d
 from .flash_attention import flash_attention, scaled_dot_product_attention
+from .erf import erf, erf_
 from .gelu import gelu, gelu_, gelu_backward
 from .hardsigmoid import hardsigmoid, hardsigmoid_, hardsigmoid_out
 from .layernorm import layer_norm
@@ -223,6 +224,8 @@ from .binary_fast import (
     clamp_tensor_,
     where_self,
     where_self_out,
+    where_scalar_other,
+    where_scalar_self,
 )
 
 # Direct-kernel log-family fast paths (campaign 1013pm). Imported LAST so the
@@ -419,6 +422,8 @@ __all__ = [
     "elu",
     "elu_",
     "elu_backward",
+    "erf",
+    "erf_",
     "true_divide",
     "true_divide_",
     "true_divide_out",

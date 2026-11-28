@@ -742,16 +742,180 @@ def _where_ok(condition, self_, other, out) -> bool:
     )
 
 
+# wave156: broadcast where.  Shapes that do not match exactly fall through to
+# the generic pointwise_dynamic where_inner, which costs 75-93 ms at 16.8M
+# elements for (1,N)/(N,1) conditions (aten 9-41 ms) - the i1 condition load
+# again plus per-element stride math.  This path reduces any 1-D/2-D broadcast
+# to (rows, cols) with per-tensor row/col strides (0 allowed) and launches one
+# program per (row, col-block), so all index math is scalar; the condition is a
+# uint8 view (wave155 trick).  Unsupported patterns (e.g. (B,1,N) against
+# (B,N,N)) return None and keep the generic path.
+_WHERE_BC_BLOCK = 32768
+
+
+@triton.jit
+def _where_bc_kernel(c_ptr, x_ptr, y_ptr, o_ptr, cr, xr, yr, ncol,
+                     CC: tl.constexpr, XC: tl.constexpr, YC: tl.constexpr,
+                     BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = col < ncol
+    # the column stride must be a constexpr: a runtime stride multiplies the
+    # arange and this backend then loses the contiguous-load rewrite
+    if CC:
+        c = tl.load(c_ptr + row * cr + col, mask=m, other=0) != 0
+    else:
+        c = tl.load(c_ptr + row * cr) != 0
+    if XC:
+        a = tl.load(x_ptr + row * xr + col, mask=m, other=0.0)
+    else:
+        a = tl.load(x_ptr + row * xr)
+    if YC:
+        b = tl.load(y_ptr + row * yr + col, mask=m, other=0.0)
+    else:
+        b = tl.load(y_ptr + row * yr)
+    tl.store(o_ptr + row * ncol + col, tl.where(c, a, b), mask=m)
+
+
+@triton.jit
+def _bcast_row_u8_kernel(src_ptr, dst_ptr, cr, ncol, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = col < ncol
+    v = (tl.load(src_ptr + row * cr) != 0).to(tl.uint8)
+    tl.store(dst_ptr + row * ncol + col, v, mask=m)
+
+
+def _bc2d_strides(t, out_shape, cols):
+    """(row_stride, col_stride) of t viewed as (rows, cols), or None."""
+    shape = tuple(t.shape)
+    if shape == tuple(out_shape) and len(shape) == 2:
+        # exact 2-D shape: any row stride is fine (expanded views have 0), but
+        # the column stride must be 0 or 1 to keep the constexpr load paths
+        s0, s1 = t.stride(0), t.stride(1)
+        return (s0, s1) if s1 in (0, 1) else None
+    if shape == tuple(out_shape) and t.is_contiguous():
+        return cols, 1
+    if t.numel() == 1:
+        return 0, 0
+    # trailing-dim broadcast: (..., 1) against (..., cols).  Slices like
+    # x[:, :1] are not contiguous but their row stride is still stride(0).
+    if shape[-1:] == (1,) and shape[:-1] == tuple(out_shape)[:-1]:
+        if len(shape) == 2:
+            return t.stride(0), 0
+        if t.is_contiguous():
+            return t.stride(-2), 0
+        return None
+    # leading-dim broadcast: (cols,) or (1, ..., cols)
+    if shape[-1:] == (cols,):
+        if len(shape) == 1:
+            return (0, 1) if t.stride(0) == 1 else None
+        if all(s == 1 for s in shape[:-1]) and t.is_contiguous():
+            return 0, 1
+    return None
+
+
+def _where_bc(condition, self_, other, out):
+    if not (isinstance(condition, torch.Tensor) and condition.dtype == torch.bool):
+        return None
+    if not (isinstance(self_, torch.Tensor) and isinstance(other, torch.Tensor)):
+        return None
+    if self_.dtype != other.dtype or self_.dtype not in _FLT2:
+        return None
+    out_shape = torch.broadcast_shapes(condition.shape, self_.shape, other.shape)
+    if len(out_shape) == 0:
+        return None
+    cols = int(out_shape[-1])
+    total = 1
+    for s in out_shape:
+        total *= int(s)
+    if cols <= 0 or total < _MIN_N:
+        return None
+    rows = total // cols
+    if rows > 65536:
+        return None
+    cs = _bc2d_strides(condition, out_shape, cols)
+    xs = _bc2d_strides(self_, out_shape, cols)
+    ys = _bc2d_strides(other, out_shape, cols)
+    if cs is None or xs is None or ys is None:
+        return None
+    if out is None:
+        o = torch.empty(out_shape, dtype=self_.dtype, device=self_.device)
+    else:
+        if (
+            not out.is_contiguous()
+            or out.dtype != self_.dtype
+            or tuple(out.shape) != tuple(out_shape)
+        ):
+            return None
+        o = out
+    try:
+        cu8 = condition.view(torch.uint8)
+    except RuntimeError:
+        return None
+    blk = min(_WHERE_BC_BLOCK, 1 << max(0, (cols - 1).bit_length()))
+    grid = (rows, triton.cdiv(cols, blk))
+    if cs[1] == 0:
+        # Row-constant condition: a scalar-derived predicate select runs at
+        # ~1.5 GB/s on this backend (probe w156/13: 53-58 ms at 16.8M no matter
+        # how the scalar is splatted), while a vector predicate from memory is
+        # fine.  Expand the byte once (16.8 MB write, ~2 ms) and use the
+        # vector path.
+        full = torch.empty((rows, cols), dtype=torch.uint8, device=condition.device)
+        _bcast_row_u8_kernel[grid](cu8, full, cs[0], cols, BLOCK=blk)
+        cu8, cs = full, (cols, 1)
+    _where_bc_kernel[grid](
+        cu8, self_, other, o, cs[0], xs[0], ys[0], cols,
+        CC=cs[1], XC=xs[1], YC=ys[1], BLOCK=blk,
+    )
+    return o
+
+
 def where_self(condition, self_, other):
-    if _fast_enabled() and _where_ok(condition, self_, other, None):
-        return _where_fast(condition, self_, other)
+    if _fast_enabled():
+        if _where_ok(condition, self_, other, None):
+            return _where_fast(condition, self_, other)
+        o = _where_bc(condition, self_, other, None)
+        if o is not None:
+            return o
     return _vw.where_self(condition, self_, other)
 
 
 def where_self_out(condition, self_, other, out=None):
-    if out is not None and _fast_enabled() and _where_ok(condition, self_, other, out):
-        return _where_fast(condition, self_, other, out)
+    if _fast_enabled():
+        if out is not None and _where_ok(condition, self_, other, out):
+            return _where_fast(condition, self_, other, out)
+        if out is not None:
+            o = _where_bc(condition, self_, other, out)
+            if o is not None:
+                return o
     return _vw.where_self_out(condition, self_, other, out=out)
+
+
+def where_scalar_other(condition, self_, other):
+    if _fast_enabled() and isinstance(self_, torch.Tensor) and isinstance(
+        condition, torch.Tensor
+    ):
+        rt = torch.result_type(self_, other)
+        if rt == self_.dtype and rt in _FLT2:
+            s = torch.tensor(other, dtype=rt, device=self_.device)
+            o = _where_bc(condition, self_, s, None)
+            if o is not None:
+                return o
+    return _vw.where_scalar_other(condition, self_, other)
+
+
+def where_scalar_self(condition, self_scalar, other):
+    if _fast_enabled() and isinstance(other, torch.Tensor) and isinstance(
+        condition, torch.Tensor
+    ):
+        rt = torch.result_type(self_scalar, other)
+        if rt == other.dtype and rt in _FLT2:
+            s = torch.tensor(self_scalar, dtype=rt, device=other.device)
+            o = _where_bc(condition, s, other, None)
+            if o is not None:
+                return o
+    return _vw.where_scalar_self(condition, self_scalar, other)
 
 
 # =============================================================================

@@ -182,21 +182,61 @@ def _sign_kernel_m(x_ptr, o_ptr, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _elu_kernel(x_ptr, o_ptr, BLOCK: tl.constexpr):
+def _expm1_fast(z):
+    """exp(z) - 1 through exp_fast1, with the series at |z| < 1e-3.
+
+    exp_fast1(z) - 1 loses relative accuracy near 0 (the 1 + f*q(f) form
+    cancels at 1e-8: torch elu(-1e-8) = -1e-8 but the plain form returns 0).
+    z + z^2/2 + z^3/6 is within 4e-14 there.
+    """
+    v = exp_fast1(z, 4) - 1.0
+    return tl.where(tl.abs(z) < 1.0e-3, z + z * z * (0.5 + z * (1.0 / 6.0)), v)
+
+
+@triton.jit
+def _elu_apply(x32, alpha, scale, input_scale, POLY: tl.constexpr):
+    # POLY=1: exp_fast1 + expm1 series (wave156); POLY=0: the original libm exp
+    # path, kept for in-process A/B through FLAGGEMS_SPACEMIT_ELU_FAST.
+    if POLY:
+        neg = scale * alpha * _expm1_fast(x32 * input_scale)
+    else:
+        neg = scale * alpha * (tl.exp(x32 * input_scale) - 1.0)
+    # x32 < 0 (not x > 0) so both signed zeros take the identity branch and
+    # -0.0 is preserved like torch
+    return tl.where(x32 < 0.0, neg, scale * x32)
+
+
+@triton.jit
+def _elu_kernel(x_ptr, o_ptr, POLY: tl.constexpr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
-    x32 = x.to(tl.float32)
-    y = tl.where(x > 0, x32, tl.exp(x32) - 1)
+    y = _elu_apply(x.to(tl.float32), 1.0, 1.0, 1.0, POLY)
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
 @triton.jit
-def _elu_kernel_m(x_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _elu_kernel_m(x_ptr, o_ptr, n, POLY: tl.constexpr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
-    x32 = x.to(tl.float32)
-    y = tl.where(x > 0, x32, tl.exp(x32) - 1)
+    y = _elu_apply(x.to(tl.float32), 1.0, 1.0, 1.0, POLY)
+    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
+
+
+@triton.jit
+def _elu_kernel_a(x_ptr, o_ptr, alpha, scale, input_scale, POLY: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    y = _elu_apply(x.to(tl.float32), alpha, scale, input_scale, POLY)
+    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _elu_kernel_am(x_ptr, o_ptr, n, alpha, scale, input_scale, POLY: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m)
+    y = _elu_apply(x.to(tl.float32), alpha, scale, input_scale, POLY)
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
@@ -344,30 +384,51 @@ def sign_out(A, *, out):
     return _common_sign_out(A, out=out)
 
 
+def _elu_poly_enabled() -> bool:
+    return os.environ.get("FLAGGEMS_SPACEMIT_ELU_FAST", "1") != "0"
+
+
+def _launch_elu(x, out, alpha, scale, input_scale):
+    n = x.numel()
+    poly = _elu_poly_enabled()
+    # wave156: the poly kernels want BLOCK 65536 like the wave155 sigmoid/tanh
+    # (8192 leaves elu at 16.9 ms vs 13 ms at 16.8M f32); the libm fallback
+    # keeps the module's 8192.
+    blk = 65536 if poly else _BLOCK
+    grid = (triton.cdiv(n, blk),)
+    simple = alpha == 1.0 and scale == 1.0 and input_scale == 1.0
+    with nested_dispatch(n):
+        if simple:
+            if n % blk == 0:
+                _elu_kernel[(n // blk,)](x, out, POLY=poly, BLOCK=blk)
+            else:
+                _elu_kernel_m[grid](x, out, n, POLY=poly, BLOCK=blk)
+        else:
+            if n % blk == 0:
+                _elu_kernel_a[(n // blk,)](
+                    x, out, alpha, scale, input_scale, POLY=poly, BLOCK=blk
+                )
+            else:
+                _elu_kernel_am[grid](
+                    x, out, n, alpha, scale, input_scale, POLY=poly, BLOCK=blk
+                )
+    return out
+
+
 # --- elu ---------------------------------------------------------------------
 
 
 def elu(A, alpha=1.0, scale=1.0, input_scale=1.0):
-    if (
-        _fast_enabled()
-        and alpha == 1.0
-        and scale == 1.0
-        and input_scale == 1.0
-        and _ok(A)
-    ):
-        return _launch(_elu_kernel, _elu_kernel_m, A, torch.empty_like(A), nest=True)
+    simple = alpha == 1.0 and scale == 1.0 and input_scale == 1.0
+    if _fast_enabled() and _ok(A) and (simple or _elu_poly_enabled()):
+        return _launch_elu(A, torch.empty_like(A), alpha, scale, input_scale)
     return _en.elu(A, alpha=alpha, scale=scale, input_scale=input_scale)
 
 
 def elu_(A, alpha=1.0, scale=1.0, input_scale=1.0):
-    if (
-        _fast_enabled()
-        and alpha == 1.0
-        and scale == 1.0
-        and input_scale == 1.0
-        and _ok(A)
-    ):
-        return _launch(_elu_kernel, _elu_kernel_m, A, A, nest=True)
+    simple = alpha == 1.0 and scale == 1.0 and input_scale == 1.0
+    if _fast_enabled() and _ok(A) and (simple or _elu_poly_enabled()):
+        return _launch_elu(A, A, alpha, scale, input_scale)
     return _en.elu_(A, alpha=alpha, scale=scale, input_scale=input_scale)
 
 

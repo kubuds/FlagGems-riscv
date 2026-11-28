@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
@@ -23,8 +24,13 @@ from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 
 from flag_gems.runtime.backend._spacemit.ops._dispatch import nested_dispatch
+from flag_gems.runtime.backend._spacemit.ops.fastmath import erfc_abs, tanh_fast
 
 logger = logging.getLogger(__name__)
+
+
+def _poly_enabled() -> bool:
+    return os.environ.get("FLAGGEMS_SPACEMIT_GELU_FAST", "1") != "0"
 
 erf = tl_extra_shim.erf
 exp = tl_extra_shim.exp
@@ -89,6 +95,66 @@ def gelu_tanh_kernel_nomask(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
     tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty))
 
 
+# wave156: polynomial kernels.  Both gelu modes lowered the transcendental to a
+# scalar libm call: 16.8M f16 measured 37.2 ms (none, erf) and 28.6 ms (tanh),
+# f32 31.6 / 23.9.  These reuse fastmath.erfc_abs (A&S 7.1.26, ~2e-7 relative;
+# using erfc directly keeps negative x accurate instead of 1 + erf cancelling
+# to 2.7e-3 at x = -3) and fastmath.tanh_fast, both on an f32 carrier.
+# BLOCK 65536 matches the wave155 sigmoid/tanh kernels; the nested launcher is
+# already applied by _launch_direct.  Kill switch: FLAGGEMS_SPACEMIT_GELU_FAST=0
+# falls back to the libm kernels above (the previous shipped behaviour).
+_BLOCK_POLY = 65536
+
+
+@libentry()
+@triton.jit
+def gelu_kernel_poly(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    # 1 + erf(a) = 2 - erfc(a) for a >= 0, and = erfc(|a|) for a < 0
+    a = x * 0.7071067811865476
+    q = erfc_abs(a)
+    y = tl.where(a < 0.0, 0.5 * x * q, 0.5 * x * (2.0 - q))
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def gelu_kernel_poly_nomask(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    a = x * 0.7071067811865476
+    q = erfc_abs(a)
+    y = tl.where(a < 0.0, 0.5 * x * q, 0.5 * x * (2.0 - q))
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty))
+
+
+@libentry()
+@triton.jit
+def gelu_tanh_kernel_poly(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    u = 0.79788456 * x * (1.0 + 0.044715 * x * x)
+    y = 0.5 * x * (1.0 + tanh_fast(u))
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def gelu_tanh_kernel_poly_nomask(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    u = 0.79788456 * x * (1.0 + 0.044715 * x * x)
+    y = 0.5 * x * (1.0 + tanh_fast(u))
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty))
+
+
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def gelu_none(x):
@@ -147,18 +213,20 @@ def _launch_direct(x, out, approximate):
     n = x.numel()
     if n == 0:
         return out
+    poly = _poly_enabled()
+    block = _BLOCK_POLY if poly else _BLOCK
+    if approximate == "tanh":
+        kern = gelu_tanh_kernel_poly if poly else gelu_tanh_kernel
+        kern_nm = gelu_tanh_kernel_poly_nomask if poly else gelu_tanh_kernel_nomask
+    else:
+        kern = gelu_kernel_poly if poly else gelu_kernel
+        kern_nm = gelu_kernel_poly_nomask if poly else gelu_kernel_nomask
     with torch_device_fn.device(x.device):
         with nested_dispatch(n):
-            if approximate == "tanh":
-                if n % _BLOCK == 0:
-                    gelu_tanh_kernel_nomask[(n // _BLOCK,)](x, out, n, BLOCK=_BLOCK)
-                else:
-                    gelu_tanh_kernel[(triton.cdiv(n, _BLOCK),)](x, out, n, BLOCK=_BLOCK)
+            if n % block == 0:
+                kern_nm[(n // block,)](x, out, n, BLOCK=block)
             else:
-                if n % _BLOCK == 0:
-                    gelu_kernel_nomask[(n // _BLOCK,)](x, out, n, BLOCK=_BLOCK)
-                else:
-                    gelu_kernel[(triton.cdiv(n, _BLOCK),)](x, out, n, BLOCK=_BLOCK)
+                kern[(triton.cdiv(n, block),)](x, out, n, BLOCK=block)
     return out
 
 

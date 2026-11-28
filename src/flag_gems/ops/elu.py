@@ -27,9 +27,14 @@ logger = logging.getLogger(__name__)
 )
 @triton.jit
 def elu_forward_kernel(x, alpha, scale, input_scale):
+    # wave156: the positive branch is scale * x, not scale * input_scale * x.
+    # aten::elu(x, 0.5, 1.5, 2.0) at x = 3.0 returns 4.5 (measured), i.e.
+    # input_scale only scales the exponent of the negative branch.  Public
+    # F.elu never passes input_scale != 1, so this only affects direct
+    # aten::elu calls.
     return tl.where(
         x > 0,
-        scale * input_scale * x,
+        scale * x,
         scale * alpha * (tl.exp(x.to(tl.float32) * input_scale) - 1),
     )
 
