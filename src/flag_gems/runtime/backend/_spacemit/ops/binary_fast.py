@@ -338,7 +338,7 @@ def _clamp_t2_max_kernel_m(x_ptr, hi_ptr, o_ptr, n, BLOCK: tl.constexpr):
 @triton.jit
 def _where_kernel(c_ptr, x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    c = tl.load(c_ptr + offs)
+    c = tl.load(c_ptr + offs) != 0
     a = tl.load(x_ptr + offs)
     b = tl.load(y_ptr + offs)
     tl.store(o_ptr + offs, tl.where(c, a, b))
@@ -348,7 +348,7 @@ def _where_kernel(c_ptr, x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
 def _where_kernel_m(c_ptr, x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
-    c = tl.load(c_ptr + offs, mask=m)
+    c = tl.load(c_ptr + offs, mask=m) != 0
     a = tl.load(x_ptr + offs, mask=m)
     b = tl.load(y_ptr + offs, mask=m)
     tl.store(o_ptr + offs, tl.where(c, a, b), mask=m)
@@ -704,17 +704,24 @@ def clamp_tensor_(A, mini=None, maxi=None):
 
 # --- where_self --------------------------------------------------------------
 
+# wave155: torch.bool maps to an i1 pointer in triton and the spine CPU
+# backend cannot vectorize that load (llir remark: "PtrAnalysis: Failed to
+# rewrite LoadOp"); 16.8M f16 where ran 37.6 ms (2.2 GB/s).  Viewing the
+# condition as uint8 (same 1-byte storage, no copy) and comparing != 0 gives
+# an i8 load: 7.3-8.0 ms, bit-identical.  BLOCK 32768 without the nested
+# dispatch path is the best pair (nested is 25% slower here).
+_WHERE_BLOCK = 32768
+
 
 def _where_fast(condition, self_, other, out=None):
     o = out if out is not None else torch.empty_like(self_)
     n = o.numel()
-    grid = (triton.cdiv(n, _BLOCK),)
-    if n % _BLOCK == 0:
-        with nested_dispatch(n):
-            _where_kernel[grid](condition, self_, other, o, BLOCK=_BLOCK)
+    cu8 = condition.view(torch.uint8)
+    grid = (triton.cdiv(n, _WHERE_BLOCK),)
+    if n % _WHERE_BLOCK == 0:
+        _where_kernel[grid](cu8, self_, other, o, BLOCK=_WHERE_BLOCK)
     else:
-        with nested_dispatch(n):
-            _where_kernel_m[grid](condition, self_, other, o, n, BLOCK=_BLOCK)
+        _where_kernel_m[grid](cu8, self_, other, o, n, BLOCK=_WHERE_BLOCK)
     return o
 
 
