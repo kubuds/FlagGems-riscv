@@ -112,3 +112,19 @@ def sub_(A, B, *, alpha=1):
         return sub_func(A, B, alpha, out0=A)
     else:
         return sub_func_tensor_scalar(A, B, alpha, out0=A)
+
+
+def sub_out(A, B, *, alpha=1, out=None):
+    logger.debug("GEMS SUB_OUT")
+    if out is None:
+        return sub(A, B, alpha=alpha)
+    A_c = isinstance(A, torch.Tensor) and A.is_complex()
+    B_c = isinstance(B, torch.Tensor) and B.is_complex()
+    if A_c or B_c:
+        out.copy_(sub(A, B, alpha=alpha))
+        return out
+    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        sub_func(A, B, alpha, out0=out)
+    else:
+        sub_func_tensor_scalar(A, B, alpha, out0=out)
+    return out

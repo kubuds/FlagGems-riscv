@@ -186,7 +186,7 @@ from flag_gems.ops.adaptive_max_pool2d import adaptive_max_pool2d
 from flag_gems.ops.adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from flag_gems.ops.adaptive_max_pool3d import adaptive_max_pool3d
 from flag_gems.ops.adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
-from flag_gems.ops.add import add, add_
+from flag_gems.ops.add import add, add_, add_out
 from flag_gems.ops.addbmm import addbmm, addbmm_
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_out
 from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_out
@@ -937,8 +937,8 @@ from flag_gems.ops.square import square, square_, square_out
 from flag_gems.ops.squeeze_copy import squeeze_copy
 from flag_gems.ops.stack import stack
 from flag_gems.ops.std import std
-from flag_gems.ops.sub import sub, sub_
-from flag_gems.ops.subtract_ import subtract, subtract_
+from flag_gems.ops.sub import sub, sub_, sub_out
+from flag_gems.ops.subtract_ import subtract, subtract_, subtract_out
 from flag_gems.ops.sum import sum, sum_dim, sum_dim_out, sum_out
 from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.ops.svd import svd

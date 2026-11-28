@@ -125,3 +125,26 @@ def add_(A, B, *, alpha=1):
     #     return add_func_scalar_tensor(A, B, alpha, out0=A)
     else:
         raise ValueError("Unreachable.")
+
+
+def add_out(A, B, *, alpha=1, out=None):
+    logger.debug("GEMS ADD_OUT")
+    if out is None:
+        return add(A, B, alpha=alpha)
+    A_c = isinstance(A, torch.Tensor) and A.is_complex()
+    B_c = isinstance(B, torch.Tensor) and B.is_complex()
+    if A_c or B_c:
+        out.copy_(add(A, B, alpha=alpha))
+        return out
+    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if B.device != A.device:
+            B = B.to(A.device)
+        add_func(A, B, alpha, out0=out)
+        return out
+    if isinstance(A, torch.Tensor):
+        add_func_tensor_scalar(A, B, alpha, out0=out)
+        return out
+    if isinstance(B, torch.Tensor):
+        add_func_scalar_tensor(A, B, alpha, out0=out)
+        return out
+    raise ValueError("Unreachable.")

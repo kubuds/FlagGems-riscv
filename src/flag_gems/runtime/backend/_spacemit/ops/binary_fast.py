@@ -136,6 +136,44 @@ def _sub_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     tl.store(o_ptr + offs, tl.load(x_ptr + offs, mask=m) - tl.load(y_ptr + offs, mask=m), mask=m)
 
 
+# alpha-carrying twins, used only by the out= entry when alpha != 1 (wave154:
+# f32 16.8M 9.3 ms against 23.6 for generic add + copy, f16 7.1 against 23.7).
+
+
+@triton.jit
+def _add_alpha_kernel(x_ptr, y_ptr, o_ptr, alpha, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    tl.store(o_ptr + offs, x + y * alpha)
+
+
+@triton.jit
+def _add_alpha_kernel_m(x_ptr, y_ptr, o_ptr, n, alpha, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m)
+    y = tl.load(y_ptr + offs, mask=m)
+    tl.store(o_ptr + offs, x + y * alpha, mask=m)
+
+
+@triton.jit
+def _sub_alpha_kernel(x_ptr, y_ptr, o_ptr, alpha, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    tl.store(o_ptr + offs, x - y * alpha)
+
+
+@triton.jit
+def _sub_alpha_kernel_m(x_ptr, y_ptr, o_ptr, n, alpha, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m)
+    y = tl.load(y_ptr + offs, mask=m)
+    tl.store(o_ptr + offs, x - y * alpha, mask=m)
+
+
 @triton.jit
 def _gt_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -332,6 +370,18 @@ def _launch2(kern, kern_m, A, B, out, nest=False, blk=None):
     return out
 
 
+def _launch2a(kern, kern_m, A, B, out, alpha, blk=None):
+    """_launch2's alpha-carrying twin (out= with alpha != 1)."""
+    blk = _BLOCK if blk is None else blk
+    n = out.numel()
+    grid = (triton.cdiv(n, blk),)
+    if n % blk == 0:
+        kern[grid](A, B, out, alpha, BLOCK=blk)
+    else:
+        kern_m[grid](A, B, out, n, alpha, BLOCK=blk)
+    return out
+
+
 def _launch1(kern, kern_m, A, out, post=(), nest=False):
     n = out.numel()
     grid = (triton.cdiv(n, _BLOCK),)
@@ -421,6 +471,54 @@ def subtract_(A, B, *, alpha=1):
         _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
         return A
     return _en.subtract_(A, B, alpha=alpha)
+
+
+# --- out= variants (wave154) -------------------------------------------------
+# This build has no CPU kernel for aten::add.out / sub.out / subtract.out: the
+# call lands on the composite TensorIterator path, which runs f16 at 1.9 GB/s
+# against 19.6 for the direct kernel (f32 15.0 vs 22.2).  The gate mirrors
+# _ok2 plus a writable contiguous out; anything else (mixed dtype, broadcast,
+# strided out) is computed by the same generic add/sub used by the no-out entry
+# and copied into out, so no dtype loses a working route.
+
+
+def _ok_out(A, B, out, alpha) -> bool:
+    return (
+        _fast_enabled()
+        and _scalar(alpha)
+        and _ok2(A, B)
+        and isinstance(out, torch.Tensor)
+        and out.dtype == A.dtype
+        and out.shape == A.shape
+        and out.is_contiguous()
+    )
+
+
+def add_out(A, B, *, alpha=1, out):
+    if _ok_out(A, B, out, alpha):
+        if alpha == 1:
+            return _launch2(_add_kernel, _add_kernel_m, A, B, out)
+        return _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, out, alpha)
+    out.copy_(_en.add(A, B, alpha=alpha))
+    return out
+
+
+def sub_out(A, B, *, alpha=1, out):
+    if _ok_out(A, B, out, alpha):
+        if alpha == 1:
+            return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
+        return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
+    out.copy_(_en.sub(A, B, alpha=alpha))
+    return out
+
+
+def subtract_out(A, B, *, alpha=1, out):
+    if _ok_out(A, B, out, alpha):
+        if alpha == 1:
+            return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
+        return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
+    out.copy_(_en.subtract(A, B, alpha=alpha))
+    return out
 
 
 # --- comparisons (nested launcher path wins for these kernels) ---------------
