@@ -233,6 +233,9 @@ from .binary_fast import (
 # (log, log_).
 from .log_fast import log, log10, log10_, log10_out, log2, log2_, log_
 
+# wave158: broadcast masked_fill (folded rank-3/4 mask, uint8 mask view).
+from .mask_bc import masked_fill, masked_fill_
+
 # sum family fast paths (campaign 1015am, wave6): raised-BLOCK flat
 # sum + multi-row sum_dim; see sum_fast.py for measured numbers.
 from .sum import sum, sum_dim, sum_dim_out, sum_out
@@ -433,4 +436,6 @@ __all__ = [
     "mul_",
     "multiply",
     "multiply_",
+    "masked_fill",
+    "masked_fill_",
 ]

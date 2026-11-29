@@ -534,20 +534,32 @@ def subtract_out(A, B, *, alpha=1, out):
 
 
 def gt(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_gt_kernel, _gt_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_gt_kernel, _gt_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 4)
+        if o is not None:
+            return o
     return _en.gt(A, B)
 
 
 def lt(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_lt_kernel, _lt_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_lt_kernel, _lt_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 2)
+        if o is not None:
+            return o
     return _en.lt(A, B)
 
 
 def eq(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_eq_kernel, _eq_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_eq_kernel, _eq_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 0)
+        if o is not None:
+            return o
     return _en.eq(A, B)
 
 
@@ -1220,20 +1232,32 @@ def _ne_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
 
 
 def ge(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_ge_kernel, _ge_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_ge_kernel, _ge_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 5)
+        if o is not None:
+            return o
     return _en.ge(A, B)
 
 
 def le(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_le_kernel, _le_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_le_kernel, _le_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 3)
+        if o is not None:
+            return o
     return _en.le(A, B)
 
 
 def ne(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_ne_kernel, _ne_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_ne_kernel, _ne_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 1)
+        if o is not None:
+            return o
     return _en.ne(A, B)
 
 
@@ -1605,8 +1629,12 @@ def ne_scalar(A, B):
 
 
 def greater(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_gt_kernel, _gt_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_gt_kernel, _gt_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 4)
+        if o is not None:
+            return o
     return _c_greater(A, B)
 
 
@@ -1650,8 +1678,12 @@ def greater_scalar_out(A, B, *, out=None):
 
 
 def less_equal(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_le_kernel, _le_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_le_kernel, _le_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 3)
+        if o is not None:
+            return o
     return _en.less_equal(A, B)
 
 
@@ -1668,8 +1700,12 @@ def less_equal_(A, B):
 
 
 def not_equal(A, B):
-    if _fast_enabled() and _ok2(A, B):
-        return _launch_cmp2(_ne_kernel, _ne_kernel_m, A, B)
+    if _fast_enabled():
+        if _ok2(A, B):
+            return _launch_cmp2(_ne_kernel, _ne_kernel_m, A, B)
+        o = _cmp_bc_try(A, B, 1)
+        if o is not None:
+            return o
     return _c_not_equal(A, B)
 
 
@@ -1677,3 +1713,130 @@ def not_equal_scalar(A, B):
     if _sc_ok(A, B):
         return _launch_cmp1(_ne_scalar_kernel, _ne_scalar_kernel_m, A, _scalar_cast(A, B))
     return _c_not_equal_scalar(A, B)
+
+
+# --- wave158: broadcast comparisons ------------------------------------------
+# Same-shape comparisons were already on _launch_cmp2, but any broadcast pair
+# fell to the generic pointwise_dynamic kernel, whose rank-4 i64 addptr is
+# refused by PtrAnalysis and runs per lane: lt (2,8,1024,1024) f32 112.1 ms
+# against aten 7.8.  The fold below is the wave157 where recipe reused for a
+# predicate: trailing dims fold into one column block (each operand dense or
+# constant over that tail), the row index splits into <= 3 levels, one program
+# = R rows x BLOCK columns, predicate stored as a byte through the uint8 view
+# of the bool output.
+_CMP_ND_BLOCK = 16384
+_CMP_ND_TOTAL = 65536
+_CMP_ND_MIN_COLS = 16
+_CMP_ND_GATE = 1 << 18
+
+_CMP_MODE = {
+    "_eq_kernel": 0,
+    "_ne_kernel": 1,
+    "_lt_kernel": 2,
+    "_le_kernel": 3,
+    "_gt_kernel": 4,
+    "_ge_kernel": 5,
+}
+
+
+@triton.jit
+def _cmp_nd_kernel(a_ptr, b_ptr, o_ptr,
+                   as0, as1, as2, bs0, bs1, bs2,
+                   n1, n2, ncol, nrows, R,
+                   LEVELS: tl.constexpr, AC: tl.constexpr, BC: tl.constexpr,
+                   MODE: tl.constexpr, FASTEDGE: tl.constexpr,
+                   BLOCK: tl.constexpr):
+    r0 = tl.program_id(0) * R
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mcol = col < ncol
+    for k in range(0, R):
+        r = r0 + k
+        ok = r < nrows
+        rr = tl.minimum(r, nrows - 1)
+        if LEVELS == 1:
+            i0 = rr
+            i1 = 0
+            i2 = 0
+        elif LEVELS == 2:
+            i0 = rr // n1
+            i1 = rr % n1
+            i2 = 0
+        else:
+            q = n1 * n2
+            i0 = rr // q
+            rem = rr % q
+            i1 = rem // n2
+            i2 = rem % n2
+        m = mcol & ok
+        abase = i0 * as0 + i1 * as1 + i2 * as2
+        bbase = i0 * bs0 + i1 * bs1 + i2 * bs2
+        if AC:
+            xa = tl.load(a_ptr + abase)
+        else:
+            xa = _ldw(a_ptr + abase + col, m, FASTEDGE)
+        if BC:
+            xb = tl.load(b_ptr + bbase)
+        else:
+            xb = _ldw(b_ptr + bbase + col, m, FASTEDGE)
+        if MODE == 0:
+            c = xa == xb
+        elif MODE == 1:
+            c = xa != xb
+        elif MODE == 2:
+            c = xa < xb
+        elif MODE == 3:
+            c = xa <= xb
+        elif MODE == 4:
+            c = xa > xb
+        else:
+            c = xa >= xb
+        _stw(o_ptr + rr * ncol + col, c.to(tl.uint8), m, FASTEDGE)
+
+
+def _cmp_bc_try(A, B, mode, out=None):
+    """Broadcast comparison; None when the shapes/strides do not fold."""
+    if not isinstance(A, torch.Tensor) or not isinstance(B, torch.Tensor):
+        return None
+    if A.dtype != B.dtype or A.dtype not in _FLT2:
+        return None
+    try:
+        shape = tuple(torch.broadcast_shapes(tuple(A.shape), tuple(B.shape)))
+    except Exception:
+        return None
+    if len(shape) < 2 or len(shape) > 6:
+        return None
+    n = 1
+    for s in shape:
+        n *= s
+    if n < _CMP_ND_GATE:
+        return None
+    if out is None:
+        o = torch.empty(shape, dtype=torch.bool)
+    else:
+        if not out.is_contiguous() or out.dtype != torch.bool:
+            return None
+        if tuple(out.shape) != shape:
+            return None
+        o = out
+    plan = _bc_fold(shape, (A, B))
+    if plan is None:
+        return None
+    cols, rows, levels, info = plan
+    if cols < _CMP_ND_MIN_COLS:
+        return None
+    cell = o.view(torch.uint8)
+    blk = min(_CMP_ND_BLOCK, 1 << max(0, (cols - 1).bit_length()))
+    nr = max(1, min(_CMP_ND_TOTAL // blk, 64, triton.cdiv(rows, 16)))
+    fastedge = cols == blk and nr <= 32
+    grid = (triton.cdiv(rows, nr), triton.cdiv(cols, blk))
+    as_, bs = info
+    _cmp_nd_kernel[grid](
+        A, B, cell,
+        as_[0], as_[1], as_[2], bs[0], bs[1], bs[2],
+        (int(shape[1]) if levels >= 2 else 1),
+        (int(shape[2]) if levels >= 3 else 1),
+        cols, rows, nr,
+        LEVELS=levels, AC=(as_[3] == 0), BC=(bs[3] == 0), MODE=mode,
+        FASTEDGE=fastedge, BLOCK=blk,
+    )
+    return o
