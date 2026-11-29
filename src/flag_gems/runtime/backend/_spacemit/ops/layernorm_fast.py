@@ -575,6 +575,14 @@ def _pick_k(m: int, n: int) -> int:
 # beats the generic path outright.  BM=128 is the knee at 64 columns for both
 # dtypes (BM256 1.7-1.9x worse, BM512 1.5-2.9x worse), which is what the
 # existing _fwd_tile_bm already picks from 256 rows up.
+#
+# wave160 probe3: raising this gate to 128/256 is a measured loss - with the
+# tile at n=128 the op goes 1.34 -> 1.75 ms at (4096,128) and at n=256
+# 1.58 -> 6.72 ms at (4096,256), because a tl.sum(axis=1) over a (BM,BN) block
+# costs more than the wide path's second pass (probe: 1.72 ms kernel-only at
+# (4096,128) BM16 against 1.34 for the whole wide path).  Dot-based reductions
+# (wave43's backward trick) are worse in the forward body: 0.64 ms against
+# 0.30 at (1024,64) BM64.  The gate and the BM rule stay as they are.
 _LN_FWD_TILE_MAX_N = 64
 
 

@@ -205,6 +205,17 @@ def masked_scatter(inp, mask, source):
 
     _, mask = torch.broadcast_tensors(inp, mask)
 
+    # wave160: on the host path the broadcast mask goes into numpy as a
+    # stride-0 view; ``mask.contiguous()`` here ran the gems copy kernel and
+    # cost 81 ms at 16.8M for a buffer the host function only scans.
+    if use_host_masked_ops():
+        out = inp.clone()
+        if not out.is_contiguous():
+            out = out.contiguous()
+        if not source.is_contiguous():
+            source = source.contiguous()
+        return masked_scatter_host_(out, mask, source)
+
     out = inp.clone()
     if not out.is_contiguous():
         out = out.contiguous()
@@ -212,9 +223,6 @@ def masked_scatter(inp, mask, source):
         mask = mask.contiguous()
     if not source.is_contiguous():
         source = source.contiguous()
-
-    if use_host_masked_ops():
-        return masked_scatter_host_(out, mask, source)
 
     N = out.numel()
 
@@ -234,11 +242,15 @@ def masked_scatter_(inp, mask, source):
             "in-place operation currently requires contiguous input tensor. "
         )
 
+    # wave160: same host-path ordering as the out-of-place entry above - keep
+    # the broadcast mask as a view instead of materialising it with a gems copy.
+    if use_host_masked_ops():
+        if not source.is_contiguous():
+            source = source.contiguous()
+        return masked_scatter_host_(inp, mask, source)
+
     mask = mask if mask.is_contiguous() else mask.contiguous()
     source = source if source.is_contiguous() else source.contiguous()
-
-    if use_host_masked_ops():
-        return masked_scatter_host_(inp, mask, source)
 
     N = inp.numel()
     masked_scatter_impl(inp, mask, source, N)

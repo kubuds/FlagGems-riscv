@@ -24,6 +24,13 @@ boolean indexing instead of a Triton kernel.
 The ops stay registered at the CPU dispatch key, so the autograd formulas
 (``masked_select_backward`` and ``masked_scatter_backward``) are unaffected;
 only the forward kernel is replaced.
+
+wave160: a broadcast mask stays a stride-0 view all the way into numpy.
+``mask.expand(...).contiguous()`` inside ``use_gems()`` runs the gems copy
+kernel and measured 81 ms at 16.8M (1.0 ms outside the context), and
+``np.nonzero`` on a stride-0 view returns one int64 index array per dimension
+(213 ms against 24 ms for ``np.flatnonzero``).  Neither materialisation is
+needed: numpy scans the broadcast view directly positionally.
 """
 
 import numpy as np
@@ -60,24 +67,34 @@ def _from_numpy(arr, like):
 
 
 def _mask_flat(mask):
-    return mask.detach().contiguous().numpy().astype(bool, copy=False).reshape(-1)
+    """Flat bool view of ``mask``; keeps broadcast (stride-0) masks unmaterialised.
+
+    wave160: numpy accepts the expanded torch view as-is, so the only copy left
+    is ``np.ascontiguousarray`` for genuine non-contiguous layouts (1.7 ms at
+    16.8M); the torch side would spend 81 ms in a gems copy kernel.
+    """
+    arr = mask.detach().numpy()
+    if arr.dtype != np.bool_:
+        arr = arr.astype(bool, copy=False)
+    if not arr.flags.c_contiguous:
+        arr = np.ascontiguousarray(arr)
+    return arr.reshape(-1)
 
 
 def masked_select_host(inp, mask):
     """1-D compaction, row-major order, exact semantics of aten::masked_select."""
-    vals = _as_numpy(inp).reshape(-1)[_mask_flat(mask)]
+    vals = _as_numpy(inp).reshape(-1)[np.flatnonzero(_mask_flat(mask))]
     return _from_numpy(vals, inp)
 
 
 def masked_scatter_host_(out, mask, source):
     """Fill the True positions of ``out`` (contiguous) from ``source`` in place."""
-    m = _mask_flat(mask)
-    n = int(m.sum())
-    if n:
-        vals = _as_numpy(source).reshape(-1)[:n]
+    idx = np.flatnonzero(_mask_flat(mask))
+    if idx.size:
+        vals = _as_numpy(source).reshape(-1)[: idx.size]
         # _as_numpy(out) is a view of the tensor storage: this assignment lands
         # in ``out`` itself.
-        _as_numpy(out).reshape(-1)[np.nonzero(m)[0]] = vals
+        _as_numpy(out).reshape(-1)[idx] = vals
     return out
 
 
