@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 def _poly_enabled() -> bool:
     return os.environ.get("FLAGGEMS_SPACEMIT_SILU_FAST", "1") != "0"
 
+
+def _bwd_enabled() -> bool:
+    return os.environ.get("FLAGGEMS_SPACEMIT_SILU_BWD_FAST", "1") != "0"
+
 div_rn = tl_extra_shim.div_rn
 _silu = tl_extra_shim.silu
 exp = tl_extra_shim.exp
@@ -121,6 +125,49 @@ def silu_kernel_poly_nomask(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
     tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty))
 
 
+# wave156b: backward direct kernel.  The generic silu_backward_pw costs 26.4 ms
+# (f32) / 38.5 ms (f16) at 16.8M elements (div_rn + libm exp).  sigma through
+# exp_fast1 + residual Newton reciprocal (1.8e-7), same formula otherwise.
+_BLOCK_BWD = 65536
+
+
+@libentry()
+@triton.jit
+def silu_bwd_kernel(x_ptr, dy_ptr, o_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    d = 1.0 + exp_fast1(-x, 4)
+    dc = tl.where(d < 1.0e-38, 1.0e-38, d)
+    dc = tl.where(dc > 1.0e38, 1.0e38, dc)
+    s = (0x7EF311C3 - dc.to(tl.int32, bitcast=True)).to(tl.float32, bitcast=True)
+    s = s - s * (dc * s - 1.0)
+    s = s - s * (dc * s - 1.0)
+    s = s - s * (dc * s - 1.0)
+    dx = dy * s * (1.0 + x * (1.0 - s))
+    tl.store(o_ptr + offs, dx.to(o_ptr.type.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def silu_bwd_kernel_nomask(x_ptr, dy_ptr, o_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    dy = tl.load(dy_ptr + offs).to(tl.float32)
+    d = 1.0 + exp_fast1(-x, 4)
+    dc = tl.where(d < 1.0e-38, 1.0e-38, d)
+    dc = tl.where(dc > 1.0e38, 1.0e38, dc)
+    s = (0x7EF311C3 - dc.to(tl.int32, bitcast=True)).to(tl.float32, bitcast=True)
+    s = s - s * (dc * s - 1.0)
+    s = s - s * (dc * s - 1.0)
+    s = s - s * (dc * s - 1.0)
+    dx = dy * s * (1.0 + x * (1.0 - s))
+    tl.store(o_ptr + offs, dx.to(o_ptr.type.element_ty))
+
+
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def silu_forward(x):
@@ -144,6 +191,27 @@ def silu_backward(grad_output, self):
     # aten::silu_backward(grad_output, self); nested dispatch lock-in for the
     # generic wrapper kernels (measured 6.6 -> 1.9 ms at 1M, +72%).
     logger.debug("GEMS_SPACEMIT SILU_BACKWARD")
+    if (
+        _bwd_enabled()
+        and _direct_ok(grad_output)
+        and _direct_ok(self)
+        and grad_output.shape == self.shape
+        and grad_output.dtype == self.dtype
+    ):
+        n = self.numel()
+        out = torch.empty_like(self)
+        if n:
+            with torch_device_fn.device(self.device):
+                with nested_dispatch(n):
+                    if n % _BLOCK_BWD == 0:
+                        silu_bwd_kernel_nomask[(n // _BLOCK_BWD,)](
+                            self, grad_output, out, n, BLOCK=_BLOCK_BWD
+                        )
+                    else:
+                        silu_bwd_kernel[(triton.cdiv(n, _BLOCK_BWD),)](
+                            self, grad_output, out, n, BLOCK=_BLOCK_BWD
+                        )
+        return out
     if _direct_ok(grad_output) and _direct_ok(self):
         with nested_dispatch(grad_output.numel()):
             return silu_backward_pw(self, grad_output)
@@ -186,7 +254,7 @@ class Silu(torch.autograd.Function):
     def backward(ctx, out_grad):
         logger.debug("GEMS_SPACEMIT SILU_BACKWARD")
         (inp,) = ctx.saved_tensors
-        in_grad = silu_backward_pw(inp, out_grad)
+        in_grad = silu_backward(out_grad, inp)
         return in_grad
 
 
@@ -210,7 +278,7 @@ class InplaceSilu(torch.autograd.Function):
     def backward(ctx, out_grad):
         logger.debug("GEMS_SPACEMIT SILU_BACKWARD")
         (inp,) = ctx.saved_tensors
-        in_grad = silu_backward_pw(inp, out_grad)
+        in_grad = silu_backward(out_grad, inp)
         return in_grad
 
 

@@ -24,13 +24,22 @@ from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 
 from flag_gems.runtime.backend._spacemit.ops._dispatch import nested_dispatch
-from flag_gems.runtime.backend._spacemit.ops.fastmath import erfc_abs, tanh_fast
+from flag_gems.runtime.backend._spacemit.ops.fastmath import (
+    erfc_abs,
+    erf_fast,
+    exp_fast1,
+    tanh_fast,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _poly_enabled() -> bool:
     return os.environ.get("FLAGGEMS_SPACEMIT_GELU_FAST", "1") != "0"
+
+
+def _bwd_enabled() -> bool:
+    return os.environ.get("FLAGGEMS_SPACEMIT_GELU_BWD_FAST", "1") != "0"
 
 erf = tl_extra_shim.erf
 exp = tl_extra_shim.exp
@@ -209,6 +218,88 @@ def _direct_ok(t):
     )
 
 
+# wave156b: backward direct kernels.  The generic path above lowers erf/exp/tanh
+# to scalar libm calls: 16.8M f32 gelu_backward 56.2 ms (f16 65.8), tanh mode
+# 30.9 (33.9).  Same formulas on the f32 carrier with erf_fast / exp_fast1 /
+# tanh_fast, BLOCK 65536 and the nested launcher.  Kill switch:
+# FLAGGEMS_SPACEMIT_GELU_BWD_FAST=0 keeps the generic backward.
+_BLOCK_BWD = 65536
+
+
+@libentry()
+@triton.jit
+def gelu_bwd_none_kernel(x_ptr, dy_ptr, o_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    a = 0.7071067811865476 * x
+    dydx = 0.3989422804014327 * x * exp_fast1(-(a * a), 4) + 0.5 * erf_fast(a) + 0.5
+    tl.store(o_ptr + offs, (dydx * dy).to(o_ptr.type.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def gelu_bwd_none_kernel_nomask(x_ptr, dy_ptr, o_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    dy = tl.load(dy_ptr + offs).to(tl.float32)
+    a = 0.7071067811865476 * x
+    dydx = 0.3989422804014327 * x * exp_fast1(-(a * a), 4) + 0.5 * erf_fast(a) + 0.5
+    tl.store(o_ptr + offs, (dydx * dy).to(o_ptr.type.element_ty))
+
+
+@libentry()
+@triton.jit
+def gelu_bwd_tanh_kernel(x_ptr, dy_ptr, o_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    t = tanh_fast(0.79788456 * x * (1.0 + 0.044715 * x * x))
+    dydx = 0.5 * x * ((1.0 - t * t) * (0.79788456 + 0.1070322243 * x * x)) + 0.5 * (
+        1.0 + t
+    )
+    tl.store(o_ptr + offs, (dydx * dy).to(o_ptr.type.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def gelu_bwd_tanh_kernel_nomask(x_ptr, dy_ptr, o_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs).to(tl.float32)
+    dy = tl.load(dy_ptr + offs).to(tl.float32)
+    t = tanh_fast(0.79788456 * x * (1.0 + 0.044715 * x * x))
+    dydx = 0.5 * x * ((1.0 - t * t) * (0.79788456 + 0.1070322243 * x * x)) + 0.5 * (
+        1.0 + t
+    )
+    tl.store(o_ptr + offs, (dydx * dy).to(o_ptr.type.element_ty))
+
+
+def _launch_bwd(x, dy, approximate):
+    n = x.numel()
+    out = torch.empty_like(x)
+    if n == 0:
+        return out
+    if approximate == "tanh":
+        kern = gelu_bwd_tanh_kernel
+        kern_nm = gelu_bwd_tanh_kernel_nomask
+    else:
+        kern = gelu_bwd_none_kernel
+        kern_nm = gelu_bwd_none_kernel_nomask
+    with torch_device_fn.device(x.device):
+        with nested_dispatch(n):
+            if n % _BLOCK_BWD == 0:
+                kern_nm[(n // _BLOCK_BWD,)](x, dy, out, n, BLOCK=_BLOCK_BWD)
+            else:
+                kern[(triton.cdiv(n, _BLOCK_BWD),)](x, dy, out, n, BLOCK=_BLOCK_BWD)
+    return out
+
+
 def _launch_direct(x, out, approximate):
     n = x.numel()
     if n == 0:
@@ -244,6 +335,16 @@ def gelu(A, *, approximate="none"):
 
 def gelu_backward(grad_output, self, *, approximate="none"):
     logger.debug("GEMS_SPACEMIT GELU_BACKWARD")
+    if (
+        _bwd_enabled()
+        and isinstance(self, torch.Tensor)
+        and isinstance(grad_output, torch.Tensor)
+        and self.dtype == grad_output.dtype
+        and self.shape == grad_output.shape
+        and _direct_ok(self)
+        and _direct_ok(grad_output)
+    ):
+        return _launch_bwd(self, grad_output, approximate)
     with nested_dispatch(grad_output.numel()):
         if approximate == "tanh":
             in_grad = gelu_backward_tanh(self, grad_output)
