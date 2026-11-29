@@ -98,32 +98,108 @@ def _fast_ok(a, b) -> bool:
     )
 
 
+# wave161: a 0-dim tensor operand is a wrapped number for promotion, but the
+# common implementation still runs it through pointwise_dynamic's broadcast
+# machinery (rank-2 i64 addptr refused by PtrAnalysis): mul 16.8M f32 + 0-dim
+# 153.3 ms against 7.1 for aten, 27.0 for the common path with a Python float.
+# This kernel multiplies by the scalar directly.
+@triton.jit
+def mul_scalar_kernel(x_ptr, o_ptr, v, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(o_ptr + offs, tl.load(x_ptr + offs) * v)
+
+
+@triton.jit
+def mul_scalar_kernel_masked(x_ptr, o_ptr, v, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    tl.store(o_ptr + offs, tl.load(x_ptr + offs, mask=m) * v, mask=m)
+
+
+_SCT_DTYPES = (
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.uint8,
+)
+
+
+def _scalar_ok(a, b) -> bool:
+    return (
+        isinstance(a, torch.Tensor)
+        and a.dtype in _FAST_DTYPES
+        and a.is_contiguous()
+        and a.numel() >= _MIN_N
+        and isinstance(b, torch.Tensor)
+        and b.dim() == 0
+        and b.dtype in _SCT_DTYPES
+        # int tensor x float 0-dim stays int under wrapped-number promotion;
+        # keep the dtype change (if any) on the generic path
+        and (a.dtype != torch.int32 or b.dtype == torch.int32)
+    )
+
+
+def _mul_scalar_launch(x: torch.Tensor, v, out: torch.Tensor) -> None:
+    n = out.numel()
+    if n == 0:
+        return
+    grid = (triton.cdiv(n, _BLOCK),)
+    if n % _BLOCK == 0:
+        mul_scalar_kernel[grid](x, out, v, BLOCK=_BLOCK)
+    else:
+        mul_scalar_kernel_masked[grid](x, out, v, n, BLOCK=_BLOCK)
+
+
 def mul(A, B, *, out=None):
-    if out is None and _fast_ok(A, B) and _fast_enabled():
-        o = torch.empty_like(A)
-        _mul_launch(A, B, o)
-        return o
+    if out is None and _fast_enabled():
+        if _fast_ok(A, B):
+            o = torch.empty_like(A)
+            _mul_launch(A, B, o)
+            return o
+        if _scalar_ok(A, B):
+            o = torch.empty_like(A)
+            _mul_scalar_launch(A, B.to(A.dtype).item(), o)
+            return o
     return _common_mul(A, B, out=out)
 
 
 def mul_(A, B):
-    if _fast_ok(A, B) and _fast_enabled():
-        _mul_launch(A, B, A)
-        return A
+    if _fast_enabled():
+        if _fast_ok(A, B):
+            _mul_launch(A, B, A)
+            return A
+        if _scalar_ok(A, B):
+            _mul_scalar_launch(A, B.to(A.dtype).item(), A)
+            return A
     return _common_mul_(A, B)
 
 
 def multiply(A, B):
     """torch.multiply alias - route through the same fast path."""
-    if _fast_ok(A, B) and _fast_enabled():
-        o = torch.empty_like(A)
-        _mul_launch(A, B, o)
-        return o
+    if _fast_enabled():
+        if _fast_ok(A, B):
+            o = torch.empty_like(A)
+            _mul_launch(A, B, o)
+            return o
+        if _scalar_ok(A, B):
+            o = torch.empty_like(A)
+            _mul_scalar_launch(A, B.to(A.dtype).item(), o)
+            return o
     return _common_multiply(A, B)
 
 
 def multiply_(A, B):
-    if _fast_ok(A, B) and _fast_enabled():
-        _mul_launch(A, B, A)
-        return A
+    if _fast_enabled():
+        if _fast_ok(A, B):
+            _mul_launch(A, B, A)
+            return A
+        if _scalar_ok(A, B):
+            _mul_scalar_launch(A, B.to(A.dtype).item(), A)
+            return A
     return _common_multiply_(A, B)

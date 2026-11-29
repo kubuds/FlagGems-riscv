@@ -108,6 +108,43 @@ def _scalar(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _sct0(v) -> bool:
+    """A 0-dim tensor operand.
+
+    Torch's wrapped-number rule makes a 0-dim tensor equivalent to a Python
+    scalar for promotion and value, so the scalar kernel applies; the pointwise
+    broadcast path instead builds a rank-2 i64 addptr that PtrAnalysis refuses
+    and runs per lane (add 4096x4096 f32 + 0-dim 57.96 ms against 8.88 for the
+    scalar kernel, probe w161/5).
+    """
+    return (
+        isinstance(v, torch.Tensor)
+        and v.dim() == 0
+        and v.dtype
+        in (
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.uint8,
+        )
+    )
+
+
+def _sct_fast(A, B) -> bool:
+    """A is a float tensor on the proven scalar path, B is a 0-dim tensor."""
+    return (
+        isinstance(A, torch.Tensor)
+        and A.dtype in _FLT3
+        and A.is_contiguous()
+        and A.numel() >= _MIN_N
+        and _sct0(B)
+    )
+
+
 # --- kernels -----------------------------------------------------------------
 
 
@@ -436,12 +473,17 @@ def _launch_cmp1(kern, kern_m, A, v, out=None):
 
 
 def add(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
+        return _en.add(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2(A, B):
         return _launch2(_add_kernel, _add_kernel_m, A, B, torch.empty_like(A))
     return _en.add(A, B, alpha=alpha)
 
 
 def add_(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
+        _en.add_(A, B.to(A.dtype).item(), alpha=alpha)
+        return A
     if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
         if alpha == 1:
             _launch2(_add_kernel, _add_kernel_m, A, B, A)
@@ -452,12 +494,17 @@ def add_(A, B, *, alpha=1):
 
 
 def sub(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
+        return _en.sub(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2(A, B):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
     return _en.sub(A, B, alpha=alpha)
 
 
 def sub_(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
+        _en.sub_(A, B.to(A.dtype).item(), alpha=alpha)
+        return A
     if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
         if alpha == 1:
             _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
@@ -468,12 +515,17 @@ def sub_(A, B, *, alpha=1):
 
 
 def subtract(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
+        return _en.subtract(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2(A, B):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
     return _en.subtract(A, B, alpha=alpha)
 
 
 def subtract_(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
+        _en.subtract_(A, B.to(A.dtype).item(), alpha=alpha)
+        return A
     if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
         if alpha == 1:
             _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
@@ -866,6 +918,62 @@ def _where_nd_kernel(c_ptr, x_ptr, y_ptr, o_ptr,
         _stw(o_ptr + rr * ncol + col, v, m, FASTEDGE)
 
 
+class _SplitView:
+    """A tensor's shape/stride after the innermost output dim is split."""
+
+    __slots__ = ("shape", "_st")
+
+    def __init__(self, shape, st):
+        self.shape = shape
+        self._st = st
+
+    def stride(self):
+        return self._st
+
+
+# column widths tried for the rank-1 split, widest first (the fold's fast tile
+# is 16384-32768 columns; the constraint is that the length divides)
+_SPLIT_BLOCKS = (32768, 16384, 8192, 4096, 2048, 1024)
+
+
+def _split_flat(shape, ts):
+    """Split a rank-1 output into (rows, cols) so the fold has a column block.
+
+    _bc_fold folds trailing dims, and a rank-1 output has only the one: when it
+    is longer than the 4M column cap there is nothing to fold to, so every op
+    fell back to pointwise_dynamic (gt 1-D against a 0-dim tensor 25.9 ms
+    against aten 5.8, maximum 56.5 against 6.9, masked_fill with a full 1-D
+    mask 113 against 24.4).  Splitting the dim keeps the kernel shape the same:
+    rows walk the outer half with a row stride of ``cols`` (0 for a constant
+    operand) and the column block is the inner half.  The length must divide
+    evenly so the last row is not short; otherwise the plan is left alone and
+    the generic path stays.
+    """
+    if len(shape) != 1 or shape[0] <= (1 << 22):
+        return shape, ts
+    n = shape[0]
+    c = 0
+    for cand in _SPLIT_BLOCKS:
+        if n % cand == 0 and n // cand >= 2:
+            c = cand
+            break
+    if not c:
+        return shape, ts
+    out = []
+    for t in ts:
+        sh = tuple(int(s) for s in t.shape)
+        st = tuple(int(s) for s in t.stride())
+        if len(sh) == 0:
+            out.append(_SplitView((1, 1), (0, 0)))
+        elif sh[-1] == n and st[-1] == 1:
+            out.append(_SplitView((n // c, c), (c, 1)))
+        elif sh[-1] == 1:
+            out.append(_SplitView((1, 1), (0, 0)))
+        else:
+            return shape, ts
+    return (n // c, c), out
+
+
 def _bc_fold(out_shape, ts):
     """Fold the trailing out dims into one column block, per tensor.
 
@@ -873,9 +981,11 @@ def _bc_fold(out_shape, ts):
     A tensor takes part when, over the folded tail, it is either dense
     (column stride 1) or constant (column stride 0, i.e. every tail dim is 1
     in that tensor).  The fold keeps the column block as wide as possible so
-    the kernel lands on the fast tile size.
+    the kernel lands on the fast tile size.  A rank-1 output longer than the
+    column cap is split first (wave161, _split_flat).
     """
     shape = tuple(int(s) for s in out_shape)
+    shape, ts = _split_flat(shape, ts)
     r = len(shape)
     for k in range(r, 0, -1):
         cols = 1
@@ -1271,7 +1381,7 @@ def _maximum_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs).to(tl.float32)
     y = tl.load(y_ptr + offs).to(tl.float32)
     r = tl.where(x != x, x, tl.where(y != y, y, tl.maximum(x, y)))
-    r = tl.where(x == y, x, r)  # wave159: torch keeps the first operand on ties
+    r = tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
     tl.store(o_ptr + offs, r)
 
 
@@ -1282,7 +1392,7 @@ def _maximum_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
     y = tl.load(y_ptr + offs, mask=m).to(tl.float32)
     r = tl.where(x != x, x, tl.where(y != y, y, tl.maximum(x, y)))
-    r = tl.where(x == y, x, r)  # wave159: torch keeps the first operand on ties
+    r = tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
     tl.store(o_ptr + offs, r, mask=m)
 
 
@@ -1292,7 +1402,7 @@ def _minimum_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs).to(tl.float32)
     y = tl.load(y_ptr + offs).to(tl.float32)
     r = tl.where(x != x, x, tl.where(y != y, y, tl.minimum(x, y)))
-    r = tl.where(x == y, x, r)  # wave159: torch keeps the first operand on ties
+    r = tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
     tl.store(o_ptr + offs, r)
 
 
@@ -1303,7 +1413,7 @@ def _minimum_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
     y = tl.load(y_ptr + offs, mask=m).to(tl.float32)
     r = tl.where(x != x, x, tl.where(y != y, y, tl.minimum(x, y)))
-    r = tl.where(x == y, x, r)  # wave159: torch keeps the first operand on ties
+    r = tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
     tl.store(o_ptr + offs, r, mask=m)
 
 
@@ -1361,12 +1471,14 @@ def _mm_nd_kernel(a_ptr, b_ptr, o_ptr,
                   LEVELS: tl.constexpr, AC: tl.constexpr, BC: tl.constexpr,
                   MODE: tl.constexpr, BSEL: tl.constexpr, FASTEDGE: tl.constexpr,
                   BLOCK: tl.constexpr):
-    # Torch keeps the *first* operand's bits when both compare equal (maximum
-    # (+0,-0) -> +0 and maximum (-0,+0) -> -0, probe w159/7), and returns a NaN
-    # operand's payload.  A select whose value is a scalar (a column-constant
-    # operand) costs 20 ms a pass on this backend (probe w159/5: 84 ms vs 8.5),
-    # so the fixups are integer bit-selects: integer splat is cheap, predicate
-    # splat is not.
+    # Torch keeps the *second* operand's bits when both compare equal at any
+    # size the fast paths cover (probe w161/10: maximum(+0,-0) -> -0 and
+    # maximum(-0,+0) -> +0 for both f16 and f32 from n=256 up; the wave159
+    # "first operand" reading came from a 4-element tensor, where aten uses a
+    # different scalar loop), and returns a NaN operand's payload.  A select
+    # whose value is a scalar (a column-constant operand) costs 20 ms a pass on
+    # this backend (probe w159/5: 84 ms vs 8.5), so the fixups are integer
+    # bit-selects: integer splat is cheap, predicate splat is not.
     r0 = tl.program_id(0) * R
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mcol = col < ncol
@@ -1407,17 +1519,20 @@ def _mm_nd_kernel(a_ptr, b_ptr, o_ptr,
             rb = res.to(tl.int32, bitcast=True)
             ab = xa.to(tl.int32, bitcast=True)
             bbi = xb.to(tl.int32, bitcast=True)
-            keep_a = ((xa != xa) | (xa == xb)).to(tl.int32) * -1
-            nan_b = ((xb != xb).to(tl.int32) * -1) & ~keep_a
+            keep_a = (xa != xa).to(tl.int32) * -1
+            # tie: torch keeps b; both masks stay in int space (a bool-typed
+            # scalar | vector forces a predicate splat at 1.5 GB/s, probe
+            # w161/13: this line in bool form cost 9.6 -> 74.3 ms at 16.8M)
+            keep_b = ((xb != xb).to(tl.int32) * -1) | ((xa == xb).to(tl.int32) * -1)
             rb = rb ^ ((rb ^ ab) & keep_a)
-            rb = rb ^ ((rb ^ bbi) & nan_b)
+            rb = rb ^ ((rb ^ bbi) & keep_b)
             _stw(o_ptr + rr * ncol + col, rb.to(tl.float32, bitcast=True), m, FASTEDGE)
         else:
             if MODE == 0:
                 res = tl.where(xa != xa, xa, tl.where(xb != xb, xb, tl.maximum(xa, xb)))
             else:
                 res = tl.where(xa != xa, xa, tl.where(xb != xb, xb, tl.minimum(xa, xb)))
-            res = tl.where(xa == xb, xa, res)
+            res = tl.where(xa == xb, xb, res)
             _stw(o_ptr + rr * ncol + col, res, m, FASTEDGE)
 
 
@@ -1432,7 +1547,7 @@ def _mm_bc_try(A, B, mode):
     except Exception:
         return None
     r = len(shape)
-    if r < 2 or r > 6:
+    if r < 1 or r > 6:
         return None
     n = 1
     for s in shape:
@@ -1942,7 +2057,7 @@ def _cmp_bc_try(A, B, mode, out=None):
         shape = tuple(torch.broadcast_shapes(tuple(A.shape), tuple(B.shape)))
     except Exception:
         return None
-    if len(shape) < 2 or len(shape) > 6:
+    if len(shape) < 1 or len(shape) > 6:
         return None
     n = 1
     for s in shape:

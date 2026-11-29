@@ -118,7 +118,7 @@ def _mfill_try(inp, mask, value, out=None):
         return None
     if mask.dtype != torch.bool:
         return None
-    if inp.ndim < 2 or inp.ndim > 6:
+    if inp.ndim < 1 or inp.ndim > 6:
         return None
     if inp.numel() < _GATE_N:
         return None
