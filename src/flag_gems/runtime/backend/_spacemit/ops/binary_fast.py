@@ -752,6 +752,208 @@ def _where_ok(condition, self_, other, out) -> bool:
 # (B,N,N)) return None and keep the generic path.
 _WHERE_BC_BLOCK = 32768
 
+# wave157: two leftovers from wave156, both in one kernel.
+#
+#   - A column-constant condition (c(N,1)) used to be expanded into a full byte
+#     plane before the select, and that splat itself runs at ~1.5 GB/s (11 ms
+#     at 16.8M elements), so the "fix" cost as much as the bug.  A bit-select
+#     `out = b ^ ((a ^ b) & -c)` needs no predicate at all: the mask is an
+#     integer splat (fast) instead of a predicate splat (slow), and it is
+#     bit-exact including NaN payloads and -0.0.
+#   - Rank-3/4 channel broadcasts ((B,1,H,W) against (B,H,W,C)) have no single
+#     row stride, so `_bc2d_strides` gave up and the generic pointwise path
+#     ran them at ~0.1 GB/s.
+#
+# Both fit one program = R rows x BLOCK columns with R*BLOCK near 32768, the
+# size this backend streams best (wave153/155), and a row index that is split
+# into up to three levels (i0, i1, i2) with per-tensor strides.
+_WHERE_ND_BLOCK = 32768
+_WHERE_ND_MIN_COLS = 16
+
+
+@triton.jit
+def _ldw(ptr, m, FASTEDGE: tl.constexpr):
+    if FASTEDGE:
+        return tl.load(ptr)
+    return tl.load(ptr, mask=m, other=0.0)
+
+
+@triton.jit
+def _stw(ptr, v, m, FASTEDGE: tl.constexpr):
+    if FASTEDGE:
+        tl.store(ptr, v)
+    else:
+        tl.store(ptr, v, mask=m)
+
+
+@triton.jit
+def _where_nd_kernel(c_ptr, x_ptr, y_ptr, o_ptr,
+                     cs0, cs1, cs2, xs0, xs1, xs2, ys0, ys1, ys2,
+                     n1, n2, ncol, nrows, R,
+                     LEVELS: tl.constexpr, CB: tl.constexpr, XC: tl.constexpr,
+                     YC: tl.constexpr, IS16: tl.constexpr, FASTEDGE: tl.constexpr,
+                     BLOCK: tl.constexpr):
+    # R is a runtime argument on purpose: a static unroll of the row loop is
+    # 5-7x slower as soon as R passes ~16 (probe w157/5: cols=256 rows=65536,
+    # static R128 68.9 ms vs runtime loop 11.0 ms), and it would recompile per
+    # shape.  The row loop is where the program walks its R rows.
+    #
+    # FASTEDGE drops the per-lane mask when the column block is exact and R is
+    # small (probe w157/6: 11.1 -> 8.8 ms at 4096x4096 f32); the out-of-range
+    # rows then rewrite the last row with its own values, which is idempotent.
+    r0 = tl.program_id(0) * R
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mcol = col < ncol
+    for k in range(0, R):
+        r = r0 + k
+        ok = r < nrows
+        rr = tl.minimum(r, nrows - 1)
+        if LEVELS == 1:
+            i0 = rr
+            i1 = 0
+            i2 = 0
+        elif LEVELS == 2:
+            i0 = rr // n1
+            i1 = rr % n1
+            i2 = 0
+        else:
+            q = n1 * n2
+            i0 = rr // q
+            rem = rr % q
+            i1 = rem // n2
+            i2 = rem % n2
+        m = mcol & ok
+        cbase = i0 * cs0 + i1 * cs1 + i2 * cs2
+        xbase = i0 * xs0 + i1 * xs1 + i2 * xs2
+        ybase = i0 * ys0 + i1 * ys1 + i2 * ys2
+        if XC:
+            a = tl.load(x_ptr + xbase)
+        else:
+            a = _ldw(x_ptr + xbase + col, m, FASTEDGE)
+        if YC:
+            b = tl.load(y_ptr + ybase)
+        else:
+            b = _ldw(y_ptr + ybase + col, m, FASTEDGE)
+        if CB:
+            # scalar predicate -> integer mask; select via xor/and
+            cb = tl.load(c_ptr + cbase) != 0
+            if IS16:
+                mk = 0 - cb.to(tl.int16)
+                ab = a.to(tl.int16, bitcast=True)
+                bb = b.to(tl.int16, bitcast=True)
+                v = (bb ^ ((ab ^ bb) & mk)).to(tl.float16, bitcast=True)
+            else:
+                mk = 0 - cb.to(tl.int32)
+                ab = a.to(tl.int32, bitcast=True)
+                bb = b.to(tl.int32, bitcast=True)
+                v = (bb ^ ((ab ^ bb) & mk)).to(tl.float32, bitcast=True)
+        else:
+            cv = tl.load(c_ptr + cbase + col, mask=mcol, other=0) != 0
+            v = tl.where(cv, a, b)
+        _stw(o_ptr + rr * ncol + col, v, m, FASTEDGE)
+
+
+def _bc_fold(out_shape, ts):
+    """Fold the trailing out dims into one column block, per tensor.
+
+    Returns (cols, rows, levels, [(s0, s1, s2, col_stride_kind)]) or None.
+    A tensor takes part when, over the folded tail, it is either dense
+    (column stride 1) or constant (column stride 0, i.e. every tail dim is 1
+    in that tensor).  The fold keeps the column block as wide as possible so
+    the kernel lands on the fast tile size.
+    """
+    shape = tuple(int(s) for s in out_shape)
+    r = len(shape)
+    for k in range(r, 0, -1):
+        cols = 1
+        for s in shape[r - k:]:
+            cols *= s
+        if cols > (1 << 22):
+            continue
+        info = []
+        ok = True
+        for t in ts:
+            sh = tuple(int(s) for s in t.shape)
+            st = tuple(int(s) for s in t.stride())
+            pad = r - len(sh)
+            sh = (1,) * pad + sh
+            st = (0,) * pad + st
+            # a dim the tensor broadcasts must contribute nothing to the base:
+            # its stored stride is meaningless (torch keeps the original one)
+            st = tuple(st[e] if sh[e] == shape[e] else 0 for e in range(r))
+            st3 = (st + (0, 0, 0))[:3]
+            acc = 1
+            dense = True
+            for e in range(r - 1, r - k - 1, -1):
+                if shape[e] == 1:
+                    continue          # size-1 out dim: index is always 0
+                if sh[e] != shape[e] or st[e] != acc:
+                    dense = False
+                    break
+                acc *= shape[e]
+            if dense:
+                info.append(st3 + (1,))
+                continue
+            if all(sh[e] == 1 for e in range(r - k, r)):
+                info.append(st3 + (0,))
+                continue
+            ok = False
+            break
+        if not ok:
+            continue
+        levels = r - k
+        if levels > 3:
+            continue
+        rows = 1
+        for s in shape[:levels]:
+            rows *= s
+        if rows < 1:
+            continue
+        return cols, rows, levels, info
+    return None
+
+
+def _where_nd_try(cu8, self_, other, out_shape, out):
+    """wave157 path: column-constant condition and rank >= 3 broadcasts."""
+    if os.environ.get("FLAGGEMS_SPACEMIT_WHERE_ND", "1") == "0":
+        return None
+    plan = _bc_fold(out_shape, (cu8, self_, other))
+    if plan is None:
+        return None
+    cols, rows, levels, info = plan
+    cb = info[0][3] == 0
+    if levels < 2 and not cb:
+        return None           # plain 2-D: keep the proven wave156 path
+    if cols < _WHERE_ND_MIN_COLS:
+        return None           # single-column-ish: generic path is not worse
+    if rows * cols < _MIN_N:
+        return None
+    if out is None:
+        o = torch.empty(out_shape, dtype=self_.dtype, device=self_.device)
+    else:
+        if (
+            not out.is_contiguous()
+            or out.dtype != self_.dtype
+            or tuple(out.shape) != tuple(out_shape)
+        ):
+            return None
+        o = out
+    blk = min(_WHERE_ND_BLOCK, 1 << max(0, (cols - 1).bit_length()))
+    nr = max(1, min(_WHERE_ND_BLOCK // blk, 1024, triton.cdiv(rows, 16)))
+    fastedge = cols == blk and nr <= 32
+    grid = (triton.cdiv(rows, nr), triton.cdiv(cols, blk))
+    cs, xs, ys = info
+    _where_nd_kernel[grid](
+        cu8, self_, other, o,
+        cs[0], cs[1], cs[2], xs[0], xs[1], xs[2], ys[0], ys[1], ys[2],
+        (int(out_shape[1]) if levels >= 2 else 1),
+        (int(out_shape[2]) if levels >= 3 else 1),
+        cols, rows, nr,
+        LEVELS=levels, CB=cb, XC=(xs[3] == 0), YC=(ys[3] == 0),
+        IS16=(self_.dtype == torch.float16), FASTEDGE=fastedge, BLOCK=blk,
+    )
+    return o
+
 
 @triton.jit
 def _where_bc_kernel(c_ptr, x_ptr, y_ptr, o_ptr, cr, xr, yr, ncol,
@@ -832,6 +1034,15 @@ def _where_bc(condition, self_, other, out):
     if cols <= 0 or total < _MIN_N:
         return None
     rows = total // cols
+    try:
+        cu8 = condition.view(torch.uint8)
+    except RuntimeError:
+        return None
+    # wave157: the folded/nd kernel takes the column-constant condition and
+    # rank >= 3 cases first; it returns None for the plain 2-D shapes below.
+    o = _where_nd_try(cu8, self_, other, out_shape, out)
+    if o is not None:
+        return o
     if rows > 65536:
         return None
     cs = _bc2d_strides(condition, out_shape, cols)
@@ -849,10 +1060,6 @@ def _where_bc(condition, self_, other, out):
         ):
             return None
         o = out
-    try:
-        cu8 = condition.view(torch.uint8)
-    except RuntimeError:
-        return None
     blk = min(_WHERE_BC_BLOCK, 1 << max(0, (cols - 1).bit_length()))
     grid = (rows, triton.cdiv(cols, blk))
     if cs[1] == 0:
