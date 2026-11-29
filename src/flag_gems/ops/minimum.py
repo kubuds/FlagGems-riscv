@@ -30,7 +30,10 @@ def minimum_kernel(X, Y):
     if X.dtype == tl.bfloat16:
         X = X.to(tl.float32)
         Y = Y.to(tl.float32)
-    return tl.minimum(X, Y)
+    # wave159: same parity rules as maximum_kernel — a NaN operand wins, and a
+    # tie keeps the first operand's bits (minimum(+0,-0) == +0).
+    r = tl.where(X != X, X, tl.where(Y != Y, Y, tl.minimum(X, Y)))
+    return tl.where(X == Y, X, r)
 
 
 def minimum(X, Y):

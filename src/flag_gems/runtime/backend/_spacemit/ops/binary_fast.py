@@ -71,6 +71,7 @@ _MIN_N = 1 << 16
 _CMP_BLOCK = 1 << 15  # bool-output comparisons: default launch, byte stores
 
 _FLT2 = (torch.float32, torch.float16)
+_FLT3 = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def _fast_enabled() -> bool:
@@ -80,7 +81,7 @@ def _fast_enabled() -> bool:
     )
 
 
-def _ok2(A, B, dtypes=_FLT2) -> bool:
+def _ok2(A, B, dtypes=_FLT2, min_n=_MIN_N) -> bool:
     return (
         isinstance(A, torch.Tensor)
         and isinstance(B, torch.Tensor)
@@ -89,7 +90,7 @@ def _ok2(A, B, dtypes=_FLT2) -> bool:
         and A.dtype in dtypes
         and A.is_contiguous()
         and B.is_contiguous()
-        and A.numel() >= _MIN_N
+        and A.numel() >= min_n
     )
 
 
@@ -1270,7 +1271,7 @@ def _maximum_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs).to(tl.float32)
     y = tl.load(y_ptr + offs).to(tl.float32)
     r = tl.where(x != x, x, tl.where(y != y, y, tl.maximum(x, y)))
-    r = tl.where(x == y, y, r)  # wave3 eq-form tie select (bits-exact; probe33)
+    r = tl.where(x == y, x, r)  # wave159: torch keeps the first operand on ties
     tl.store(o_ptr + offs, r)
 
 
@@ -1281,7 +1282,7 @@ def _maximum_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
     y = tl.load(y_ptr + offs, mask=m).to(tl.float32)
     r = tl.where(x != x, x, tl.where(y != y, y, tl.maximum(x, y)))
-    r = tl.where(x == y, y, r)  # wave3 eq-form tie select (bits-exact; probe33)
+    r = tl.where(x == y, x, r)  # wave159: torch keeps the first operand on ties
     tl.store(o_ptr + offs, r, mask=m)
 
 
@@ -1291,7 +1292,7 @@ def _minimum_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs).to(tl.float32)
     y = tl.load(y_ptr + offs).to(tl.float32)
     r = tl.where(x != x, x, tl.where(y != y, y, tl.minimum(x, y)))
-    r = tl.where(x == y, y, r)  # wave3 eq-form tie select (bits-exact; probe33)
+    r = tl.where(x == y, x, r)  # wave159: torch keeps the first operand on ties
     tl.store(o_ptr + offs, r)
 
 
@@ -1302,31 +1303,169 @@ def _minimum_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
     y = tl.load(y_ptr + offs, mask=m).to(tl.float32)
     r = tl.where(x != x, x, tl.where(y != y, y, tl.minimum(x, y)))
-    r = tl.where(x == y, y, r)  # wave3 eq-form tie select (bits-exact; probe33)
+    r = tl.where(x == y, x, r)  # wave159: torch keeps the first operand on ties
     tl.store(o_ptr + offs, r, mask=m)
 
 
 # wave3 (campaign 1014night): max/min narrow-in -- eq-form tie select + BLOCK 16384
 # (probe33: 1.07-1.18x over the previous form; bits-exact incl +/-0 and NaN).
+# wave159: a 256-element floor -- the plain kernel beats the generic
+# pointwise_dynamic path at every size below the 65536 default (probe w159/11:
+# n=1000 0.087 vs 0.310 ms, n=65536 0.127 vs 0.462) and is NaN/±0 exact.
 _MM_BLOCK = 1 << 14
+_MM_MIN_N = 256
 
 
 def maximum(A, B):
-    if _fast_enabled() and _ok2(A, B):
+    if _fast_enabled() and _ok2(A, B, dtypes=_FLT3, min_n=_MM_MIN_N):
         return _launch2(
             _maximum_kernel, _maximum_kernel_m, A, B, torch.empty_like(A),
             blk=_MM_BLOCK,
         )
+    if _fast_enabled():
+        o = _mm_bc_try(A, B, 0)
+        if o is not None:
+            return o
     return _c_maximum(A, B)
 
 
 def minimum(A, B):
-    if _fast_enabled() and _ok2(A, B):
+    if _fast_enabled() and _ok2(A, B, dtypes=_FLT3, min_n=_MM_MIN_N):
         return _launch2(
             _minimum_kernel, _minimum_kernel_m, A, B, torch.empty_like(A),
             blk=_MM_BLOCK,
         )
+    if _fast_enabled():
+        o = _mm_bc_try(A, B, 1)
+        if o is not None:
+            return o
     return _c_minimum(A, B)
+
+
+# --- wave159: broadcast maximum / minimum ------------------------------------
+# Same-shape pairs were already on _maximum_kernel / _minimum_kernel, but any
+# broadcast pair fell to pointwise_dynamic, whose rank-4 i64 addptr is refused
+# by PtrAnalysis: (2,8,1024,1024) vs (1,8,1,1024) f32 466 ms against aten 7.9.
+# Reuse the wave157 fold: trailing dims become one column block (each operand
+# dense or constant over that tail), the row index splits into <= 3 levels.
+_MM_ND_BLOCK = 16384
+_MM_ND_TOTAL = 65536
+_MM_ND_MIN_COLS = 16
+_MM_ND_GATE = 1 << 18
+
+
+@triton.jit
+def _mm_nd_kernel(a_ptr, b_ptr, o_ptr,
+                  as0, as1, as2, bs0, bs1, bs2,
+                  n1, n2, ncol, nrows, R,
+                  LEVELS: tl.constexpr, AC: tl.constexpr, BC: tl.constexpr,
+                  MODE: tl.constexpr, BSEL: tl.constexpr, FASTEDGE: tl.constexpr,
+                  BLOCK: tl.constexpr):
+    # Torch keeps the *first* operand's bits when both compare equal (maximum
+    # (+0,-0) -> +0 and maximum (-0,+0) -> -0, probe w159/7), and returns a NaN
+    # operand's payload.  A select whose value is a scalar (a column-constant
+    # operand) costs 20 ms a pass on this backend (probe w159/5: 84 ms vs 8.5),
+    # so the fixups are integer bit-selects: integer splat is cheap, predicate
+    # splat is not.
+    r0 = tl.program_id(0) * R
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mcol = col < ncol
+    for k in range(0, R):
+        r = r0 + k
+        ok = r < nrows
+        rr = tl.minimum(r, nrows - 1)
+        if LEVELS == 1:
+            i0 = rr
+            i1 = 0
+            i2 = 0
+        elif LEVELS == 2:
+            i0 = rr // n1
+            i1 = rr % n1
+            i2 = 0
+        else:
+            q = n1 * n2
+            i0 = rr // q
+            rem = rr % q
+            i1 = rem // n2
+            i2 = rem % n2
+        m = mcol & ok
+        abase = i0 * as0 + i1 * as1 + i2 * as2
+        bbase = i0 * bs0 + i1 * bs1 + i2 * bs2
+        if AC:
+            xa = tl.load(a_ptr + abase).to(tl.float32)
+        else:
+            xa = _ldw(a_ptr + abase + col, m, FASTEDGE).to(tl.float32)
+        if BC:
+            xb = tl.load(b_ptr + bbase).to(tl.float32)
+        else:
+            xb = _ldw(b_ptr + bbase + col, m, FASTEDGE).to(tl.float32)
+        if BSEL:
+            if MODE == 0:
+                res = tl.maximum(xa, xb)
+            else:
+                res = tl.minimum(xa, xb)
+            rb = res.to(tl.int32, bitcast=True)
+            ab = xa.to(tl.int32, bitcast=True)
+            bbi = xb.to(tl.int32, bitcast=True)
+            keep_a = ((xa != xa) | (xa == xb)).to(tl.int32) * -1
+            nan_b = ((xb != xb).to(tl.int32) * -1) & ~keep_a
+            rb = rb ^ ((rb ^ ab) & keep_a)
+            rb = rb ^ ((rb ^ bbi) & nan_b)
+            _stw(o_ptr + rr * ncol + col, rb.to(tl.float32, bitcast=True), m, FASTEDGE)
+        else:
+            if MODE == 0:
+                res = tl.where(xa != xa, xa, tl.where(xb != xb, xb, tl.maximum(xa, xb)))
+            else:
+                res = tl.where(xa != xa, xa, tl.where(xb != xb, xb, tl.minimum(xa, xb)))
+            res = tl.where(xa == xb, xa, res)
+            _stw(o_ptr + rr * ncol + col, res, m, FASTEDGE)
+
+
+def _mm_bc_try(A, B, mode):
+    """Broadcast maximum/minimum; None when the shapes/strides do not fold."""
+    if not isinstance(A, torch.Tensor) or not isinstance(B, torch.Tensor):
+        return None
+    if A.dtype != B.dtype or A.dtype not in _FLT3:
+        return None
+    try:
+        shape = tuple(torch.broadcast_shapes(tuple(A.shape), tuple(B.shape)))
+    except Exception:
+        return None
+    r = len(shape)
+    if r < 2 or r > 6:
+        return None
+    n = 1
+    for s in shape:
+        n *= s
+    if n < _MM_ND_GATE:
+        return None
+    plan = _bc_fold(shape, (A, B))
+    if plan is None:
+        return None
+    cols, rows, levels, info = plan
+    if cols < _MM_ND_MIN_COLS:
+        return None
+    o = torch.empty(shape, dtype=A.dtype)
+    a_, b_ = info
+    ascalar = a_[3] == 0
+    bscalar = b_[3] == 0
+    blk = min(_MM_ND_BLOCK, 1 << max(0, (cols - 1).bit_length()))
+    nr = max(1, min(_MM_ND_TOTAL // blk, 64, triton.cdiv(rows, 16)))
+    # the out-of-range rows rewrite the last row with its own values, so an
+    # unmasked edge is idempotent at any rows-per-program (probe w159/10:
+    # 4Dch f32 12.36 -> 7.67 ms, 65536x256 12.57 -> 7.78 ms)
+    fastedge = cols == blk
+    grid = (triton.cdiv(rows, nr), triton.cdiv(cols, blk))
+    _mm_nd_kernel[grid](
+        A, B, o,
+        a_[0], a_[1], a_[2], b_[0], b_[1], b_[2],
+        (int(shape[1]) if levels >= 2 else 1),
+        (int(shape[2]) if levels >= 3 else 1),
+        cols, rows, nr,
+        LEVELS=levels, AC=ascalar, BC=bscalar, MODE=mode,
+        BSEL=(ascalar or bscalar), FASTEDGE=fastedge, BLOCK=blk,
+    )
+    return o
 
 
 # --- in-place comparisons (bool result cast into the float operand) ----------

@@ -31,7 +31,11 @@ def maximum_kernel(X, Y):
         X = X.to(tl.float32)
         Y = Y.to(tl.float32)
 
-    return tl.maximum(X, Y)
+    # wave159: torch returns a NaN operand and keeps the *first* operand's bits
+    # when the two compare equal (maximum(+0,-0) == +0); the plain tl.maximum
+    # this used to return drops NaN on this backend and picks the second on ties.
+    r = tl.where(X != X, X, tl.where(Y != Y, Y, tl.maximum(X, Y)))
+    return tl.where(X == Y, X, r)
 
 
 def maximum(X, Y):
