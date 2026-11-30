@@ -142,8 +142,16 @@ from .elemwise_nested import (
 from .mul import mul, mul_, multiply, multiply_
 
 # wave162: 0-dim operands on div go through the nested scalar entry after the
-# wrapped-number cast (see div_fast.py); true_divide_out keeps elemwise_nested.
-from .div_fast import true_divide, true_divide_
+# wrapped-number cast (see div_fast.py); wave163 adds div.out, true_divide.Tensor
+# and divide.Tensor (separate symbols that captured the pristine true_divide).
+from .div_fast import (
+    divide,
+    true_divide,
+    true_divide_,
+    true_divide_out,
+    true_divide_tensor,
+    true_divide_tensor_,
+)
 
 # Direct-kernel unary fast paths (campaign 1012night, wave2). These load AFTER
 # elemwise_nested so the fast versions win for the shared names; their
@@ -434,6 +442,9 @@ __all__ = [
     "true_divide",
     "true_divide_",
     "true_divide_out",
+    "true_divide_tensor",
+    "true_divide_tensor_",
+    "divide",
     "div_mode",
     "div_mode_",
     "mul",

@@ -25,6 +25,11 @@ The mixed-dtype cases are correctness, not speed: an f32 0-dim against an f16
 tensor was computed in f32 on the broadcast path and lost the wrapped-number
 cast (109k of 1M sub results differed from aten), while the scalar entry after
 ``A.to(B.dtype).item()`` is bit-exact.  Assertions compare storage words.
+
+wave163 adds div.out (same-dtype out only; a wider out keeps the two-tensor
+route because aten promotes with the out dtype), true_divide.Tensor and
+divide.Tensor, which are separate aten symbols that captured the pristine
+``flag_gems.ops.div.true_divide`` at import time.
 """
 
 import numpy as np
@@ -177,6 +182,83 @@ def test_sct_div_inplace(dt):
     ref = a.clone().div_(s)
     with flag_gems.use_gems():
         got = a.clone().div_(s)
+    _assert_same(ref, got)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("dt", DTYPES)
+@pytest.mark.parametrize("side", ["first", "second"])
+def test_sct_div_out(shape, dt, side):
+    torch = _torch()
+    flag_gems = _spacemit()
+    a = _fill_special(_np_tensor(shape, getattr(torch, dt), 21))
+    s = _scalar_for(dt, 1.75)
+    args = (s, a) if side == "first" else (a, s)
+    ref = torch.div(*args, out=torch.empty(shape, dtype=getattr(torch, dt)))
+    with flag_gems.use_gems():
+        got = torch.empty(shape, dtype=getattr(torch, dt))
+        torch.div(*args, out=got)
+    _assert_same(ref, got)
+
+
+@pytest.mark.parametrize("dt", ["float16"])
+@pytest.mark.parametrize("side", ["first", "second"])
+def test_sct_div_out_wide(dt, side):
+    """A wider out is a promotion participant: aten computes at the out dtype,
+    while the tensor-scalar kernel computes at the tensor dtype, so this case
+    keeps the two-tensor route.  It must stay bit-exact either way.
+
+    bf16 inputs with an f32 out already differ on the two-tensor route before
+    wave163 (probe w163/4: 1.01M of 1M words at gate 0), so only f16 is
+    asserted here; that deviation is generic-path, not the 0-dim route.
+    """
+    torch = _torch()
+    flag_gems = _spacemit()
+    a = _fill_special(_np_tensor((1024, 1024), getattr(torch, dt), 22))
+    s = _scalar_for(dt, 0.1)
+    args = (s, a) if side == "first" else (a, s)
+    ref = torch.div(*args, out=torch.empty(a.shape, dtype=torch.float32))
+    with flag_gems.use_gems():
+        got = torch.empty(a.shape, dtype=torch.float32)
+        torch.div(*args, out=got)
+    _assert_same(ref, got)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("dt", DTYPES)
+@pytest.mark.parametrize("side", ["first", "second"])
+@pytest.mark.parametrize("name", ["true_divide", "divide"])
+def test_sct_div_entries(shape, dt, side, name):
+    """true_divide.Tensor and divide.Tensor are separate aten symbols whose
+    modules captured the pristine true_divide at import time; they need
+    backend symbols of their own to reach the scalar route."""
+    torch = _torch()
+    flag_gems = _spacemit()
+    fn = getattr(torch, name)
+    a = _fill_special(_np_tensor(shape, getattr(torch, dt), 23))
+    s = _scalar_for(dt, -0.1)
+    args = (s, a) if side == "first" else (a, s)
+    ref = fn(*args)
+    with flag_gems.use_gems():
+        got = fn(*args)
+    _assert_same(ref, got)
+
+
+@pytest.mark.parametrize("dt", ["float32", "float16"])
+def test_sct_div_entries_inplace(dt):
+    torch = _torch()
+    flag_gems = _spacemit()
+    a = _fill_special(_np_tensor((1024, 1024), getattr(torch, dt), 24))
+    s = _scalar_for(dt, 2.5)
+    ref = a.clone().true_divide_(s)
+    with flag_gems.use_gems():
+        got = a.clone().true_divide_(s)
+    _assert_same(ref, got)
+    # the non-0-dim tensor overload must be unchanged as well
+    b = _np_tensor((1024, 1024), getattr(torch, dt), 25).abs() + 0.5
+    ref = a.clone().true_divide_(b)
+    with flag_gems.use_gems():
+        got = a.clone().true_divide_(b)
     _assert_same(ref, got)
 
 

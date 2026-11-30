@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""0-dim tensor operands on div (wave162).
+"""0-dim tensor operands on div (wave162), every aten entry point (wave163).
 
 A 0-dim tensor is a wrapped number for promotion, but when it is one of the
 two operands of true_divide both sides enter pointwise_dynamic as tensors and
@@ -39,13 +39,31 @@ a direct BLOCK=8192 kernel measured 25.4 ms, slower than the pointwise tile,
 because fdiv on this core is latency-bound and the pointwise launcher keeps
 more work in flight.  Python-scalar div is already at aten parity (13.35 vs
 13.9) and is left alone.
+
+wave163 adds the remaining aten entry points: ``div.out`` / ``true_divide.out``
+(``true_divide_out``), ``true_divide.Tensor`` (``true_divide_tensor``) and
+``divide.Tensor`` (``divide``).  The last two live in their own modules that
+captured the pristine ``flag_gems.ops.div.true_divide`` at import time, so a
+backend override of the name ``true_divide`` never reached them; they need
+symbols of their own.  The out variant keeps the same side-dependent cast and
+calls the nested out entry, whose output dtype handling is the one the
+non-0-dim path already uses.
 """
 
+import logging
 import os
 
 import torch
 
 from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as _en
+
+# The upstream symbols these wrappers replace each log one debug line on their
+# own logger, and the upstream dispatch tests assert it (tests/test_divide.py,
+# tests/test_true_divide.py).  Keep the same logger names and messages so the
+# wrappers stay observably identical.
+_log_td = logging.getLogger("flag_gems.ops.true_divide")
+_log_td_ = logging.getLogger("flag_gems.ops.true_divide_")
+_log_div = logging.getLogger("flag_gems.ops.divide")
 
 _MIN_N = 1 << 16
 _FLT = (torch.float32, torch.float16, torch.bfloat16)
@@ -115,3 +133,45 @@ def true_divide_(A, B):
         _en.true_divide_(A, B.to(A.dtype).item())
         return A
     return _en.true_divide_(A, B)
+
+
+def true_divide_out(A, B, out=None):
+    """aten div.out / true_divide.out.
+
+    Without the route the 0-dim operand took true_div_func (two tensors, rank-2
+    broadcast) into ``out0=out``; the scalar entry is the same kernel family
+    the tensor/scalar path already uses.  Output dtype conversion is left to
+    the nested out entry so a mixed ``out`` dtype behaves as before.
+
+    Only a same-dtype out may take the scalar entry: out is a promotion
+    participant in aten, so with a wider out (f16 inputs, f32 out) aten computes
+    at f32, while the nested tensor-scalar kernel computes at the tensor dtype
+    and casts afterwards (probe w163/2: 1.05M of 1M words differ).  The
+    two-tensor path computes at the promoted dtype and stays exact; it is only
+    the mixed-dtype out case, so it keeps the old route.
+    """
+    if _enabled() and isinstance(out, torch.Tensor):
+        p = _scalarize(A, B)
+        if p is not None:
+            t = p[0] if isinstance(p[0], torch.Tensor) else p[1]
+            if out.dtype == t.dtype:
+                return _en.true_divide_out(p[0], p[1], out)
+    return _en.true_divide_out(A, B, out)
+
+
+def true_divide_tensor(A, B):
+    """aten true_divide.Tensor (and torch.true_divide(a, b))."""
+    _log_td.debug("GEMS TRUE_DIVIDE")
+    return true_divide(A, B)
+
+
+def true_divide_tensor_(A, B):
+    """aten true_divide_.Tensor."""
+    _log_td_.debug("GEMS TRUE_DIVIDE_")
+    return true_divide_(A, B)
+
+
+def divide(A, B):
+    """aten divide.Tensor (torch.divide(a, b) with two tensors)."""
+    _log_div.debug("GEMS DIVIDE")
+    return true_divide(A, B)

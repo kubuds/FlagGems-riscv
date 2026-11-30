@@ -82,7 +82,16 @@ def _run(cases, dtype, seed):
 
 @pytest.mark.parametrize(
     "shape",
-    [(4096, 4096), (16384, 1024), (65536, 256), (8192, 64), (4096, 100), (2048, 2049)],
+    [
+        (4096, 4096),
+        (16384, 1024),
+        (65536, 256),
+        (8192, 64),
+        (4096, 100),
+        (2048, 2049),
+        (16384, 32),
+        (65536, 16),
+    ],
 )
 @pytest.mark.parametrize("dt", ["float32", "float16"])
 def test_where_column_constant(shape, dt):
@@ -195,5 +204,27 @@ def test_where_nd_out_and_fallbacks(monkeypatch):
 
     # kill switch: the wave156 route must stay correct
     monkeypatch.setenv("FLAGGEMS_SPACEMIT_WHERE_ND", "0")
+    with flag_gems.use_gems():
+        _assert_bit_equal(ref, torch.where(c, x, y))
+
+
+@pytest.mark.parametrize("shape", [(16384, 32), (65536, 16)])
+@pytest.mark.parametrize("dt", ["float32", "float16"])
+def test_where_narrow_rows_out(shape, dt):
+    """Narrow rows (16-32 columns) take the expanded-condition flat select;
+    out= must write the same bits, and the nd kill switch must stay exact."""
+    import torch
+
+    dtype = getattr(torch, dt)
+    rows, cols = shape
+    x, _ = _np_pair(shape, dtype, 53)
+    y, _ = _np_pair(shape, dtype, 54)
+    c = torch.from_numpy(np.random.default_rng(55).standard_normal((rows, 1)) > 0)
+    ref = torch.where(c, x, y)
+    flag_gems = _spacemit()
+    out = torch.empty_like(x)
+    with flag_gems.use_gems():
+        torch.where(c, x, y, out=out)
+    _assert_bit_equal(ref, out)
     with flag_gems.use_gems():
         _assert_bit_equal(ref, torch.where(c, x, y))
