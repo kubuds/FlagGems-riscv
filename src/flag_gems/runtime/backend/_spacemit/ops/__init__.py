@@ -240,6 +240,22 @@ from .binary_fast import (
     where_scalar_self,
 )
 
+# wave165: broadcast addcmul / addcdiv / lerp.  Imported after binary_fast so
+# the nd-fold kernels take over these names; same-shape and scalar-weight
+# inputs keep whatever path the gate rejects.
+from .ternary_fast import (
+    addcdiv,
+    addcdiv_,
+    addcdiv_out,
+    addcmul,
+    addcmul_,
+    addcmul_out,
+    lerp_scalar,
+    lerp_scalar_,
+    lerp_tensor,
+    lerp_tensor_,
+)
+
 # Direct-kernel log-family fast paths (campaign 1013pm). Imported LAST so the
 # poly-log2 kernels win over the elemwise_nested wrap for the shared names
 # (log, log_).
@@ -453,4 +469,14 @@ __all__ = [
     "multiply_",
     "masked_fill",
     "masked_fill_",
+    "addcmul",
+    "addcmul_",
+    "addcmul_out",
+    "addcdiv",
+    "addcdiv_",
+    "addcdiv_out",
+    "lerp_tensor",
+    "lerp_tensor_",
+    "lerp_scalar",
+    "lerp_scalar_",
 ]
