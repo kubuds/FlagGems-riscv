@@ -43,6 +43,8 @@ from flag_gems.ops.multiply_ import multiply_ as _common_multiply_
 _BLOCK = 8192
 _MIN_N = 1 << 16
 _FAST_DTYPES = (torch.float32, torch.float16, torch.int32)
+# wave162: dtype set for the scalar-operand kernel (same-shape keeps _FAST_DTYPES)
+_SCALAR_A_DTYPES = (torch.float32, torch.float16, torch.bfloat16, torch.int32)
 
 
 def _fast_enabled() -> bool:
@@ -130,18 +132,81 @@ _SCT_DTYPES = (
 )
 
 
+def _py_scalar(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def _scalar_ok(a, b) -> bool:
-    return (
+    if not (
         isinstance(a, torch.Tensor)
-        and a.dtype in _FAST_DTYPES
+        # wave162: bf16 joins the scalar path only; the same-shape path keeps
+        # _FAST_DTYPES.  bf16 x bf16 is exact in f32, so the f32 product and
+        # one round to bf16 give aten's bits, and the generic mul is off by
+        # 211k of 1M for a mixed 0-dim scalar anyway.
+        and a.dtype in _SCALAR_A_DTYPES
         and a.is_contiguous()
         and a.numel() >= _MIN_N
+    ):
+        return False
+    if isinstance(b, torch.Tensor):
+        return (
+            b.dim() == 0
+            and b.dtype in _SCT_DTYPES
+            # int tensor x float 0-dim stays int under wrapped-number promotion;
+            # keep the dtype change (if any) on the generic path
+            and (a.dtype != torch.int32 or b.dtype == torch.int32)
+        )
+    # wave162: a Python scalar went to the common mul path at 33.0 ms/16.8M f32
+    # (6.7 through this kernel); only float tensors, since int32 x float promotes
+    # to a float result the kernel's empty_like output would not carry.
+    return _py_scalar(b) and a.dtype in (
+        torch.float32,
+        torch.float16,
+        torch.bfloat16,
+    )
+
+
+def _sct_value(b, dtype, first=False):
+    """Python value of the scalar operand for the direct kernel.
+
+    For f16/bf16 tensors torch's two source forms do not agree, and the
+    difference is visible whenever the scalar is not representable in the
+    tensor dtype (probe w162/6, tensor with inf/65504 and scalar 1e-8):
+
+    * scalar second: the value is consumed at f32 precision
+      (mul(f16, 1e-8) leaves inf as inf, 65504 * 0.1 rounds to 6552);
+    * scalar first: torch's scalar overload converts to the tensor dtype
+      first (mul(1e-8, f16) gives inf * 0 = nan, 65504 * 0.1 rounds to 6548).
+
+    f16 x f16 is exact in f32, so passing the f16-rounded constant still
+    rounds once, the same as the f16 kernel.
+    """
+    if isinstance(b, torch.Tensor):
+        v = b.item()
+    else:
+        v = b
+    if first and dtype in (torch.float16, torch.bfloat16):
+        return float(torch.tensor(v, dtype=dtype))
+    return v
+
+
+def _scalar_first_ok(a, b) -> bool:
+    """A is a 0-dim tensor or Python number, B is a float tensor on the direct
+    kernel path.
+
+    mul 16.8M f32 with the 0-dim first ran the broadcast pointwise path at
+    154.9 ms against 6.7 for the direct kernel (probe w162/3); multiplication
+    is commutative, so the tensor-side kernel applies as-is.
+    """
+    return (
+        (
+            _py_scalar(a)
+            or (isinstance(a, torch.Tensor) and a.dim() == 0 and a.dtype in _SCT_DTYPES)
+        )
         and isinstance(b, torch.Tensor)
-        and b.dim() == 0
-        and b.dtype in _SCT_DTYPES
-        # int tensor x float 0-dim stays int under wrapped-number promotion;
-        # keep the dtype change (if any) on the generic path
-        and (a.dtype != torch.int32 or b.dtype == torch.int32)
+        and b.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and b.is_contiguous()
+        and b.numel() >= _MIN_N
     )
 
 
@@ -162,9 +227,13 @@ def mul(A, B, *, out=None):
             o = torch.empty_like(A)
             _mul_launch(A, B, o)
             return o
+        if _scalar_first_ok(A, B):
+            o = torch.empty_like(B)
+            _mul_scalar_launch(B, _sct_value(A, B.dtype, first=True), o)
+            return o
         if _scalar_ok(A, B):
             o = torch.empty_like(A)
-            _mul_scalar_launch(A, B.to(A.dtype).item(), o)
+            _mul_scalar_launch(A, _sct_value(B, A.dtype), o)
             return o
     return _common_mul(A, B, out=out)
 
@@ -175,7 +244,7 @@ def mul_(A, B):
             _mul_launch(A, B, A)
             return A
         if _scalar_ok(A, B):
-            _mul_scalar_launch(A, B.to(A.dtype).item(), A)
+            _mul_scalar_launch(A, _sct_value(B, A.dtype), A)
             return A
     return _common_mul_(A, B)
 
@@ -187,9 +256,13 @@ def multiply(A, B):
             o = torch.empty_like(A)
             _mul_launch(A, B, o)
             return o
+        if _scalar_first_ok(A, B):
+            o = torch.empty_like(B)
+            _mul_scalar_launch(B, _sct_value(A, B.dtype, first=True), o)
+            return o
         if _scalar_ok(A, B):
             o = torch.empty_like(A)
-            _mul_scalar_launch(A, B.to(A.dtype).item(), o)
+            _mul_scalar_launch(A, _sct_value(B, A.dtype), o)
             return o
     return _common_multiply(A, B)
 
@@ -200,6 +273,6 @@ def multiply_(A, B):
             _mul_launch(A, B, A)
             return A
         if _scalar_ok(A, B):
-            _mul_scalar_launch(A, B.to(A.dtype).item(), A)
+            _mul_scalar_launch(A, _sct_value(B, A.dtype), A)
             return A
     return _common_multiply_(A, B)

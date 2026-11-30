@@ -141,6 +141,10 @@ from .elemwise_nested import (
 # Direct-kernel mul fast path (campaign 1012pm), incl. multiply aliases.
 from .mul import mul, mul_, multiply, multiply_
 
+# wave162: 0-dim operands on div go through the nested scalar entry after the
+# wrapped-number cast (see div_fast.py); true_divide_out keeps elemwise_nested.
+from .div_fast import true_divide, true_divide_
+
 # Direct-kernel unary fast paths (campaign 1012night, wave2). These load AFTER
 # elemwise_nested so the fast versions win for the shared names; their
 # fallback (small / non-contiguous / other dtypes) calls the elemwise_nested

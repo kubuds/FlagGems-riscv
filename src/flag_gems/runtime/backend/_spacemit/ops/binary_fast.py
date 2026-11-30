@@ -145,6 +145,25 @@ def _sct_fast(A, B) -> bool:
     )
 
 
+def _sct_first(A, B) -> bool:
+    """A is a 0-dim tensor, B is a float tensor on the proven scalar path.
+
+    With the 0-dim operand first the broadcast pointwise path is both slow
+    (sub 16.8M f32 s0-x 57.8 ms against 9.0 for the scalar entry, probe
+    w162/3) and, for a mixed-dtype 0-dim, wrong: an f32 0-dim against an f16
+    tensor is computed in f32 and loses the wrapped-number cast (109k of 1M
+    elements differ from aten), while the scalar entry after
+    ``A.to(B.dtype).item()`` is bit-exact.
+    """
+    return (
+        _sct0(A)
+        and isinstance(B, torch.Tensor)
+        and B.dtype in _FLT3
+        and B.is_contiguous()
+        and B.numel() >= _MIN_N
+    )
+
+
 # --- kernels -----------------------------------------------------------------
 
 
@@ -473,6 +492,8 @@ def _launch_cmp1(kern, kern_m, A, v, out=None):
 
 
 def add(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_first(A, B):
+        return _en.add(A.to(B.dtype).item(), B, alpha=alpha)
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         return _en.add(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2(A, B):
@@ -494,6 +515,8 @@ def add_(A, B, *, alpha=1):
 
 
 def sub(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_first(A, B):
+        return _en.sub(A.to(B.dtype).item(), B, alpha=alpha)
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         return _en.sub(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2(A, B):
@@ -515,6 +538,8 @@ def sub_(A, B, *, alpha=1):
 
 
 def subtract(A, B, *, alpha=1):
+    if _fast_enabled() and _scalar(alpha) and _sct_first(A, B):
+        return _en.subtract(A.to(B.dtype).item(), B, alpha=alpha)
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         return _en.subtract(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2(A, B):
@@ -561,7 +586,9 @@ def add_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_add_kernel, _add_kernel_m, A, B, out)
         return _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, out, alpha)
-    out.copy_(_en.add(A, B, alpha=alpha))
+    # wave162: route through the module entry so a 0-dim first operand gets
+    # the scalar path too, then copy (no new behaviour for the other shapes).
+    out.copy_(add(A, B, alpha=alpha))
     return out
 
 
@@ -570,7 +597,7 @@ def sub_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
         return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
-    out.copy_(_en.sub(A, B, alpha=alpha))
+    out.copy_(sub(A, B, alpha=alpha))
     return out
 
 
@@ -579,7 +606,7 @@ def subtract_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
         return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
-    out.copy_(_en.subtract(A, B, alpha=alpha))
+    out.copy_(subtract(A, B, alpha=alpha))
     return out
 
 
