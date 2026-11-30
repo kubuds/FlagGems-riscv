@@ -264,6 +264,23 @@ def test_sct_div_entries_inplace(dt):
 
 @pytest.mark.parametrize("dt_a", ["float32", "float16", "bfloat16"])
 @pytest.mark.parametrize("dt_b", ["float32", "float16", "bfloat16"])
+def test_sct_div_inplace_mixed(dt_a, dt_b):
+    """In-place keeps f32 scalar precision even when the 0-dim operand is wider
+    than the tensor: rounding the scalar to the tensor dtype first is 1-ulp off
+    aten on 373k of 1M f16 elements (probe w163/10)."""
+    torch = _torch()
+    flag_gems = _spacemit()
+    a = _fill_special(_np_tensor((1024, 1024), getattr(torch, dt_a), 26))
+    s = _scalar_for(dt_b, 0.1)
+    for name in ("div_", "true_divide_"):
+        ref = getattr(a.clone(), name)(s)
+        with flag_gems.use_gems():
+            got = getattr(a.clone(), name)(s)
+        _assert_same(ref, got)
+
+
+@pytest.mark.parametrize("dt_a", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("dt_b", ["float32", "float16", "bfloat16"])
 @pytest.mark.parametrize("op", ["add", "sub", "mul", "div"])
 def test_sct_first_mixed_dtype(op, dt_a, dt_b):
     torch = _torch()

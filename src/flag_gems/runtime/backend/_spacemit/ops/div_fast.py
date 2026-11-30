@@ -129,8 +129,13 @@ def true_divide(A, B):
 
 
 def true_divide_(A, B):
+    # In-place: B is always the second operand, and aten computes in f32 opmath
+    # with the wrapped scalar unrounded before casting the result back into A.
+    # Rounding the scalar to A.dtype first is a different (1-ulp-off) result:
+    # f16 tensor with an f32 0-dim 0.1 differed on 373k of 1M elements
+    # (probe w163/10).  ``.item()`` matches aten for every mixed dtype pair.
     if _enabled() and _tensor_ok(A) and _sct0(B):
-        _en.true_divide_(A, B.to(A.dtype).item())
+        _en.true_divide_(A, B.item())
         return A
     return _en.true_divide_(A, B)
 
