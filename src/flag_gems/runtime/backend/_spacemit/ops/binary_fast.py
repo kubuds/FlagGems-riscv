@@ -716,6 +716,10 @@ def _clamp_route(A, mini, maxi, out=None):
             return _clamp_t3_fast(A, mini, maxi, out=out)
     if mini is None and isinstance(maxi, torch.Tensor) and _tensor_ok(A, maxi):
         return _clamp_t2_max_fast(A, maxi, out=out)
+    # wave164: tensor bounds that broadcast ((N,1), (1,N), channel dims)
+    o = _clamp_bc_try(A, mini, maxi, out)
+    if o is not None:
+        return o
     return None
 
 
@@ -741,6 +745,9 @@ def clamp_max(A, max_value):
             return _clamp_fast(A, None, max_value)
         if isinstance(max_value, torch.Tensor) and _tensor_ok(A, max_value):
             return _clamp_t2_max_fast(A, max_value)
+        o = _clamp_bc_try(A, None, max_value)
+        if o is not None:
+            return o
     return _en.clamp_max(A, max_value)
 
 
@@ -752,6 +759,9 @@ def clamp_max_(A, max_value):
         if isinstance(max_value, torch.Tensor) and _tensor_ok(A, max_value):
             _clamp_t2_max_fast(A, max_value, out=A)
             return A
+        o = _clamp_bc_try(A, None, max_value, out=A)
+        if o is not None:
+            return A
     return _en.clamp_max_(A, max_value)
 
 
@@ -761,6 +771,9 @@ def clamp_min(A, min_value):
             return _clamp_fast(A, min_value, None)
         if isinstance(min_value, torch.Tensor) and _tensor_ok(A, min_value):
             return _clamp_t2_min_fast(A, min_value)
+        o = _clamp_bc_try(A, min_value, None)
+        if o is not None:
+            return o
     return _c_clamp_min(A, min_value)
 
 
@@ -771,6 +784,9 @@ def clamp_min_(A, min_value):
             return A
         if isinstance(min_value, torch.Tensor) and _tensor_ok(A, min_value):
             _clamp_t2_min_fast(A, min_value, out=A)
+            return A
+        o = _clamp_bc_try(A, min_value, None, out=A)
+        if o is not None:
             return A
     return _c_clamp_min_(A, min_value)
 
@@ -967,6 +983,94 @@ def _where_nd_kernel(c_ptr, x_ptr, y_ptr, o_ptr,
         _stw(o_ptr + rr * ncol + col, v, m, FASTEDGE)
 
 
+@triton.jit
+def _clamp_nd_kernel(x_ptr, lo_ptr, hi_ptr, o_ptr,
+                     xs0, xs1, xs2, ls0, ls1, ls2, hs0, hs1, hs2,
+                     n1, n2, ncol, nrows, R,
+                     LEVELS: tl.constexpr, HAS_LO: tl.constexpr,
+                     HAS_HI: tl.constexpr, XC: tl.constexpr, LC: tl.constexpr,
+                     HC: tl.constexpr, IS16: tl.constexpr,
+                     FASTEDGE: tl.constexpr, BLOCK: tl.constexpr):
+    """wave164: broadcast clamp (tensor bounds with any broadcast pattern).
+
+    Same row-block shape as _where_nd_kernel: one program walks R rows and a
+    column block, the row index is split into up to three levels.  Bounds are
+    selected with integer bit-select (a predicate select against a scalar
+    splat runs at ~1.5 GB/s here).  Tie rules follow the aten CPU kernels on
+    large tensors: clamp(min=lo) lets the bound win a +/-0 tie (clamp(-0.0,
+    min=0.0) is +0.0), while clamp(max=hi) and the two-bound form keep the
+    input bits; all three leave an x NaN untouched (comparisons are false), so
+    its payload survives.  NaN in a bound is not handled specially (the old
+    generic path did not either).
+    """
+    r0 = tl.program_id(0) * R
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mcol = col < ncol
+    for k in range(0, R):
+        r = r0 + k
+        ok = r < nrows
+        rr = tl.minimum(r, nrows - 1)
+        if LEVELS == 1:
+            i0 = rr
+            i1 = 0
+            i2 = 0
+        elif LEVELS == 2:
+            i0 = rr // n1
+            i1 = rr % n1
+            i2 = 0
+        else:
+            q = n1 * n2
+            i0 = rr // q
+            rem = rr % q
+            i1 = rem // n2
+            i2 = rem % n2
+        m = mcol & ok
+        xbase = i0 * xs0 + i1 * xs1 + i2 * xs2
+        if XC:
+            v = tl.load(x_ptr + xbase)
+        else:
+            v = _ldw(x_ptr + xbase + col, m, FASTEDGE)
+        if HAS_LO:
+            lbase = i0 * ls0 + i1 * ls1 + i2 * ls2
+            if LC:
+                lo = tl.load(lo_ptr + lbase)
+            else:
+                lo = _ldw(lo_ptr + lbase + col, m, FASTEDGE)
+            if IS16:
+                ab = v.to(tl.int16, bitcast=True).to(tl.int32)
+                lb = lo.to(tl.int16, bitcast=True).to(tl.int32)
+                if HAS_HI:
+                    mk = 0 - (v < lo).to(tl.int32)
+                else:
+                    mk = 0 - (v <= lo).to(tl.int32)
+                v = (ab ^ ((ab ^ lb) & mk)).to(tl.int16).to(tl.float16, bitcast=True)
+            else:
+                ab = v.to(tl.int32, bitcast=True)
+                lb = lo.to(tl.int32, bitcast=True)
+                if HAS_HI:
+                    mk = 0 - (v < lo).to(tl.int32)
+                else:
+                    mk = 0 - (v <= lo).to(tl.int32)
+                v = (ab ^ ((ab ^ lb) & mk)).to(tl.float32, bitcast=True)
+        if HAS_HI:
+            hbase = i0 * hs0 + i1 * hs1 + i2 * hs2
+            if HC:
+                hi = tl.load(hi_ptr + hbase)
+            else:
+                hi = _ldw(hi_ptr + hbase + col, m, FASTEDGE)
+            if IS16:
+                ab = v.to(tl.int16, bitcast=True).to(tl.int32)
+                hb = hi.to(tl.int16, bitcast=True).to(tl.int32)
+                mk = 0 - (v > hi).to(tl.int32)
+                v = (ab ^ ((ab ^ hb) & mk)).to(tl.int16).to(tl.float16, bitcast=True)
+            else:
+                ab = v.to(tl.int32, bitcast=True)
+                hb = hi.to(tl.int32, bitcast=True)
+                mk = 0 - (v > hi).to(tl.int32)
+                v = (ab ^ ((ab ^ hb) & mk)).to(tl.float32, bitcast=True)
+        _stw(o_ptr + rr * ncol + col, v, m, FASTEDGE)
+
+
 class _SplitView:
     """A tensor's shape/stride after the innermost output dim is split."""
 
@@ -1147,6 +1251,81 @@ def _where_nd_try(cu8, self_, other, out_shape, out):
         cols, rows, nr,
         LEVELS=levels, CB=cb, XC=(xs[3] == 0), YC=(ys[3] == 0),
         IS16=(self_.dtype == torch.float16), FASTEDGE=fastedge, BLOCK=blk,
+    )
+    return o
+
+
+# wave164: clamp with tensor bounds that broadcast.  Before this the only
+# tensor-bound fast paths required the bound to have exactly the input's
+# shape and be contiguous (_clamp_t3_fast / _clamp_t2_*_fast); a (N,1) or
+# (1,N) bound dropped to pointwise_dynamic, where the stride-0 addptr is
+# rejected and every lane scalarises: 16.8M f32 clamp(x, min=(N,1),
+# max=(N,1)) ran 72.4 ms against aten 16.4, min-only 53.1 against 7.5, and
+# the (1,N) form 72.3 against 9.3 (probe w164/18).  The nd kernel above does
+# the same fold with per-tensor row/col strides, so bounds cost one extra
+# stream instead of a scalarised load.
+_CLAMP_BC_MAX_N = 1 << 26
+# interleaved A/B (probe w164/22): the nd kernel wins from 64 columns up
+# (8192x64 3.05x, 4096x128 3.09x, 2048x256 3.51x, rank3 64x512x512 11.4x),
+# but at 16-32 columns its one-row-block walk is launch-bound and loses to
+# the generic path (16384x32 0.76x, 65536x16 0.65x), so those stay generic.
+_CLAMP_BC_MIN_COLS = 64
+
+
+def _clamp_bc_try(A, mini, maxi, out=None):
+    """Broadcast tensor bounds for clamp/clamp_min/clamp_max; None = no path."""
+    if os.environ.get("FLAGGEMS_SPACEMIT_CLAMP_BC", "1") == "0":
+        return None
+    lo = mini if isinstance(mini, torch.Tensor) else None
+    hi = maxi if isinstance(maxi, torch.Tensor) else None
+    if mini is not None and lo is None:
+        return None
+    if maxi is not None and hi is None:
+        return None
+    if lo is None and hi is None:
+        return None
+    for t in (lo, hi):
+        if t is not None and t.dtype != A.dtype:
+            return None
+    out_shape = A.shape
+    for t in (lo, hi):
+        if t is not None:
+            out_shape = torch.broadcast_shapes(out_shape, t.shape)
+    total = 1
+    for s in out_shape:
+        total *= int(s)
+    if total < _MIN_N or total > _CLAMP_BC_MAX_N:
+        return None
+    plan = _bc_fold(out_shape, (A, lo if lo is not None else A,
+                                hi if hi is not None else A))
+    if plan is None:
+        return None
+    cols, rows, levels, info = plan
+    if cols < _CLAMP_BC_MIN_COLS or rows * cols < _MIN_N:
+        return None
+    if out is None:
+        o = torch.empty(out_shape, dtype=A.dtype, device=A.device)
+    else:
+        if (
+            not out.is_contiguous()
+            or out.dtype != A.dtype
+            or tuple(out.shape) != tuple(out_shape)
+        ):
+            return None
+        o = out
+    blk = min(_WHERE_ND_BLOCK, 1 << max(0, (cols - 1).bit_length()))
+    nr = max(1, min(_WHERE_ND_BLOCK // blk, 1024, triton.cdiv(rows, 16)))
+    fastedge = cols == blk and nr <= 32
+    xs, ls, hs = info
+    _clamp_nd_kernel[(triton.cdiv(rows, nr), triton.cdiv(cols, blk))](
+        A, lo if lo is not None else A, hi if hi is not None else A, o,
+        xs[0], xs[1], xs[2], ls[0], ls[1], ls[2], hs[0], hs[1], hs[2],
+        (int(out_shape[1]) if levels >= 2 else 1),
+        (int(out_shape[2]) if levels >= 3 else 1),
+        cols, rows, nr,
+        LEVELS=levels, HAS_LO=(lo is not None), HAS_HI=(hi is not None),
+        XC=(xs[3] == 0), LC=(ls[3] == 0), HC=(hs[3] == 0),
+        IS16=(A.dtype == torch.float16), FASTEDGE=fastedge, BLOCK=blk,
     )
     return o
 
