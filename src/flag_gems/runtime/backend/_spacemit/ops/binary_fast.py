@@ -104,6 +104,14 @@ def _ok1(A, dtypes=_FLT2) -> bool:
     )
 
 
+def _ok1c(A) -> bool:
+    """wave168: clamp-family gate.  bf16 joins f32/f16: bf16 -> f32 is
+    lossless, every bound compare sees the same real numbers, and clamp/max/min
+    return one of the input words -- the store back to bf16 is exact, so the
+    f32 kernels are bitwise identical for bf16 too (probe w168/2)."""
+    return _ok1(A, dtypes=_FLT3)
+
+
 def _scalar(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -849,7 +857,7 @@ def _clamp_route(A, mini, maxi, out=None):
 
 
 def clamp(A, mini=None, maxi=None):
-    if _fast_enabled() and _ok1(A):
+    if _fast_enabled() and _ok1c(A):
         o = _clamp_route(A, mini, maxi)
         if o is not None:
             return o
@@ -857,7 +865,7 @@ def clamp(A, mini=None, maxi=None):
 
 
 def clamp_(A, mini=None, maxi=None):
-    if _fast_enabled() and _ok1(A):
+    if _fast_enabled() and _ok1c(A):
         o = _clamp_route(A, mini, maxi, out=A)
         if o is not None:
             return A
@@ -865,7 +873,7 @@ def clamp_(A, mini=None, maxi=None):
 
 
 def clamp_max(A, max_value):
-    if _fast_enabled() and _ok1(A):
+    if _fast_enabled() and _ok1c(A):
         if _scalar(max_value):
             if _nan_scalar(max_value):
                 return _en.clamp_max(A, max_value)
@@ -879,7 +887,7 @@ def clamp_max(A, max_value):
 
 
 def clamp_max_(A, max_value):
-    if _fast_enabled() and _ok1(A):
+    if _fast_enabled() and _ok1c(A):
         if _scalar(max_value):
             if _nan_scalar(max_value):
                 return _en.clamp_max_(A, max_value)
@@ -895,7 +903,7 @@ def clamp_max_(A, max_value):
 
 
 def clamp_min(A, min_value):
-    if _fast_enabled() and _ok1(A):
+    if _fast_enabled() and _ok1c(A):
         if _scalar(min_value):
             if _nan_scalar(min_value):
                 return _c_clamp_min(A, min_value)
@@ -909,7 +917,7 @@ def clamp_min(A, min_value):
 
 
 def clamp_min_(A, min_value):
-    if _fast_enabled() and _ok1(A):
+    if _fast_enabled() and _ok1c(A):
         if _scalar(min_value):
             if _nan_scalar(min_value):
                 return _c_clamp_min_(A, min_value)
@@ -928,7 +936,7 @@ def clamp_min_(A, min_value):
 
 
 def clamp_tensor(A, mini=None, maxi=None):
-    if _fast_enabled() and _ok1(A):
+    if _fast_enabled() and _ok1c(A):
         o = _clamp_route(A, mini, maxi)
         if o is not None:
             return o
@@ -936,7 +944,7 @@ def clamp_tensor(A, mini=None, maxi=None):
 
 
 def clamp_tensor_(A, mini=None, maxi=None):
-    if _fast_enabled() and _ok1(A):
+    if _fast_enabled() and _ok1c(A):
         o = _clamp_route(A, mini, maxi, out=A)
         if o is not None:
             return A
@@ -1123,6 +1131,7 @@ def _clamp_nd_kernel(x_ptr, lo_ptr, hi_ptr, o_ptr,
                      LEVELS: tl.constexpr, HAS_LO: tl.constexpr,
                      HAS_HI: tl.constexpr, XC: tl.constexpr, LC: tl.constexpr,
                      HC: tl.constexpr, IS16: tl.constexpr,
+                     ISBF: tl.constexpr,
                      FASTEDGE: tl.constexpr, BLOCK: tl.constexpr):
     """wave164: broadcast clamp (tensor bounds with any broadcast pattern).
 
@@ -1165,12 +1174,19 @@ def _clamp_nd_kernel(x_ptr, lo_ptr, hi_ptr, o_ptr,
             v = tl.load(x_ptr + xbase)
         else:
             v = _ldw(x_ptr + xbase + col, m, FASTEDGE)
+        # wave168: bf16 takes the f32 bit-select path -- bf16 -> f32 is exact,
+        # the selected word keeps its 16 high bits, and the store back to bf16
+        # rounds nothing (the value is one of the inputs).
+        if ISBF:
+            v = v.to(tl.float32)
         if HAS_LO:
             lbase = i0 * ls0 + i1 * ls1 + i2 * ls2
             if LC:
                 lo = tl.load(lo_ptr + lbase)
             else:
                 lo = _ldw(lo_ptr + lbase + col, m, FASTEDGE)
+            if ISBF:
+                lo = lo.to(tl.float32)
             if IS16:
                 ab = v.to(tl.int16, bitcast=True).to(tl.int32)
                 lb = lo.to(tl.int16, bitcast=True).to(tl.int32)
@@ -1193,6 +1209,8 @@ def _clamp_nd_kernel(x_ptr, lo_ptr, hi_ptr, o_ptr,
                 hi = tl.load(hi_ptr + hbase)
             else:
                 hi = _ldw(hi_ptr + hbase + col, m, FASTEDGE)
+            if ISBF:
+                hi = hi.to(tl.float32)
             if IS16:
                 ab = v.to(tl.int16, bitcast=True).to(tl.int32)
                 hb = hi.to(tl.int16, bitcast=True).to(tl.int32)
@@ -1474,7 +1492,8 @@ def _clamp_bc_try(A, mini, maxi, out=None):
         cols, rows, nr,
         LEVELS=levels, HAS_LO=(lo is not None), HAS_HI=(hi is not None),
         XC=(xs[3] == 0), LC=(ls[3] == 0), HC=(hs[3] == 0),
-        IS16=(A.dtype == torch.float16), FASTEDGE=fastedge, BLOCK=blk,
+        IS16=(A.dtype == torch.float16), ISBF=(A.dtype == torch.bfloat16),
+        FASTEDGE=fastedge, BLOCK=blk,
     )
     return o
 
