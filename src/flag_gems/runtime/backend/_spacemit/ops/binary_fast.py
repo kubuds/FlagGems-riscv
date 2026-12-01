@@ -108,6 +108,20 @@ def _scalar(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _nan_scalar(v) -> bool:
+    """A NaN scalar bound (Python float or 0-dim tensor).  aten's scalar clamp
+    treats this specially: with both bounds present every element becomes NaN,
+    with only one bound the NaN is ignored and the input passes through.  The
+    generic pointwise kernels encode both rules, so a NaN bound is never handed
+    to a scalar fast kernel.
+    """
+    if isinstance(v, float):
+        return v != v
+    if isinstance(v, torch.Tensor) and v.dim() == 0:
+        return v.dtype.is_floating_point and bool(torch.isnan(v).item())
+    return False
+
+
 def _sct0(v) -> bool:
     """A 0-dim tensor operand.
 
@@ -282,11 +296,35 @@ def _eq_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     tl.store(o_ptr + offs, (x.to(tl.float32) == y.to(tl.float32)).to(o_ptr.dtype.element_ty), mask=m)
 
 
+# wave166: the backend's plain tl.maximum/tl.minimum lower to fmax/fmin, so a
+# NaN input was replaced by the bound.  Every aten clamp kernel keeps the NaN.
+# propagate_nan=ALL is exact but slow on the hot scalar-bound kernels (a NaN
+# 16.8M clamp: 6.2 -> 9.0 ms f32, 5.1 -> 8.3 f16, probe w166/7); there the
+# cheaper `where(x != x, x, y)` fix costs 9%/17% and is just as exact, because
+# a NaN *bound* never reaches a scalar kernel (_nan_scalar / _clamp_route).
+# The tensor-bound kernels keep ALL: their bounds can be NaN elementwise and
+# ALL handles that in the same instruction (f32 costs nothing, probe w166/6).
+@triton.jit
+def _pmax(x, y):
+    return tl.maximum(x, y, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _pmin(x, y):
+    return tl.minimum(x, y, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _nan_keep(x, y):
+    return tl.where(x != x, x, y)
+
+
 @triton.jit
 def _clamp_kernel(x_ptr, o_ptr, lo, hi, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
-    y = tl.minimum(hi, tl.maximum(lo, x.to(tl.float32)))
+    xf = x.to(tl.float32)
+    y = _nan_keep(xf, tl.minimum(hi, tl.maximum(lo, xf)))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
@@ -295,7 +333,8 @@ def _clamp_kernel_m(x_ptr, o_ptr, lo, hi, n, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
-    y = tl.minimum(hi, tl.maximum(lo, x.to(tl.float32)))
+    xf = x.to(tl.float32)
+    y = _nan_keep(xf, tl.minimum(hi, tl.maximum(lo, xf)))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
@@ -303,7 +342,8 @@ def _clamp_kernel_m(x_ptr, o_ptr, lo, hi, n, BLOCK: tl.constexpr):
 def _clamp_max_kernel(x_ptr, o_ptr, hi, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
-    y = tl.minimum(hi, x.to(tl.float32))
+    xf = x.to(tl.float32)
+    y = _nan_keep(xf, tl.minimum(hi, xf))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
@@ -312,7 +352,8 @@ def _clamp_max_kernel_m(x_ptr, o_ptr, hi, n, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
-    y = tl.minimum(hi, x.to(tl.float32))
+    xf = x.to(tl.float32)
+    y = _nan_keep(xf, tl.minimum(hi, xf))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
@@ -320,7 +361,8 @@ def _clamp_max_kernel_m(x_ptr, o_ptr, hi, n, BLOCK: tl.constexpr):
 def _clamp_min_kernel(x_ptr, o_ptr, lo, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
-    y = tl.maximum(lo, x.to(tl.float32))
+    xf = x.to(tl.float32)
+    y = _nan_keep(xf, tl.maximum(lo, xf))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
@@ -329,7 +371,8 @@ def _clamp_min_kernel_m(x_ptr, o_ptr, lo, n, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
-    y = tl.maximum(lo, x.to(tl.float32))
+    xf = x.to(tl.float32)
+    y = _nan_keep(xf, tl.maximum(lo, xf))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
@@ -339,7 +382,7 @@ def _clamp_t3_kernel(x_ptr, lo_ptr, hi_ptr, o_ptr, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs)
     lo = tl.load(lo_ptr + offs)
     hi = tl.load(hi_ptr + offs)
-    y = tl.minimum(hi, tl.maximum(lo, x.to(tl.float32)))
+    y = _pmin(hi, _pmax(lo, x.to(tl.float32)))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
@@ -350,7 +393,7 @@ def _clamp_t3_kernel_m(x_ptr, lo_ptr, hi_ptr, o_ptr, n, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offs, mask=m)
     lo = tl.load(lo_ptr + offs, mask=m)
     hi = tl.load(hi_ptr + offs, mask=m)
-    y = tl.minimum(hi, tl.maximum(lo, x.to(tl.float32)))
+    y = _pmin(hi, _pmax(lo, x.to(tl.float32)))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
@@ -359,7 +402,7 @@ def _clamp_t2_min_kernel(x_ptr, lo_ptr, o_ptr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
     lo = tl.load(lo_ptr + offs)
-    y = tl.maximum(lo, x.to(tl.float32))
+    y = _pmax(lo, x.to(tl.float32))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
@@ -369,7 +412,7 @@ def _clamp_t2_min_kernel_m(x_ptr, lo_ptr, o_ptr, n, BLOCK: tl.constexpr):
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
     lo = tl.load(lo_ptr + offs, mask=m)
-    y = tl.maximum(lo, x.to(tl.float32))
+    y = _pmax(lo, x.to(tl.float32))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
@@ -378,7 +421,7 @@ def _clamp_t2_max_kernel(x_ptr, hi_ptr, o_ptr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
     hi = tl.load(hi_ptr + offs)
-    y = tl.minimum(hi, x.to(tl.float32))
+    y = _pmin(hi, x.to(tl.float32))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
@@ -388,7 +431,7 @@ def _clamp_t2_max_kernel_m(x_ptr, hi_ptr, o_ptr, n, BLOCK: tl.constexpr):
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
     hi = tl.load(hi_ptr + offs, mask=m)
-    y = tl.minimum(hi, x.to(tl.float32))
+    y = _pmin(hi, x.to(tl.float32))
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
@@ -706,6 +749,8 @@ def _clamp_route(A, mini, maxi, out=None):
     applies (mixed scalar+tensor bounds, mismatched shapes/dtypes)."""
     if mini is None and maxi is None:
         return None
+    if _nan_scalar(mini) or _nan_scalar(maxi):
+        return None
     both_scalar = (mini is None or _scalar(mini)) and (maxi is None or _scalar(maxi))
     if both_scalar:
         return _clamp_fast(A, mini, maxi, out=out)
@@ -742,6 +787,8 @@ def clamp_(A, mini=None, maxi=None):
 def clamp_max(A, max_value):
     if _fast_enabled() and _ok1(A):
         if _scalar(max_value):
+            if _nan_scalar(max_value):
+                return _en.clamp_max(A, max_value)
             return _clamp_fast(A, None, max_value)
         if isinstance(max_value, torch.Tensor) and _tensor_ok(A, max_value):
             return _clamp_t2_max_fast(A, max_value)
@@ -754,6 +801,8 @@ def clamp_max(A, max_value):
 def clamp_max_(A, max_value):
     if _fast_enabled() and _ok1(A):
         if _scalar(max_value):
+            if _nan_scalar(max_value):
+                return _en.clamp_max_(A, max_value)
             _clamp_fast(A, None, max_value, out=A)
             return A
         if isinstance(max_value, torch.Tensor) and _tensor_ok(A, max_value):
@@ -768,6 +817,8 @@ def clamp_max_(A, max_value):
 def clamp_min(A, min_value):
     if _fast_enabled() and _ok1(A):
         if _scalar(min_value):
+            if _nan_scalar(min_value):
+                return _c_clamp_min(A, min_value)
             return _clamp_fast(A, min_value, None)
         if isinstance(min_value, torch.Tensor) and _tensor_ok(A, min_value):
             return _clamp_t2_min_fast(A, min_value)
@@ -780,6 +831,8 @@ def clamp_min(A, min_value):
 def clamp_min_(A, min_value):
     if _fast_enabled() and _ok1(A):
         if _scalar(min_value):
+            if _nan_scalar(min_value):
+                return _c_clamp_min_(A, min_value)
             _clamp_fast(A, min_value, None, out=A)
             return A
         if isinstance(min_value, torch.Tensor) and _tensor_ok(A, min_value):
@@ -1000,8 +1053,10 @@ def _clamp_nd_kernel(x_ptr, lo_ptr, hi_ptr, o_ptr,
     large tensors: clamp(min=lo) lets the bound win a +/-0 tie (clamp(-0.0,
     min=0.0) is +0.0), while clamp(max=hi) and the two-bound form keep the
     input bits; all three leave an x NaN untouched (comparisons are false), so
-    its payload survives.  NaN in a bound is not handled specially (the old
-    generic path did not either).
+    its payload survives.  Bounds are never NaN here: _clamp_bc_try scans them
+    (they are the small broadcast side) and sends a NaN bound to the generic
+    path, whose propagate_nan kernels match aten -- an in-mask NaN test was 8x
+    slower on this kernel (probe w166/8: 11.2 -> 87.5 ms at 4096x4096).
     """
     r0 = tl.program_id(0) * R
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -1270,6 +1325,12 @@ _CLAMP_BC_MAX_N = 1 << 26
 # but at 16-32 columns its one-row-block walk is launch-bound and loses to
 # the generic path (16384x32 0.76x, 65536x16 0.65x), so those stay generic.
 _CLAMP_BC_MIN_COLS = 64
+# wave166: a NaN bound must make the whole element NaN (aten's tensor-bound
+# clamp), and the nd kernel's compare-based bit-select cannot express that
+# without an extra per-element test (8x slower, probe w166/8).  The bound is
+# the broadcast side, so scanning it on the host is cheap; anything up to this
+# many elements is scanned and a hit falls back to the generic pointwise path.
+_CLAMP_BC_NAN_SCAN = 1 << 20
 
 
 def _clamp_bc_try(A, mini, maxi, out=None):
@@ -1286,6 +1347,14 @@ def _clamp_bc_try(A, mini, maxi, out=None):
         return None
     for t in (lo, hi):
         if t is not None and t.dtype != A.dtype:
+            return None
+    for t in (lo, hi):
+        if (
+            t is not None
+            and t.dtype.is_floating_point
+            and t.numel() <= _CLAMP_BC_NAN_SCAN
+            and bool(torch.isnan(t).any())
+        ):
             return None
     out_shape = A.shape
     for t in (lo, hi):

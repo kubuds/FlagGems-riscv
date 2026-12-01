@@ -26,7 +26,10 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_max_func(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    # wave166: a NaN bound makes the whole aten clamp_max tensor NaN (it runs
+    # through maximum semantics), so the NaN-propagating form is the correct
+    # one here; the plain tl.minimum is fmin and dropped both NaN operands.
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 def clamp_max(A, max_value):

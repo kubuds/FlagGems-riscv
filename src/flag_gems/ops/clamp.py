@@ -21,23 +21,35 @@ from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
+# wave166 (spacemit): the backend's plain tl.maximum/tl.minimum lower to
+# fmax/fmin, so a NaN input was replaced by the bound instead of being kept.
+# Every aten clamp kernel keeps the NaN, so the family passes
+# propagate_nan=ALL.  The two scalar one-sided entries are the exception: aten
+# routes them through std::max/std::min, which also leave a NaN *bound* alone
+# (the comparison is false and the input survives), so they are an explicit
+# compare-select instead.
+
 
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
 @triton.jit
 def clamp_func_tensor(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min_tensor(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 def clamp_tensor(A, mini=None, maxi=None):
@@ -69,33 +81,49 @@ def clamp_tensor_(A, mini=None, maxi=None):
 )
 @triton.jit
 def clamp_func(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    # aten routes the scalar one-sided clamp through std::max: a NaN input
+    # survives, a NaN bound is ignored.  fmax already ignores the NaN bound;
+    # the select puts the input's NaN back (probe w166/7: 9-17% over the
+    # propagate_nan=ALL lowering, which is exact but slower here).
+    xf = x.to(tl.float32)
+    return tl.where(xf != xf, xf, tl.maximum(mini, xf))
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    xf = x.to(tl.float32)
+    return tl.where(xf != xf, xf, tl.minimum(maxi, xf))
+
+
+@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def clamp_min_func(x, mini):
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 def clamp_min(A, mini):
     logger.debug("GEMS CLAMP MIN")
     if mini is None:
         raise ValueError("Mini must not be None")
-    return clamp_func_min(A, mini)
+    return clamp_min_func(A, mini)
 
 
 def clamp_min_(A, mini):
     logger.debug("GEMS CLAMP_ MIN")
     if mini is None:
         raise ValueError("Mini must not be None")
-    return clamp_func_min(A, mini, out0=A)
+    return clamp_min_func(A, mini, out0=A)
 
 
 def clamp(A, mini=None, maxi=None):
