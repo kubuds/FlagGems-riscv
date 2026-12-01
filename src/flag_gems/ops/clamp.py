@@ -76,6 +76,31 @@ def clamp_tensor_(A, mini=None, maxi=None):
         return clamp_func_tensor(A, mini, maxi, out0=A)
 
 
+# wave169: aten::clamp_min.Tensor / clamp_max.Tensor (and the in-place
+# overloads) were never intercepted -- they ran pure aten on this backend.
+# Semantically they are clamp(x, min=tensor) / clamp(x, max=tensor), so they
+# share the tensor-bound implementation.
+
+def clamp_min_tensor(A, min_value):
+    logger.debug("GEMS CLAMP_MIN TENSOR")
+    return clamp_tensor(A, mini=min_value)
+
+
+def clamp_max_tensor(A, max_value):
+    logger.debug("GEMS CLAMP_MAX TENSOR")
+    return clamp_tensor(A, maxi=max_value)
+
+
+def clamp_min_tensor_(A, min_value):
+    logger.debug("GEMS CLAMP_MIN_ TENSOR")
+    return clamp_tensor_(A, mini=min_value)
+
+
+def clamp_max_tensor_(A, max_value):
+    logger.debug("GEMS CLAMP_MAX_ TENSOR")
+    return clamp_tensor_(A, maxi=max_value)
+
+
 @pointwise_dynamic(
     is_tensor=[True, False, False], promotion_methods=[(0, 1, 2, "DEFAULT")]
 )

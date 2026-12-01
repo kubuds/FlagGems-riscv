@@ -477,8 +477,17 @@ _FULL_CONFIG = (
     ("clamp_.Tensor", clamp_tensor_),
     ("clamp_max", clamp_max),
     ("clamp_max_", clamp_max_),
+    # wave169: the .Tensor overloads were never intercepted -- torch.clamp_max(x,
+    # tensor) and torch.clamp_min(x, tensor) ran pure aten (16.8M f16 41.9 ms
+    # against 6.4 for the same kernel through clamp(x, min=tensor)).  The same
+    # wrappers answer both overloads: bound may be a 0-dim tensor, a same-shape
+    # tensor or a broadcast one.
+    ("clamp_max.Tensor", clamp_max_tensor),
+    ("clamp_max_.Tensor", clamp_max_tensor_),
     ("clamp_min", clamp_min),
     ("clamp_min_", clamp_min_),
+    ("clamp_min.Tensor", clamp_min_tensor),
+    ("clamp_min_.Tensor", clamp_min_tensor_),
     ("clip", clip),
     ("clip_", clip_),
     ("col2im", col2im),

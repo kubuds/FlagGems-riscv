@@ -156,6 +156,26 @@ def _sct0(v) -> bool:
     )
 
 
+def _sct_float(v):
+    """A 0-dim tensor bound as an exact Python float, or None.
+
+    Torch's wrapped-number rule makes a 0-dim tensor value-equal to a scalar
+    bound, so the scalar clamp kernel applies (the broadcast nd fold keeps
+    1.5-2.2x more per-element work for the same answer).  Rounding the bound to
+    the tensor dtype -- what the tensor-bound path does -- cannot change the
+    stored result: the input words already sit on the dtype lattice and
+    rounding is monotone, so ``round(clamp(x, v)) == clamp(x, round(v))``.
+    int bounds past 2**24 lose bits in the f32 kernel argument and stay on the
+    generic path.
+    """
+    if not _sct0(v):
+        return None
+    if v.dtype.is_floating_point:
+        return float(v.item())
+    i = int(v.item())
+    return float(i) if abs(i) <= (1 << 24) else None
+
+
 def _sct_fast(A, B) -> bool:
     """A is a float tensor on the proven scalar path, B is a 0-dim tensor."""
     return (
@@ -839,9 +859,13 @@ def _clamp_route(A, mini, maxi, out=None):
         return None
     if _nan_scalar(mini) or _nan_scalar(maxi):
         return None
-    both_scalar = (mini is None or _scalar(mini)) and (maxi is None or _scalar(maxi))
-    if both_scalar:
-        return _clamp_fast(A, mini, maxi, out=out)
+    # wave169: a 0-dim tensor bound is a scalar bound (wrapped number).  The
+    # scalar kernel answers it 2-4x faster than the broadcast nd path and is
+    # bit-identical (see _sct_float).
+    smini = mini if _scalar(mini) else _sct_float(mini)
+    smaxi = maxi if _scalar(maxi) else _sct_float(maxi)
+    if (mini is None or smini is not None) and (maxi is None or smaxi is not None):
+        return _clamp_fast(A, smini, smaxi, out=out)
     if isinstance(mini, torch.Tensor) and _tensor_ok(A, mini):
         if maxi is None:
             return _clamp_t2_min_fast(A, mini, out=out)
@@ -874,10 +898,11 @@ def clamp_(A, mini=None, maxi=None):
 
 def clamp_max(A, max_value):
     if _fast_enabled() and _ok1c(A):
-        if _scalar(max_value):
+        mv = max_value if _scalar(max_value) else _sct_float(max_value)
+        if mv is not None:
             if _nan_scalar(max_value):
                 return _en.clamp_max(A, max_value)
-            return _clamp_fast(A, None, max_value)
+            return _clamp_fast(A, None, mv)
         if isinstance(max_value, torch.Tensor) and _tensor_ok(A, max_value):
             return _clamp_t2_max_fast(A, max_value)
         o = _clamp_bc_try(A, None, max_value)
@@ -888,10 +913,11 @@ def clamp_max(A, max_value):
 
 def clamp_max_(A, max_value):
     if _fast_enabled() and _ok1c(A):
-        if _scalar(max_value):
+        mv = max_value if _scalar(max_value) else _sct_float(max_value)
+        if mv is not None:
             if _nan_scalar(max_value):
                 return _en.clamp_max_(A, max_value)
-            _clamp_fast(A, None, max_value, out=A)
+            _clamp_fast(A, None, mv, out=A)
             return A
         if isinstance(max_value, torch.Tensor) and _tensor_ok(A, max_value):
             _clamp_t2_max_fast(A, max_value, out=A)
@@ -904,10 +930,11 @@ def clamp_max_(A, max_value):
 
 def clamp_min(A, min_value):
     if _fast_enabled() and _ok1c(A):
-        if _scalar(min_value):
+        mv = min_value if _scalar(min_value) else _sct_float(min_value)
+        if mv is not None:
             if _nan_scalar(min_value):
                 return _c_clamp_min(A, min_value)
-            return _clamp_fast(A, min_value, None)
+            return _clamp_fast(A, mv, None)
         if isinstance(min_value, torch.Tensor) and _tensor_ok(A, min_value):
             return _clamp_t2_min_fast(A, min_value)
         o = _clamp_bc_try(A, min_value, None)
@@ -918,10 +945,11 @@ def clamp_min(A, min_value):
 
 def clamp_min_(A, min_value):
     if _fast_enabled() and _ok1c(A):
-        if _scalar(min_value):
+        mv = min_value if _scalar(min_value) else _sct_float(min_value)
+        if mv is not None:
             if _nan_scalar(min_value):
                 return _c_clamp_min_(A, min_value)
-            _clamp_fast(A, min_value, None, out=A)
+            _clamp_fast(A, mv, None, out=A)
             return A
         if isinstance(min_value, torch.Tensor) and _tensor_ok(A, min_value):
             _clamp_t2_min_fast(A, min_value, out=A)
@@ -949,6 +977,31 @@ def clamp_tensor_(A, mini=None, maxi=None):
         if o is not None:
             return A
     return _en.clamp_tensor_(A, mini=mini, maxi=maxi)
+
+
+# --- clamp_min/max .Tensor overloads (wave169) -------------------------------
+
+
+def clamp_min_tensor(A, min_value):
+    """aten::clamp_min.Tensor.  Same routes as clamp(x, min=tensor); the
+    Scalar generic entry rejects a tensor bound, so the fallback is the
+    tensor-bound generic (pristine aten cost, correct)."""
+    return clamp_tensor(A, mini=min_value)
+
+
+def clamp_max_tensor(A, max_value):
+    """aten::clamp_max.Tensor."""
+    return clamp_tensor(A, maxi=max_value)
+
+
+def clamp_min_tensor_(A, min_value):
+    """aten::clamp_min_.Tensor."""
+    return clamp_tensor_(A, mini=min_value)
+
+
+def clamp_max_tensor_(A, max_value):
+    """aten::clamp_max_.Tensor."""
+    return clamp_tensor_(A, maxi=max_value)
 
 
 # --- where_self --------------------------------------------------------------

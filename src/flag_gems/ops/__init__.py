@@ -308,6 +308,10 @@ from flag_gems.ops.clamp import (
     clamp_min_,
     clamp_tensor,
     clamp_tensor_,
+    clamp_min_tensor,
+    clamp_max_tensor,
+    clamp_min_tensor_,
+    clamp_max_tensor_,
 )
 from flag_gems.ops.clamp_max import clamp_max, clamp_max_  # noqa: F401
 from flag_gems.ops.clip import clip, clip_
@@ -1306,6 +1310,10 @@ __all__ = [
     "clamp_min_",
     "clamp_tensor",
     "clamp_tensor_",
+    "clamp_min_tensor",
+    "clamp_max_tensor",
+    "clamp_min_tensor_",
+    "clamp_max_tensor_",
     "clip",
     "clip_",
     "col2im",
