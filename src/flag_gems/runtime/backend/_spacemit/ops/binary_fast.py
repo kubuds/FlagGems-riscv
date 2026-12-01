@@ -319,6 +319,34 @@ def _nan_keep(x, y):
     return tl.where(x != x, x, y)
 
 
+# wave167: an f16 compare can stay in f16.  f16 -> f32 is exact, so every
+# comparison sees the same pair of real numbers and clamp/max/min return one of
+# the input words -- no rounding happens on this path.  Dropping the converts
+# is worth 1.5-1.7x on f16 (16.8M public entry vs the wave166 kernel: clamp_t3
+# 10.6 -> 6.2 ms, maximum 8.1 -> 5.3, minimum 8.2 -> 5.3, clamp_min 7.4 ->
+# 4.9, probe w167/4).  bf16 does *not* profit (native compares are lowered
+# through a different path: 0.91x on maximum, 1.00x on clamp_t3) and f32 is
+# unchanged, so NAT is set only for float16.  The f16 native form is bitwise
+# identical to the wave166 f32 form on a 4M NaN/inf/-0 battery (probe w167/3).
+@triton.jit
+def _nan_max(x, y):
+    r = tl.where(x != x, x, tl.where(y != y, y, tl.maximum(x, y)))
+    return tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
+
+
+@triton.jit
+def _nan_min(x, y):
+    r = tl.where(x != x, x, tl.where(y != y, y, tl.minimum(x, y)))
+    return tl.where(x == y, y, r)
+
+
+@triton.jit
+def _clamp3(x, lo, hi):
+    """min(max(x, lo), hi) with aten's NaN rules for tensor bounds."""
+    t = tl.where(x != x, x, tl.where(lo != lo, lo, tl.maximum(lo, x)))
+    return tl.where(t != t, t, tl.where(hi != hi, hi, tl.minimum(hi, t)))
+
+
 @triton.jit
 def _clamp_kernel(x_ptr, o_ptr, lo, hi, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -377,62 +405,94 @@ def _clamp_min_kernel_m(x_ptr, o_ptr, lo, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _clamp_t3_kernel(x_ptr, lo_ptr, hi_ptr, o_ptr, BLOCK: tl.constexpr):
+def _clamp_t3_kernel(x_ptr, lo_ptr, hi_ptr, o_ptr, BLOCK: tl.constexpr,
+                     NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
     lo = tl.load(lo_ptr + offs)
     hi = tl.load(hi_ptr + offs)
-    y = _pmin(hi, _pmax(lo, x.to(tl.float32)))
-    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
+    if NAT:
+        tl.store(o_ptr + offs, _clamp3(x, lo, hi))
+    else:
+        y = tl.minimum(tl.maximum(lo.to(tl.float32), x.to(tl.float32),
+                                  propagate_nan=tl.PropagateNan.ALL),
+                       hi.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+        tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
 @triton.jit
-def _clamp_t3_kernel_m(x_ptr, lo_ptr, hi_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _clamp_t3_kernel_m(x_ptr, lo_ptr, hi_ptr, o_ptr, n, BLOCK: tl.constexpr,
+                       NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
     lo = tl.load(lo_ptr + offs, mask=m)
     hi = tl.load(hi_ptr + offs, mask=m)
-    y = _pmin(hi, _pmax(lo, x.to(tl.float32)))
-    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
+    if NAT:
+        tl.store(o_ptr + offs, _clamp3(x, lo, hi), mask=m)
+    else:
+        y = tl.minimum(tl.maximum(lo.to(tl.float32), x.to(tl.float32),
+                                  propagate_nan=tl.PropagateNan.ALL),
+                       hi.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+        tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
 @triton.jit
-def _clamp_t2_min_kernel(x_ptr, lo_ptr, o_ptr, BLOCK: tl.constexpr):
+def _clamp_t2_min_kernel(x_ptr, lo_ptr, o_ptr, BLOCK: tl.constexpr,
+                         NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
     lo = tl.load(lo_ptr + offs)
-    y = _pmax(lo, x.to(tl.float32))
-    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
+    if NAT:
+        y = tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL)
+        tl.store(o_ptr + offs, y)
+    else:
+        y = _pmax(lo, x.to(tl.float32))
+        tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
 @triton.jit
-def _clamp_t2_min_kernel_m(x_ptr, lo_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _clamp_t2_min_kernel_m(x_ptr, lo_ptr, o_ptr, n, BLOCK: tl.constexpr,
+                           NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
     lo = tl.load(lo_ptr + offs, mask=m)
-    y = _pmax(lo, x.to(tl.float32))
-    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
+    if NAT:
+        y = tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL)
+        tl.store(o_ptr + offs, y, mask=m)
+    else:
+        y = _pmax(lo, x.to(tl.float32))
+        tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
 @triton.jit
-def _clamp_t2_max_kernel(x_ptr, hi_ptr, o_ptr, BLOCK: tl.constexpr):
+def _clamp_t2_max_kernel(x_ptr, hi_ptr, o_ptr, BLOCK: tl.constexpr,
+                         NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
     hi = tl.load(hi_ptr + offs)
-    y = _pmin(hi, x.to(tl.float32))
-    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
+    if NAT:
+        y = tl.minimum(hi, x, propagate_nan=tl.PropagateNan.ALL)
+        tl.store(o_ptr + offs, y)
+    else:
+        y = _pmin(hi, x.to(tl.float32))
+        tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty))
 
 
 @triton.jit
-def _clamp_t2_max_kernel_m(x_ptr, hi_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _clamp_t2_max_kernel_m(x_ptr, hi_ptr, o_ptr, n, BLOCK: tl.constexpr,
+                           NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     x = tl.load(x_ptr + offs, mask=m)
     hi = tl.load(hi_ptr + offs, mask=m)
-    y = _pmin(hi, x.to(tl.float32))
-    tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
+    if NAT:
+        y = tl.minimum(hi, x, propagate_nan=tl.PropagateNan.ALL)
+        tl.store(o_ptr + offs, y, mask=m)
+    else:
+        y = _pmin(hi, x.to(tl.float32))
+        tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
 @triton.jit
@@ -454,14 +514,14 @@ def _where_kernel_m(c_ptr, x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     tl.store(o_ptr + offs, tl.where(c, a, b), mask=m)
 
 
-def _launch2(kern, kern_m, A, B, out, nest=False, blk=None):
+def _launch2(kern, kern_m, A, B, out, nest=False, blk=None, **ck):
     blk = _BLOCK if blk is None else blk
     n = out.numel()
     grid = (triton.cdiv(n, blk),)
     if n % blk == 0:
-        call = lambda: kern[grid](A, B, out, BLOCK=blk)
+        call = lambda: kern[grid](A, B, out, BLOCK=blk, **ck)
     else:
-        call = lambda: kern_m[grid](A, B, out, n, BLOCK=blk)
+        call = lambda: kern_m[grid](A, B, out, n, BLOCK=blk, **ck)
     if nest:
         with nested_dispatch(n):
             call()
@@ -710,36 +770,56 @@ def _tensor_ok(A, t) -> bool:
     )
 
 
+def _nat16(t) -> bool:
+    """wave167: f16 compare stays in f16 -- exact (f16->f32 is lossless) and
+    1.5-1.7x faster; bf16 native compares are slower, f32 unchanged."""
+    return t.dtype == torch.float16
+
+
+# native f16 wins at 16384 (probe w167/1: t3 6.60 at 16384 / 6.98 at 8192).
+# bf16/f32 must keep 8192: their kernels carry three f32 vectors, and 16384
+# doubles the register footprint (bf16 t3 at 16384 measured 34 ms vs 10.5 at
+# 8192, probe w167/3).
+_NAT_BLOCK = 1 << 14
+
+
+def _blk_for(A):
+    return _NAT_BLOCK if A.dtype == torch.float16 else _BLOCK
+
+
 def _clamp_t3_fast(A, lo, hi, out=None):
     o = out if out is not None else torch.empty_like(A)
-    n = A.numel()
-    grid = (triton.cdiv(n, _BLOCK),)
-    if n % _BLOCK == 0:
-        _clamp_t3_kernel[grid](A, lo, hi, o, BLOCK=_BLOCK)
+    blk = _blk_for(A)
+    n = o.numel()
+    grid = (triton.cdiv(n, blk),)
+    if n % blk == 0:
+        _clamp_t3_kernel[grid](A, lo, hi, o, BLOCK=blk, NAT=_nat16(A))
     else:
-        _clamp_t3_kernel_m[grid](A, lo, hi, o, n, BLOCK=_BLOCK)
+        _clamp_t3_kernel_m[grid](A, lo, hi, o, n, BLOCK=blk, NAT=_nat16(A))
     return o
 
 
 def _clamp_t2_min_fast(A, lo, out=None):
     o = out if out is not None else torch.empty_like(A)
-    n = A.numel()
-    grid = (triton.cdiv(n, _BLOCK),)
-    if n % _BLOCK == 0:
-        _clamp_t2_min_kernel[grid](A, lo, o, BLOCK=_BLOCK)
+    blk = _blk_for(A)
+    n = o.numel()
+    grid = (triton.cdiv(n, blk),)
+    if n % blk == 0:
+        _clamp_t2_min_kernel[grid](A, lo, o, BLOCK=blk, NAT=_nat16(A))
     else:
-        _clamp_t2_min_kernel_m[grid](A, lo, o, n, BLOCK=_BLOCK)
+        _clamp_t2_min_kernel_m[grid](A, lo, o, n, BLOCK=blk, NAT=_nat16(A))
     return o
 
 
 def _clamp_t2_max_fast(A, hi, out=None):
     o = out if out is not None else torch.empty_like(A)
-    n = A.numel()
-    grid = (triton.cdiv(n, _BLOCK),)
-    if n % _BLOCK == 0:
-        _clamp_t2_max_kernel[grid](A, hi, o, BLOCK=_BLOCK)
+    blk = _blk_for(A)
+    n = o.numel()
+    grid = (triton.cdiv(n, blk),)
+    if n % blk == 0:
+        _clamp_t2_max_kernel[grid](A, hi, o, BLOCK=blk, NAT=_nat16(A))
     else:
-        _clamp_t2_max_kernel_m[grid](A, hi, o, n, BLOCK=_BLOCK)
+        _clamp_t2_max_kernel_m[grid](A, hi, o, n, BLOCK=blk, NAT=_nat16(A))
     return o
 
 
@@ -1708,45 +1788,53 @@ def ne(A, B):
 
 
 @triton.jit
-def _maximum_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
+def _maximum_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr,
+                    NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(x_ptr + offs).to(tl.float32)
-    y = tl.load(y_ptr + offs).to(tl.float32)
-    r = tl.where(x != x, x, tl.where(y != y, y, tl.maximum(x, y)))
-    r = tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
-    tl.store(o_ptr + offs, r)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    if NAT:
+        tl.store(o_ptr + offs, _nan_max(x, y))
+    else:
+        tl.store(o_ptr + offs, _nan_max(x.to(tl.float32), y.to(tl.float32)))
 
 
 @triton.jit
-def _maximum_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _maximum_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr,
+                      NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
-    x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
-    y = tl.load(y_ptr + offs, mask=m).to(tl.float32)
-    r = tl.where(x != x, x, tl.where(y != y, y, tl.maximum(x, y)))
-    r = tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
-    tl.store(o_ptr + offs, r, mask=m)
+    x = tl.load(x_ptr + offs, mask=m)
+    y = tl.load(y_ptr + offs, mask=m)
+    if NAT:
+        tl.store(o_ptr + offs, _nan_max(x, y), mask=m)
+    else:
+        tl.store(o_ptr + offs, _nan_max(x.to(tl.float32), y.to(tl.float32)), mask=m)
 
 
 @triton.jit
-def _minimum_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr):
+def _minimum_kernel(x_ptr, y_ptr, o_ptr, BLOCK: tl.constexpr,
+                    NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(x_ptr + offs).to(tl.float32)
-    y = tl.load(y_ptr + offs).to(tl.float32)
-    r = tl.where(x != x, x, tl.where(y != y, y, tl.minimum(x, y)))
-    r = tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
-    tl.store(o_ptr + offs, r)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    if NAT:
+        tl.store(o_ptr + offs, _nan_min(x, y))
+    else:
+        tl.store(o_ptr + offs, _nan_min(x.to(tl.float32), y.to(tl.float32)))
 
 
 @triton.jit
-def _minimum_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _minimum_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr,
+                      NAT: tl.constexpr = False):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
-    x = tl.load(x_ptr + offs, mask=m).to(tl.float32)
-    y = tl.load(y_ptr + offs, mask=m).to(tl.float32)
-    r = tl.where(x != x, x, tl.where(y != y, y, tl.minimum(x, y)))
-    r = tl.where(x == y, y, r)  # ties take b (probe w161/10: n>=256 vectorised)
-    tl.store(o_ptr + offs, r, mask=m)
+    x = tl.load(x_ptr + offs, mask=m)
+    y = tl.load(y_ptr + offs, mask=m)
+    if NAT:
+        tl.store(o_ptr + offs, _nan_min(x, y), mask=m)
+    else:
+        tl.store(o_ptr + offs, _nan_min(x.to(tl.float32), y.to(tl.float32)), mask=m)
 
 
 # wave3 (campaign 1014night): max/min narrow-in -- eq-form tie select + BLOCK 16384
@@ -1762,7 +1850,7 @@ def maximum(A, B):
     if _fast_enabled() and _ok2(A, B, dtypes=_FLT3, min_n=_MM_MIN_N):
         return _launch2(
             _maximum_kernel, _maximum_kernel_m, A, B, torch.empty_like(A),
-            blk=_MM_BLOCK,
+            blk=_MM_BLOCK, NAT=_nat16(A),
         )
     if _fast_enabled():
         o = _mm_bc_try(A, B, 0)
@@ -1775,7 +1863,7 @@ def minimum(A, B):
     if _fast_enabled() and _ok2(A, B, dtypes=_FLT3, min_n=_MM_MIN_N):
         return _launch2(
             _minimum_kernel, _minimum_kernel_m, A, B, torch.empty_like(A),
-            blk=_MM_BLOCK,
+            blk=_MM_BLOCK, NAT=_nat16(A),
         )
     if _fast_enabled():
         o = _mm_bc_try(A, B, 1)
