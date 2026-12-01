@@ -101,6 +101,43 @@ def clamp_max_tensor_(A, max_value):
     return clamp_tensor_(A, maxi=max_value)
 
 
+# wave170: the out= overloads (clamp.out / clamp.Tensor_out / clamp_min.out /
+# clamp_min.Tensor_out / clamp_max.out / clamp_max.Tensor_out) were never
+# registered -- on this backend every torch.clamp*(..., out=...) call ran pure
+# aten.  The generic implementations below write straight through the pointwise
+# kernel; the spacemit backend overrides them with the direct-launch fast path.
+
+def clamp_tensor_out(A, mini=None, maxi=None, *, out=None):
+    logger.debug("GEMS CLAMP TENSOR OUT")
+    if out is None:
+        return clamp_tensor(A, mini, maxi)
+    if mini is None and maxi is None:
+        raise ValueError("At least one of mini or maxi must not be None")
+    elif mini is None:
+        clamp_func_max_tensor(A, maxi, out0=out)
+    elif maxi is None:
+        clamp_func_min_tensor(A, mini, out0=out)
+    else:
+        clamp_func_tensor(A, mini, maxi, out0=out)
+    return out
+
+
+def clamp_min_tensor_out(A, min_value, *, out=None):
+    logger.debug("GEMS CLAMP_MIN TENSOR OUT")
+    if out is None:
+        return clamp_min_tensor(A, min_value)
+    clamp_func_min_tensor(A, min_value, out0=out)
+    return out
+
+
+def clamp_max_tensor_out(A, max_value, *, out=None):
+    logger.debug("GEMS CLAMP_MAX TENSOR OUT")
+    if out is None:
+        return clamp_max_tensor(A, max_value)
+    clamp_func_max_tensor(A, max_value, out0=out)
+    return out
+
+
 @pointwise_dynamic(
     is_tensor=[True, False, False], promotion_methods=[(0, 1, 2, "DEFAULT")]
 )
@@ -173,3 +210,26 @@ def clamp_(A, mini=None, maxi=None):
         return clamp_func_min(A, mini, out0=A)
     else:
         return clamp_func(A, mini, maxi, out0=A)
+
+
+def clamp_out(A, mini=None, maxi=None, *, out=None):
+    logger.debug("GEMS CLAMP OUT")
+    if out is None:
+        return clamp(A, mini, maxi)
+    if mini is None and maxi is None:
+        raise ValueError("At least one of mini or maxi must not be None")
+    elif mini is None:
+        clamp_func_max(A, maxi, out0=out)
+    elif maxi is None:
+        clamp_func_min(A, mini, out0=out)
+    else:
+        clamp_func(A, mini, maxi, out0=out)
+    return out
+
+
+def clamp_min_out(A, min_value, *, out=None):
+    logger.debug("GEMS CLAMP_MIN OUT")
+    if out is None:
+        return clamp_min(A, min_value)
+    clamp_min_func(A, min_value, out0=out)
+    return out

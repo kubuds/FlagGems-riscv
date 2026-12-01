@@ -306,14 +306,19 @@ from flag_gems.ops.clamp import (
     clamp_,
     clamp_min,
     clamp_min_,
+    clamp_out,
     clamp_tensor,
     clamp_tensor_,
+    clamp_tensor_out,
     clamp_min_tensor,
     clamp_max_tensor,
     clamp_min_tensor_,
     clamp_max_tensor_,
+    clamp_min_out,
+    clamp_min_tensor_out,
+    clamp_max_tensor_out,
 )
-from flag_gems.ops.clamp_max import clamp_max, clamp_max_  # noqa: F401
+from flag_gems.ops.clamp_max import clamp_max, clamp_max_, clamp_max_out  # noqa: F401
 from flag_gems.ops.clip import clip, clip_
 from flag_gems.ops.col2im import col2im
 from flag_gems.ops.column_stack import column_stack, column_stack_out
@@ -1306,14 +1311,20 @@ __all__ = [
     "clamp_",
     "clamp_max",
     "clamp_max_",
+    "clamp_max_out",
     "clamp_min",
     "clamp_min_",
+    "clamp_min_out",
+    "clamp_out",
     "clamp_tensor",
     "clamp_tensor_",
+    "clamp_tensor_out",
     "clamp_min_tensor",
     "clamp_max_tensor",
     "clamp_min_tensor_",
     "clamp_max_tensor_",
+    "clamp_min_tensor_out",
+    "clamp_max_tensor_out",
     "clip",
     "clip_",
     "col2im",

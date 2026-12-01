@@ -488,6 +488,16 @@ _FULL_CONFIG = (
     ("clamp_min_", clamp_min_),
     ("clamp_min.Tensor", clamp_min_tensor),
     ("clamp_min_.Tensor", clamp_min_tensor_),
+    # wave170: the out= overloads were never intercepted either -- torch.clamp,
+    # torch.clamp_min and torch.clamp_max with out= ran pure aten (16.8M f16
+    # clamp(x, b, b, out=) 92-130 ms against 12.3 for the same call without
+    # out=).  Six entries: scalar and tensor bounds, plain and out=.
+    ("clamp.out", clamp_out),
+    ("clamp.Tensor_out", clamp_tensor_out),
+    ("clamp_min.out", clamp_min_out),
+    ("clamp_min.Tensor_out", clamp_min_tensor_out),
+    ("clamp_max.out", clamp_max_out),
+    ("clamp_max.Tensor_out", clamp_max_tensor_out),
     ("clip", clip),
     ("clip_", clip_),
     ("col2im", col2im),

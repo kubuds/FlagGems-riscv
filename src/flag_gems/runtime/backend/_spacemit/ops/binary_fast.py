@@ -64,7 +64,15 @@ import triton.language as tl
 from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as _en
 from flag_gems.runtime.backend._spacemit.ops import where as _vw
 from flag_gems.runtime.backend._spacemit.ops._dispatch import nested_dispatch
-from flag_gems.ops.clamp import clamp_min as _c_clamp_min, clamp_min_ as _c_clamp_min_
+from flag_gems.ops.clamp import (
+    clamp as _c_clamp,
+    clamp_tensor as _c_clamp_tensor,
+    clamp_min as _c_clamp_min,
+    clamp_min_ as _c_clamp_min_,
+    clamp_min_tensor as _c_clamp_min_tensor,
+    clamp_max_tensor as _c_clamp_max_tensor,
+)
+from flag_gems.ops.clamp_max import clamp_max as _c_clamp_max
 
 _BLOCK = 8192
 _MIN_N = 1 << 16
@@ -1002,6 +1010,128 @@ def clamp_min_tensor_(A, min_value):
 def clamp_max_tensor_(A, max_value):
     """aten::clamp_max_.Tensor."""
     return clamp_tensor_(A, maxi=max_value)
+
+
+# --- clamp family out= overloads (wave170) -----------------------------------
+#
+# torch.clamp / clamp_min / clamp_max with out= were never registered either:
+# every aten::clamp.out / clamp.Tensor_out / clamp_min.out /
+# clamp_min.Tensor_out / clamp_max.out / clamp_max.Tensor_out call ran pure
+# aten.  probe w170/1 at 16.8M: f16 clamp(x, b, b, out=) 92-130 ms against
+# 12.3 for the same call without out=; f16 clamp_min(tensor, out=) 44.9 vs 5.2;
+# bf16 clamp(x, b, b, out=) 53.7 vs 16.9.  The fast route is the same
+# _clamp_route that answers the non-out entries; only same-shape contiguous
+# out buffers can take it (the direct-launch kernels store linearly).
+# Everything else computes through the generic op and lands in out with aten's
+# out= rules (_land_out).
+
+_OUT_DTYPE_NAMES = {
+    torch.float64: "Double",
+    torch.float32: "Float",
+    torch.float16: "Half",
+    torch.bfloat16: "BFloat16",
+    torch.int64: "Long",
+    torch.int32: "Int",
+    torch.int16: "Short",
+    torch.int8: "Char",
+    torch.uint8: "Byte",
+    torch.bool: "Bool",
+}
+
+
+def _out_ok(A, out) -> bool:
+    return (
+        isinstance(out, torch.Tensor)
+        and out.dtype == A.dtype
+        and out.shape == A.shape
+        and out.is_contiguous()
+    )
+
+
+def _land_out(res, out, expect):
+    """aten's out= contract: out must carry the SELF dtype (clamp never
+    promotes through out= -- a mixed-dtype tensor bound is promoted for the
+    compute and rounded back on store, probe w170/10), a shape mismatch
+    resizes out in place (aten does the same behind a deprecation warning),
+    then the values land via copy_ so strided buffers are handled too."""
+    if out is None:
+        return res
+    if out.dtype != expect:
+        raise RuntimeError(
+            "Found dtype %s but expected %s"
+            % (
+                _OUT_DTYPE_NAMES.get(out.dtype, str(out.dtype)),
+                _OUT_DTYPE_NAMES.get(expect, str(expect)),
+            )
+        )
+    if res.dtype != out.dtype:
+        res = res.to(out.dtype)
+    if out.shape != res.shape:
+        out.resize_(res.shape)
+    out.copy_(res)
+    return out
+
+
+def clamp_out(A, mini=None, maxi=None, *, out=None):
+    if out is not None and _fast_enabled() and _ok1c(A) and _out_ok(A, out):
+        o = _clamp_route(A, mini, maxi, out=out)
+        if o is not None:
+            return out
+    return _land_out(_c_clamp(A, mini, maxi), out, A.dtype)
+
+
+def clamp_tensor_out(A, mini=None, maxi=None, *, out=None):
+    if out is not None and _fast_enabled() and _ok1c(A) and _out_ok(A, out):
+        o = _clamp_route(A, mini, maxi, out=out)
+        if o is not None:
+            return out
+    return _land_out(_c_clamp_tensor(A, mini, maxi), out, A.dtype)
+
+
+def clamp_min_out(A, min_value, *, out=None):
+    if out is not None and _fast_enabled() and _ok1c(A) and _out_ok(A, out):
+        mv = min_value if _scalar(min_value) else _sct_float(min_value)
+        if mv is not None and not _nan_scalar(min_value):
+            _clamp_fast(A, mv, None, out=out)
+            return out
+        if isinstance(min_value, torch.Tensor) and _tensor_ok(A, min_value):
+            _clamp_t2_min_fast(A, min_value, out=out)
+            return out
+        o = _clamp_bc_try(A, min_value, None, out=out)
+        if o is not None:
+            return out
+    return _land_out(_c_clamp_min(A, min_value), out, A.dtype)
+
+
+def clamp_max_out(A, max_value, *, out=None):
+    if out is not None and _fast_enabled() and _ok1c(A) and _out_ok(A, out):
+        mv = max_value if _scalar(max_value) else _sct_float(max_value)
+        if mv is not None and not _nan_scalar(max_value):
+            _clamp_fast(A, None, mv, out=out)
+            return out
+        if isinstance(max_value, torch.Tensor) and _tensor_ok(A, max_value):
+            _clamp_t2_max_fast(A, max_value, out=out)
+            return out
+        o = _clamp_bc_try(A, None, max_value, out=out)
+        if o is not None:
+            return out
+    return _land_out(_c_clamp_max(A, max_value), out, A.dtype)
+
+
+def clamp_min_tensor_out(A, min_value, *, out=None):
+    if out is not None and _fast_enabled() and _ok1c(A) and _out_ok(A, out):
+        o = _clamp_route(A, min_value, None, out=out)
+        if o is not None:
+            return out
+    return _land_out(_c_clamp_min_tensor(A, min_value), out, A.dtype)
+
+
+def clamp_max_tensor_out(A, max_value, *, out=None):
+    if out is not None and _fast_enabled() and _ok1c(A) and _out_ok(A, out):
+        o = _clamp_route(A, None, max_value, out=out)
+        if o is not None:
+            return out
+    return _land_out(_c_clamp_max_tensor(A, max_value), out, A.dtype)
 
 
 # --- where_self --------------------------------------------------------------

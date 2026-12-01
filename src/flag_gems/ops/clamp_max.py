@@ -40,3 +40,11 @@ def clamp_max(A, max_value):
 def clamp_max_(A, max_value):
     logger.debug("GEMS CLAMP_MAX_")
     return clamp_max_func(A, max_value, out0=A)
+
+
+def clamp_max_out(A, max_value, *, out=None):
+    logger.debug("GEMS CLAMP_MAX OUT")
+    if out is None:
+        return clamp_max(A, max_value)
+    clamp_max_func(A, max_value, out0=out)
+    return out
