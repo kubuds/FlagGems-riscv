@@ -12,55 +12,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""torch.clip is torch.clamp's alias.
+
+aten::clip and aten::clamp are bit-identical on every bound form: 42 cases in
+probe w171/2 (f32/f16/bf16; scalar, 0-dim tensor, same-shape tensor, broadcast
+tensor, NaN/+-inf/-0 payloads, out=, in-place, int32) produced zero differing
+bits.  This module used to carry its own copy of the pre-wave166 pointwise
+kernels, which still replaced a NaN input with the bound, so it now delegates
+to the clamp implementations instead of keeping a second, staler copy.
+"""
+
 import logging
 
-import triton
-import triton.language as tl
+import torch
 
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.ops.clamp import clamp as _clamp
+from flag_gems.ops.clamp import clamp_ as _clamp_
+from flag_gems.ops.clamp import clamp_tensor as _clamp_tensor
+from flag_gems.ops.clamp import clamp_tensor_ as _clamp_tensor_
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(
-    is_tensor=[True, False, False], promotion_methods=[(0, 1, 2, "DEFAULT")]
-)
-@triton.jit
-def clip_func(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def clip_func_min(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def clip_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+def _tensor_bound(*bounds):
+    return any(isinstance(b, torch.Tensor) for b in bounds)
 
 
 def clip(A, mini=None, maxi=None):
     logger.debug("GEMS CLIP")
-    if mini is None and maxi is None:
-        raise ValueError("At least one of mini or maxi must not be None")
-    elif mini is None:
-        return clip_func_max(A, maxi)
-    elif maxi is None:
-        return clip_func_min(A, mini)
-    else:
-        return clip_func(A, mini, maxi)
+    if _tensor_bound(mini, maxi):
+        return _clamp_tensor(A, mini=mini, maxi=maxi)
+    return _clamp(A, mini=mini, maxi=maxi)
 
 
 def clip_(A, mini=None, maxi=None):
     logger.debug("GEMS CLIP_")
-    if mini is None and maxi is None:
-        raise ValueError("At least one of mini or maxi must not be None")
-    elif mini is None:
-        return clip_func_max(A, maxi, out0=A)
-    elif maxi is None:
-        return clip_func_min(A, mini, out0=A)
-    else:
-        return clip_func(A, mini, maxi, out0=A)
+    if _tensor_bound(mini, maxi):
+        return _clamp_tensor_(A, mini=mini, maxi=maxi)
+    return _clamp_(A, mini=mini, maxi=maxi)

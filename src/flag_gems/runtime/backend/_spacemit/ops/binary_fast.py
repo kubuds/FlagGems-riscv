@@ -1134,6 +1134,28 @@ def clamp_max_tensor_out(A, max_value, *, out=None):
     return _land_out(_c_clamp_max_tensor(A, max_value), out, A.dtype)
 
 
+# --- clip family (wave171) ---------------------------------------------------
+# torch.clip is torch.clamp's alias and aten's clip/clamp are bit-identical
+# (probe w171/2, 42 cases, zero differing bits).  The generic ops/clip entry
+# answered the Scalar overload with its own pre-wave166 kernels: 16.8M
+# two-sided clip ran 32-34 ms against 6.6-7.4 through clamp, and a NaN bound
+# replaced every element instead of NaN-ing the tensor.  Point the Scalar
+# overload at the clamp wrappers so it shares the direct kernels, NaN contract
+# and gates.  The Tensor overload needs no registration: aten's composite
+# clip.Tensor / clip_.Tensor decompose into aten::clamp.Tensor, which is already
+# on the fast path (probe w171/1: f16 6.6 ms against 85.7 pure aten).
+def clip(A, mini=None, maxi=None):
+    if isinstance(mini, torch.Tensor) or isinstance(maxi, torch.Tensor):
+        return clamp_tensor(A, mini, maxi)
+    return clamp(A, mini, maxi)
+
+
+def clip_(A, mini=None, maxi=None):
+    if isinstance(mini, torch.Tensor) or isinstance(maxi, torch.Tensor):
+        return clamp_tensor_(A, mini, maxi)
+    return clamp_(A, mini, maxi)
+
+
 # --- where_self --------------------------------------------------------------
 
 # wave155: torch.bool maps to an i1 pointer in triton and the spine CPU
