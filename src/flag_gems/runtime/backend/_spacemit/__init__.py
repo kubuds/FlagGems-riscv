@@ -45,6 +45,20 @@ if importlib.util.find_spec("triton.backends.spine_triton") is not None:
 
     triton.runtime.driver.set_active(CPUDriver())  # noqa: E402
 
+    # wave173: the TCM pool (8 x 384 KB) is shared by every process on the
+    # card and each compiled kernel is bound to one tcm_id, so a process that
+    # died without unwinding leaves a block acquired forever and every later
+    # kernel compiled for that id aborts with `spineTcmAcquire failed`.  The
+    # guard reaps dead-owner blocks now and every 30 s, and releases our own
+    # blocks at exit; it fails open and is disabled by
+    # FLAGGEMS_SPACEMIT_TCM_GUARD=0.
+    try:
+        from . import tcm_guard
+
+        tcm_guard.install()
+    except Exception:  # noqa: BLE001 - never break backend import
+        pass
+
 
 vendor_info = VendorDescriptor(
     vendor_name="spacemit",
