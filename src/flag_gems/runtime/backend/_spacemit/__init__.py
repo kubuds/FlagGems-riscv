@@ -13,9 +13,23 @@
 # limitations under the License.
 
 import importlib.util
+import os
 from typing import Any
 
+import torch
+
 from backend_utils import VendorDescriptor  # noqa: E402
+
+# wave172: the spine-torch build on this board carries a oneDNN convolution
+# path that never returns for batch >= 2 (2x3x8x8 did not finish in 40 s, with
+# 16 threads or 1) and is pathologically slow even at batch 1 (a 1x64x32x32
+# f32 conv did not finish in 100 s).  The im2col+gemm fallback is numerically
+# correct (identical to the batch-1 slices, 4e-6 against the gems kernel) and
+# finishes the same conv in tens of ms, so the backend turns oneDNN off unless
+# FLAGGEMS_SPACEMIT_MKLDNN=1 asks to keep it.
+_mkldnn = getattr(torch.backends, "mkldnn", None)
+if _mkldnn is not None and os.environ.get("FLAGGEMS_SPACEMIT_MKLDNN", "0") != "1":
+    _mkldnn.enabled = False
 
 if importlib.util.find_spec("triton.backends.spine_triton") is not None:
     from .utils.config_pre_hook import setup_triton_config
