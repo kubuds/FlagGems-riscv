@@ -1247,6 +1247,34 @@ def _expand_nr(rows):
     return max(1, min(64, triton.cdiv(rows, 256)))
 
 
+# wave174: the expansion kernel spends most of its time on the two per-row
+# masks and the row clamp, not on the byte stores.  With the column block
+# equal to the row width and the row count divisible by R, all of that is
+# unnecessary and the plane write gets 1.5-2.1x faster (probe w174/5:
+# 16384x32 0.469 -> 0.311 ms, 65536x16 1.545 -> 0.732, 8192x64 f16
+# 0.318 -> 0.257).  End to end the narrow-row where drops to 0.73/1.77/0.56 ms
+# against 1.16/2.30/0.84.
+_EXPAND_ROWS = (1024, 512, 256, 128, 64, 32, 16, 8)
+
+
+def _expand_plan(rows, cols, blk):
+    """(rows per program, mask-free) for the row-constant byte expansion.
+
+    A mask-free program needs ``blk == cols`` (no partial column block) and a
+    row count that divides.  R is taken near rows/64 so the grid still holds
+    about 64 programs (16 or 64 programs measure the same, probe w174/5).
+    """
+    if blk == cols:
+        target = max(8, min(1024, rows // 64))
+        for r in _EXPAND_ROWS:
+            if r <= target and rows % r == 0:
+                return r, True
+        for r in range(target, 7, -1):
+            if rows % r == 0:
+                return r, True
+    return _expand_nr(rows), False
+
+
 @triton.jit
 def _ldw(ptr, m, FASTEDGE: tl.constexpr):
     if FASTEDGE:
@@ -1591,9 +1619,10 @@ def _where_nd_try(cu8, self_, other, out_shape, out):
         # up to 64 columns, probe w163/9: 8192x64 1.98 -> 0.62).
         full = torch.empty(out_shape, dtype=torch.uint8, device=cu8.device)
         eblk = min(_WHERE_BC_BLOCK, 1 << max(0, (cols - 1).bit_length()))
-        enr = _expand_nr(rows)
-        _bcast_row_u8_kernel[(triton.cdiv(rows, enr), triton.cdiv(cols, eblk))](
-            cu8, full, info[0][0], cols, rows, enr, BLOCK=eblk
+        enr, exact = _expand_plan(rows, cols, eblk)
+        _bcast_row_u8_kernel[(rows // enr if exact else triton.cdiv(rows, enr),
+                              triton.cdiv(cols, eblk))](
+            cu8, full, info[0][0], cols, rows, enr, BLOCK=eblk, EXACT=exact
         )
         return _where_fast(full.view(torch.bool), self_, other, o)
     blk = min(_WHERE_ND_BLOCK, 1 << max(0, (cols - 1).bit_length()))
@@ -1728,20 +1757,30 @@ def _where_bc_kernel(c_ptr, x_ptr, y_ptr, o_ptr, cr, xr, yr, ncol,
 
 
 @triton.jit
-def _bcast_row_u8_kernel(src_ptr, dst_ptr, cr, ncol, nrows, R, BLOCK: tl.constexpr):
+def _bcast_row_u8_kernel(src_ptr, dst_ptr, cr, ncol, nrows, R, BLOCK: tl.constexpr,
+                         EXACT: tl.constexpr = False):
     # R rows per program.  One program per row costs a launch per row, and on
     # narrow rows that overhead dominates: the expand step alone measured
     # ~1.0 ms at 8192x64 with one row per program (probe w163/7), more than the
     # flat select it feeds.  The row loop keeps the byte stores vectorised.
+    #
+    # EXACT drops both masks and the row clamp; the caller guarantees
+    # BLOCK == ncol and R | nrows (wave174, probe w174/5).
     r0 = tl.program_id(0) * R
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    mcol = col < ncol
-    for k in range(0, R):
-        r = r0 + k
-        ok = r < nrows
-        rr = tl.minimum(r, nrows - 1)
-        v = (tl.load(src_ptr + rr * cr) != 0).to(tl.uint8)
-        tl.store(dst_ptr + rr * ncol + col, v, mask=mcol & ok)
+    if EXACT:
+        for k in range(0, R):
+            rr = r0 + k
+            v = (tl.load(src_ptr + rr * cr) != 0).to(tl.uint8)
+            tl.store(dst_ptr + rr * ncol + col, v)
+    else:
+        mcol = col < ncol
+        for k in range(0, R):
+            r = r0 + k
+            ok = r < nrows
+            rr = tl.minimum(r, nrows - 1)
+            v = (tl.load(src_ptr + rr * cr) != 0).to(tl.uint8)
+            tl.store(dst_ptr + rr * ncol + col, v, mask=mcol & ok)
 
 
 def _bc2d_strides(t, out_shape, cols):
@@ -1825,9 +1864,10 @@ def _where_bc(condition, self_, other, out):
         # fine.  Expand the byte once (16.8 MB write, ~2 ms) and use the
         # vector path.
         full = torch.empty((rows, cols), dtype=torch.uint8, device=condition.device)
-        enr = _expand_nr(rows)
-        _bcast_row_u8_kernel[(triton.cdiv(rows, enr), triton.cdiv(cols, blk))](
-            cu8, full, cs[0], cols, rows, enr, BLOCK=blk
+        enr, exact = _expand_plan(rows, cols, blk)
+        _bcast_row_u8_kernel[(rows // enr if exact else triton.cdiv(rows, enr),
+                              triton.cdiv(cols, blk))](
+            cu8, full, cs[0], cols, rows, enr, BLOCK=blk, EXACT=exact
         )
         cu8, cs = full, (cols, 1)
     _where_bc_kernel[grid](

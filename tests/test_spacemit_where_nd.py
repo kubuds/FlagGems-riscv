@@ -208,7 +208,10 @@ def test_where_nd_out_and_fallbacks(monkeypatch):
         _assert_bit_equal(ref, torch.where(c, x, y))
 
 
-@pytest.mark.parametrize("shape", [(16384, 32), (65536, 16)])
+@pytest.mark.parametrize(
+    "shape",
+    [(16384, 32), (65536, 16), (1000, 32), (777, 32), (777, 16)],
+)
 @pytest.mark.parametrize("dt", ["float32", "float16"])
 def test_where_narrow_rows_out(shape, dt):
     """Narrow rows (16-32 columns) take the expanded-condition flat select;
@@ -228,3 +231,42 @@ def test_where_narrow_rows_out(shape, dt):
     _assert_bit_equal(ref, out)
     with flag_gems.use_gems():
         _assert_bit_equal(ref, torch.where(c, x, y))
+
+
+@pytest.mark.parametrize(
+    "shape,want_exact",
+    [
+        ((16384, 32), True),
+        ((65536, 16), True),
+        ((8192, 64), True),
+        ((1000, 32), True),      # 1000 = 8 * 125, exact at R=8
+        ((777, 32), False),      # no divisor in range, masks stay
+        ((4096, 100), False),    # 100 columns fill a 128-wide block
+    ],
+)
+def test_where_expand_plan(shape, want_exact):
+    """wave174: the byte plane drops both masks only when they are provably
+    unnecessary (row count divides, column block exact); either plan must
+    write the same expanded condition."""
+    import torch
+
+    _spacemit()
+    from flag_gems.runtime.backend._spacemit.ops import binary_fast as bf
+
+    rows, cols = shape
+    rng = np.random.default_rng(rows + cols)
+    c = torch.from_numpy(rng.standard_normal((rows, 1)) > 0)
+    cu8 = c.view(torch.uint8)
+    blk = min(bf._WHERE_BC_BLOCK, 1 << max(0, (cols - 1).bit_length()))
+    enr, exact = bf._expand_plan(rows, cols, blk)
+    assert exact is want_exact
+    if exact:
+        assert cols == blk and rows % enr == 0
+    else:
+        assert cols != blk or rows % enr != 0
+
+    plane = torch.empty((rows, cols), dtype=torch.uint8)
+    grid = (rows // enr if exact else -(-rows // enr), -(-cols // blk))
+    bf._bcast_row_u8_kernel[grid](
+        cu8, plane, 1, cols, rows, enr, BLOCK=blk, EXACT=exact)
+    assert torch.equal(plane, c.to(torch.uint8).expand(rows, cols))
