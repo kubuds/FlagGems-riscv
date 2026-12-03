@@ -28,7 +28,11 @@ logger = logging.getLogger(__name__)
 )
 @triton.jit
 def addcdiv_kernel(x, t1, t2, value):
-    return x + value * (t1 / t2)
+    # ATen's addcdiv computes ``x + value * t1 / t2`` with C++ left-to-right
+    # associativity, i.e. ``x + (value * t1) / t2``.  Grouping the division
+    # first rounds one ulp differently and shows up on small f16 shapes
+    # (test_addcdiv_out: 52 of 8192 elements, 1 f16 ulp).
+    return x + value * t1 / t2
 
 
 def addcdiv(inp, tensor1, tensor2, value=1.0):
