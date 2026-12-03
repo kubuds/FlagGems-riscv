@@ -2422,7 +2422,16 @@ def _conv1x1_strided(input, weight, bias, OH, OW, SH, SW):
     w2 = weight.view(OC, C).contiguous()
     y = torch.empty((N, OC, OH, OW), dtype=x.dtype, device=x.device)
     boc, rows, bow, bk = _pick_1x1_s2_tiles(C, OH, OW, OC, N)
-    nomask = (C % bk == 0) and (OW == bow) and (OH % rows == 0) and (OC % boc == 0)
+    # wave179: the unmasked 3-D strided load aborts spine-opt at ROWS >= 2
+    # ("different memory spaces ... base memref generic_space and view memref"),
+    # exactly the landmine the grouped kernel documents: (8,64,32,32) 1x1 s2
+    # was a hard compile failure on the public entry.  Keep NOMASK only for
+    # ROWS == 1; the masked path costs nothing measurable there (it still
+    # vectorises the same load) and this makes the shape class available.
+    # FLAGGEMS_SPACEMIT_1X1S2_NOMASK=1 restores the old choice for A/B.
+    nomask = ((C % bk == 0) and (OW == bow) and (OH % rows == 0)
+              and (OC % boc == 0) and rows == 1
+              and _env_str("FLAGGEMS_SPACEMIT_1X1S2_NOMASK", "1") != "0")
     grid = (triton.cdiv(OC, boc), triton.cdiv(OH, rows), N)
     _conv1x1_s2_kernel[grid](
         x, w2, bias if bias is not None else x, y,
