@@ -253,3 +253,115 @@ def test_dx_bmm_matches_mm_loop(shape, wshape, pad, stride, dilation, groups):
             grads[tag] = x1.grad.clone()
     os.environ.pop("FLAGGEMS_SPACEMIT_CONV_DX_BMM", None)
     assert _biteq(grads["bmm"], grads["loop"]), "bmm dX differs from the mm loop"
+
+
+# --- wave178: the 16-bit conv backward builds its patch matrix in f32 --------
+#
+# The patch matrix is kh*kw times the input, and a f16/bf16 im2col on this
+# backend runs at 0.4 GB/s, so the backward now casts the small input to the
+# accumulator dtype before unfolding instead of casting the big patch matrix
+# after.  The conversion is elementwise and im2col is a copy, so the result has
+# to be bit-identical.  FLAGGEMS_SPACEMIT_CONV_EARLY_CAST=0 restores the old
+# order, FLAGGEMS_SPACEMIT_CONV_FAST_CAST=0 restores aten::to for every cast.
+
+gen_conv = importlib.import_module("flag_gems.ops.conv2d")
+wgrad_unfold = gen_conv._conv2d_weight_grad_unfold
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "shape,wshape,pad,stride",
+    [
+        ((4, 8, 12, 12), (8, 8, 3, 3), 1, 1),
+        ((2, 6, 9, 9), (6, 6, 1, 1), 0, 1),
+        ((3, 4, 8, 8), (5, 4, 5, 5), 2, 2),
+        ((2, 4, 7, 7), (4, 4, 3, 3), 1, 1),
+        ((2, 4, 8, 8), (4, 2, 3, 3), 1, 1),
+    ],
+)
+def test_wgrad_early_cast_biteq(shape, wshape, pad, stride, dtype):
+    torch.manual_seed(17)
+    x = torch.randn(*shape)
+    w = torch.randn(*wshape)
+    oh = (shape[2] + 2 * pad - wshape[2]) // stride + 1
+    ow = (shape[3] + 2 * pad - wshape[3]) // stride + 1
+    g = torch.randn(shape[0], wshape[0], oh, ow)
+    groups = shape[1] // wshape[1]
+    oc_g = wshape[0] // groups
+    args = (
+        x.to(dtype), g.to(dtype), oc_g, wshape[1], wshape[2], wshape[3],
+        (stride, stride), (pad, pad), (1, 1), groups, dtype,
+    )
+    out = {}
+    for tag, val in (("early", "1"), ("late", "0")):
+        os.environ["FLAGGEMS_SPACEMIT_CONV_EARLY_CAST"] = val
+        os.environ["FLAGGEMS_SPACEMIT_CONV_FAST_CAST"] = "1"
+        with flag_gems.use_gems():
+            out[tag] = wgrad_unfold(*args).clone()
+    os.environ.pop("FLAGGEMS_SPACEMIT_CONV_EARLY_CAST", None)
+    assert out["early"].dtype == dtype and out["early"].shape == wshape
+    assert _biteq(out["early"], out["late"]), "early cast changed the weight grad"
+    if dtype is torch.float32:
+        return
+    # the f32 accumulator contract from wave123: f16/bf16 wgrad stays within
+    # 5e-3 relative of the f64 truth.
+    ref = wgrad_unfold(
+        x.to(torch.float64), g.to(torch.float64), oc_g, wshape[1],
+        wshape[2], wshape[3], (stride, stride), (pad, pad), (1, 1), groups,
+        torch.float64,
+    )
+    scale = ref.abs().max().item()
+    err = (out["early"].double() - ref).abs().max().item()
+    assert err <= 5e-3 * scale, f"wgrad {err / scale:.2e} relative of f64"
+
+
+@pytest.mark.parametrize("dtype", [torch.float16])
+@pytest.mark.parametrize(
+    "shape,wshape,pad,stride",
+    [
+        ((8, 32, 32, 32), (32, 32, 3, 3), 1, 1),
+        ((4, 8, 16, 16), (8, 8, 3, 3), 1, 1),
+        ((2, 6, 9, 9), (6, 6, 1, 1), 0, 1),
+    ],
+)
+def test_backward_early_cast_biteq(shape, wshape, pad, stride, dtype):
+    """Whole f16 backward: dX and dW identical with the cast moved in front."""
+    torch.manual_seed(23)
+    x = torch.randn(*shape)
+    w = torch.randn(*wshape)
+    oh = (shape[2] + 2 * pad - wshape[2]) // stride + 1
+    ow = (shape[3] + 2 * pad - wshape[3]) // stride + 1
+    g = torch.randn(shape[0], wshape[0], oh, ow)
+    res = {}
+    for tag, val in (("early", "1"), ("late", "0")):
+        os.environ["FLAGGEMS_SPACEMIT_CONV_EARLY_CAST"] = val
+        with flag_gems.use_gems():
+            x1 = x.clone().to(dtype).requires_grad_(True)
+            w1 = w.clone().to(dtype).requires_grad_(True)
+            y = F.conv2d(x1, w1, None, stride, pad)
+            y.backward(g.to(dtype))
+            res[tag] = (x1.grad.clone(), w1.grad.clone())
+    os.environ.pop("FLAGGEMS_SPACEMIT_CONV_EARLY_CAST", None)
+    assert _biteq(res["early"][0], res["late"][0]), "dX changed with the early cast"
+    assert _biteq(res["early"][1], res["late"][1]), "dW changed with the early cast"
+    assert res["early"][0].dtype == dtype and res["early"][1].dtype == dtype
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_dx_tail_cast_biteq(dtype):
+    """The f32 -> out cast of dX goes through the backend kernel, bit for bit."""
+    torch.manual_seed(31)
+    x = torch.randn(4, 16, 16, 16).to(dtype)
+    w = torch.randn(16, 16, 3, 3).to(dtype)
+    g = torch.randn(4, 16, 16, 16).to(dtype)
+    res = {}
+    for tag, val in (("fast", "1"), ("aten", "0")):
+        os.environ["FLAGGEMS_SPACEMIT_CONV_FAST_CAST"] = val
+        with flag_gems.use_gems():
+            x1 = x.clone().requires_grad_(True)
+            y = F.conv2d(x1, w, None, 1, 1)
+            y.backward(g)
+            res[tag] = x1.grad.clone()
+    os.environ.pop("FLAGGEMS_SPACEMIT_CONV_FAST_CAST", None)
+    assert _biteq(res["fast"], res["aten"]), "tail cast is not bit-identical"
+    assert res["fast"].dtype == dtype

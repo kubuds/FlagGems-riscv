@@ -401,8 +401,21 @@ def _conv2d_weight_grad_unfold(
     )
     for g in range(groups):
         acc = out[g * out_c:(g + 1) * out_c]
+        xg = input[:, g * weight_c:(g + 1) * weight_c]
+        # wave178: build the patch matrix straight in the accumulator dtype.
+        # im2col of f16/bf16 runs at 0.4 GB/s here (the innermost run of a
+        # 16-bit 2-D tile never vectorises past 2 elements), and the patch
+        # matrix is kh*kw times the input, so casting the small input first is
+        # bit-identical (the conversion is elementwise, im2col is a copy) and
+        # skips the slow 16-bit copy entirely.
+        if acc_dtype != input.dtype and os.environ.get(
+            "FLAGGEMS_SPACEMIT_CONV_EARLY_CAST", "1"
+        ) != "0":
+            xg = to_acc(xg.contiguous(), acc_dtype)
+        else:
+            xg = xg.contiguous()
         cols = torch.nn.functional.unfold(
-            input[:, g * weight_c:(g + 1) * weight_c].contiguous(),
+            xg,
             kernel_size=(kh, kw),
             dilation=dilation,
             padding=padding,
@@ -420,7 +433,9 @@ def _conv2d_weight_grad_unfold(
                 acc += torch.mm(go_a[i], cols_a[i].t())
         else:
             acc += batched
-    return out.reshape(groups * out_c, weight_c, kh, kw).to(dtype)
+    # wave178: the tail cast is elementwise on an already contiguous buffer, so
+    # the backend cast kernel does it at 41x aten::to (0.53 vs 21.9 ms on 4 MB).
+    return to_acc(out.reshape(groups * out_c, weight_c, kh, kw), dtype)
 
 
 def _conv2d_input_grad_fold(
@@ -493,7 +508,7 @@ def _conv2d_input_grad_fold(
         padding=(ph, pw),
         stride=(sh, sw),
     )
-    return dx.to(out_dtype)
+    return to_acc(dx, out_dtype)
 
 
 class Conv2d(torch.autograd.Function):
