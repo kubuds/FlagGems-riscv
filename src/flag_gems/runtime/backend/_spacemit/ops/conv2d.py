@@ -26,6 +26,40 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _fill_scalar_kernel(OUT, n, VAL, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    v = tl.full((BLOCK,), 1.0, tl.float32) * VAL
+    tl.store(OUT + offs, v.to(OUT.type.element_ty), mask=offs < n)
+
+
+_FILL_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
+def materialize_out_grad(g):
+    """Turn an expanded (stride-0) conv2d output grad into a real tensor.
+
+    wave177: `loss.backward()` on a scalar loss hands conv2d a grad_output whose
+    strides are all zero.  The f32 dX matmul lowers that stride-0 operand into an
+    smt descriptor, spine-opt emits `spestruct.pack`, and mlir-translate does not
+    have the dialect registered - the whole backward dies with
+    "Dialect `spestruct' not found".  (f16 only survives because `.to(f32)`
+    materialises the operand on the way in.)  aten's own copy is not a fix: the
+    generic copy kernel scalarises rank-4 stride arithmetic and takes 21.3 ms for
+    a 4 MB f32 grad against 0.27 ms for this fill.  Anything that is not a pure
+    broadcast keeps the generic `contiguous()`.
+    """
+    if g.is_contiguous():
+        return g
+    if g.dtype in _FILL_DTYPES and all(s == 0 for s in g.stride()):
+        out = torch.empty(g.shape, dtype=g.dtype, device=g.device)
+        n = out.numel()
+        val = g[(0,) * g.dim()].item()
+        _fill_scalar_kernel[(triton.cdiv(n, 8192),)](out, n, val, BLOCK=8192)
+        return out
+    return g.contiguous()
+
+
 @libentry()
 @triton.jit
 def fused_im2col_bmm_kernel(

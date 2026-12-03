@@ -26,6 +26,29 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 
+def _acc_cast_fn():
+    """Cast for the conv2d accumulate path.
+
+    wave177: ``aten::to`` on this backend lowers to the generic copy kernel and
+    runs at 0.20-0.22 GB/s, so casting the f16 patch matrix to f32 costs 128.6 ms
+    for 18.9 MB.  The backend's own 1-D cast kernel does the same cast at
+    4.1 ms and is bit-identical.  Other backends keep ``.to()``.
+    """
+    if os.environ.get("FLAGGEMS_SPACEMIT_CONV_FAST_CAST", "1") == "0":
+        return lambda t, dtype: t.to(dtype)
+    try:
+        from flag_gems.runtime.backend._spacemit.ops.lowp_gemm import cast_dtype
+    except ImportError:
+        return lambda t, dtype: t.to(dtype)
+
+    def _cast(t, dtype):
+        if t.dtype == dtype:
+            return t
+        return cast_dtype(t, dtype)
+
+    return _cast
+
+
 def conv2d_output_size(
     in_size: int,
     kernel_size: int,
@@ -372,6 +395,7 @@ def _conv2d_weight_grad_unfold(
     # outside the test tolerance at N32 C8 8x8 OC32 k2); f32 accumulation
     # brings that to 0 and the matmul inputs stay f16.
     acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    to_acc = _acc_cast_fn()
     out = torch.zeros(
         groups * out_c, weight_c * kh * kw, dtype=acc_dtype, device=input.device
     )
@@ -385,13 +409,15 @@ def _conv2d_weight_grad_unfold(
             stride=stride,
         )
         go = out_grad[:, g * out_c:(g + 1) * out_c].reshape(n, out_c, length)
+        # wave177: the f16 -> f32 casts are 31x cheaper through the backend's
+        # cast kernel than through aten::to (128.6 vs 4.1 ms on 18.9 MB).
+        go_a = to_acc(go, acc_dtype)
+        cols_a = to_acc(cols, acc_dtype)
         try:
-            batched = torch.bmm(
-                go.to(acc_dtype), cols.to(acc_dtype).transpose(1, 2)
-            ).sum(dim=0)
+            batched = torch.bmm(go_a, cols_a.transpose(1, 2)).sum(dim=0)
         except Exception:
             for i in range(n):
-                acc += torch.mm(go[i].to(acc_dtype), cols[i].to(acc_dtype).t())
+                acc += torch.mm(go_a[i], cols_a[i].t())
         else:
             acc += batched
     return out.reshape(groups * out_c, weight_c, kh, kw).to(dtype)
@@ -432,14 +458,33 @@ def _conv2d_input_grad_fold(
     acc_dtype = (
         torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
     )
-    w2 = weight.reshape(groups, og, kk).to(acc_dtype)
+    to_acc = _acc_cast_fn()
+    w2 = to_acc(weight.reshape(groups, og, kk), acc_dtype)
     cols = torch.empty(
         in_n, groups * kk, length, dtype=acc_dtype, device=out_grad.device
     )
-    for n in range(in_n):
-        for g in range(groups):
-            dy = out_grad[n, g * og:(g + 1) * og].reshape(og, length).to(acc_dtype)
-            cols[n, g * kk:(g + 1) * kk] = torch.mm(w2[g].transpose(0, 1), dy)
+    # wave177: one batched matmul over the sample axis instead of in_n launches.
+    # Every sample multiplies the same weight, so the batch stride of the A
+    # operand is 0 and no weight copy is needed; the A transpose view itself is
+    # made dense (0.35 ms) because the descriptor wants its fast axis contiguous.
+    # 58.3 -> 32.8 ms at (16,64,32,32) f32, bitwise identical to the mm loop.
+    if (
+        groups == 1
+        and in_n > 1
+        and os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_BMM", "1") != "0"
+    ):
+        dy_all = to_acc(out_grad.reshape(in_n, og, length), acc_dtype)
+        w2t = w2[0].transpose(0, 1)
+        if w2t.stride(1) != 1:
+            w2t = to_acc(w2t, acc_dtype)
+        torch.bmm(w2t.expand(in_n, kk, og), dy_all, out=cols)
+    else:
+        for n in range(in_n):
+            for g in range(groups):
+                dy = to_acc(
+                    out_grad[n, g * og:(g + 1) * og].reshape(og, length), acc_dtype
+                )
+                cols[n, g * kk:(g + 1) * kk] = torch.mm(w2[g].transpose(0, 1), dy)
     dx = torch.nn.functional.fold(
         cols,
         (in_h, in_w),
@@ -662,6 +707,20 @@ class Conv2d(torch.autograd.Function):
     @staticmethod
     def backward(ctx, out_grad):
         logger.debug("GEMS CONV2D VJP")
+        # wave177: a scalar loss (the canonical `loss.backward()`) hands us an
+        # all-zero-stride grad and the f32 dX matmul then dies in spine-opt
+        # (spestruct.pack on a stride-0 descriptor operand).  Normalise once
+        # here; the spacemit helper fills a pure broadcast at 15 GB/s where
+        # `.contiguous()` would run the scalarised generic copy at 0.2 GB/s.
+        if not out_grad.is_contiguous():
+            try:
+                from flag_gems.runtime.backend._spacemit.ops.conv2d import (
+                    materialize_out_grad,
+                )
+            except ImportError:
+                pass
+            else:
+                out_grad = materialize_out_grad(out_grad)
         weight, input, bias = ctx.saved_tensors
         # (out_c equals origin cout divide groups)
         out_c, weight_c, weight_height, weight_width = ctx.weight_info
