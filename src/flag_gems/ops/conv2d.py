@@ -511,6 +511,88 @@ def _conv2d_input_grad_fold(
     return to_acc(dx, out_dtype)
 
 
+def _conv2d_train_direct(
+    input, weight, bias, out_h, out_w,
+    stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups,
+):
+    """wave179: the direct-conv kernels on the training forward.
+
+    The inference gate (conv_fast_route_applies) already decides which shape
+    classes the direct kernels win on.  The forward arithmetic does not depend
+    on grad mode, so a training step can call the same kernels and hang this
+    autograd.Function's own backward off their output; the backward only needs
+    the original input/weight/geometry, all of which stay saved.
+
+    f16/bf16 ride the f32 carrier exactly as on the inference route and round
+    once at the end: measured up to 6.4e-4 relative against the im2col forward
+    at (16,64,32,32) (contract 5e-3).  f32 differs by up to 2.0e-7 relative
+    (a different accumulation tree, not bitwise).
+
+    Returns None when the call is outside the direct route; anything else
+    keeps the im2col forward.  FLAGGEMS_SPACEMIT_CONV_TRAIN_DIRECT=0 restores
+    the im2col forward for A/B.
+    """
+    if os.environ.get("FLAGGEMS_SPACEMIT_CONV_TRAIN_DIRECT", "1") == "0":
+        return None
+    try:
+        from flag_gems.runtime.backend._spacemit.ops.conv2d_fast import (
+            conv2d_direct,
+            conv_fast_route_applies,
+        )
+    except ImportError:
+        return None
+    if input.ndim != 4 or weight.ndim != 4 or input.dtype != weight.dtype:
+        return None
+    if bias is not None and (bias.dtype != input.dtype or bias.ndim != 1
+                             or bias.shape[0] != weight.shape[0]):
+        return None
+    # the direct kernels index flat NCHW; the im2col kernel takes any stride
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return None
+    # The fallback here is our own im2col kernel, not the vendor path the
+    # inference gate was tuned against, and it is much cheaper at small
+    # outputs and at stride > 1.  Measured training forwards, direct/im2col:
+    # (8,16,10,10) 0.49x, (8,16,14,14) 0.90x, (4,32,7,7) 0.62x,
+    # (8,32,32,32) k3 s2 0.82x, (4,32,32,32) k3 s2 0.37x.  Stride 1 at 256+
+    # output pixels wins everywhere measured (1.0-9.4x).  Also: 1x1 stride 2
+    # fails in spine-opt on this build (pre-existing, inference too), and f16
+    # 1x1 measures 0.76x ((8,64,32,32) 18.4 -> 24.1 ms) while f32 1x1 is a
+    # GEMM and wins 9.4x.
+    if (stride_h, stride_w) != (1, 1):
+        return None
+    if out_h * out_w < 256:
+        return None
+    if weight.shape[2] == 1 and weight.shape[3] == 1 and input.dtype != torch.float32:
+        return None
+    n, c = input.shape[0], input.shape[1]
+    oc = weight.shape[0]
+    dwise = groups == c == oc
+    # The im2col forward pads a channel count below 16 up to 16 per group, and
+    # depthwise pads 1 -> 16, so the fallback cost scales with max(c, 16).
+    cpad = c if dwise else max(c, 16)
+    macs = n * oc * out_h * out_w * cpad * weight.shape[2] * weight.shape[3]
+    # f16/bf16 keep a lower floor: their im2col cells are 1.6-5.7x worse than
+    # the direct route even at 0.6M MACs ((8,1,32,32) f16 83.8 -> 14.7 ms).
+    if dwise:
+        floor = 1 << 12
+    elif input.dtype != torch.float32:
+        floor = 1 << 21
+    else:
+        floor = 1 << 23
+    if macs < floor:
+        return None
+    applies = conv_fast_route_applies(
+        input.shape[0], input.shape[1], input.shape[2], input.shape[3],
+        weight.shape[0], weight.shape[2], weight.shape[3],
+        stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups,
+        input.dtype, weight.dtype, out_h, out_w)
+    if not applies:
+        return None
+    return conv2d_direct(
+        input, weight, bias, pad_h, pad_w, out_h, out_w,
+        SH=stride_h, SW=stride_w, groups=groups, dil_h=dil_h, dil_w=dil_w)
+
+
 class Conv2d(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, weight, bias, stride, padding, dilation, groups):
@@ -653,50 +735,59 @@ class Conv2d(torch.autograd.Function):
         # channel padding); a second copy here would be dead weight and the
         # wave55 stride bug showed what two divergent copies cost.
 
-        output = torch.empty(
-            (in_n, out_c, out_height, out_width),
-            device=input.device,
-            dtype=output_dtype,
+        # wave179: the direct-conv kernels on the training forward (see
+        # _conv2d_train_direct).  Routed on the ORIGINAL tensors, before the
+        # K>=16 channel padding above, so the padding copy is not paid at all.
+        output = _conv2d_train_direct(
+            orig_input, orig_weight, bias, out_height, out_width,
+            stride_height, stride_width, padding_height, padding_width,
+            dilation_height, dilation_width, groups,
         )
+        if output is None:
+            output = torch.empty(
+                (in_n, out_c, out_height, out_width),
+                device=input.device,
+                dtype=output_dtype,
+            )
 
-        # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
-        # BLOCK_CO along the out_c,
-        # one group per cat
-        grid = lambda META: (
-            triton.cdiv(in_n * out_height * out_width, META["BLOCK_NI_HO_WO"]),
-            triton.cdiv(int(out_c // groups), META["BLOCK_CO"]),
-            groups,
-        )
+            # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
+            # BLOCK_CO along the out_c,
+            # one group per cat
+            grid = lambda META: (
+                triton.cdiv(in_n * out_height * out_width, META["BLOCK_NI_HO_WO"]),
+                triton.cdiv(int(out_c // groups), META["BLOCK_CO"]),
+                groups,
+            )
 
-        if bias is None:
-            bias_pointer = torch.zeros(out_c, device=input.device, dtype=output_dtype)
-        else:
-            bias_pointer = bias
-        conv2d_forward_kernel[grid](
-            input,
-            weight,
-            output,
-            bias_pointer,
-            in_n,
-            input_height,
-            input_width,
-            out_c,
-            out_height,
-            out_width,
-            *input.stride(),
-            *weight.stride(),
-            *output.stride(),
-            weight_c,
-            weight_height,
-            weight_width,
-            stride_height,
-            stride_width,
-            padding_height,
-            padding_width,
-            dilation_height,
-            dilation_width,
-            groups=groups,
-        )
+            if bias is None:
+                bias_pointer = torch.zeros(out_c, device=input.device, dtype=output_dtype)
+            else:
+                bias_pointer = bias
+            conv2d_forward_kernel[grid](
+                input,
+                weight,
+                output,
+                bias_pointer,
+                in_n,
+                input_height,
+                input_width,
+                out_c,
+                out_height,
+                out_width,
+                *input.stride(),
+                *weight.stride(),
+                *output.stride(),
+                weight_c,
+                weight_height,
+                weight_width,
+                stride_height,
+                stride_width,
+                padding_height,
+                padding_width,
+                dilation_height,
+                dilation_width,
+                groups=groups,
+            )
 
         # Save ORIGINAL (unpadded) tensors for backward
         ctx.save_for_backward(orig_weight, orig_input, bias)
