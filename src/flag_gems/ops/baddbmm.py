@@ -22,7 +22,6 @@ from .. import runtime
 from ..runtime import torch_device_fn
 from ..utils import libentry, libtuner
 from ..utils import triton_lang_extension as ext
-from .bmm import bmm
 from .mul import mul
 
 logger = logging.getLogger(__name__)
@@ -225,16 +224,30 @@ def compute_bias_grad(d_output, beta, bias):
     return grad_bias.view(bias.shape)
 
 
+def _mm_dispatch(a, b):
+    """Batched matmul through the registered ``aten::bmm``.
+
+    wave178: this used to call ``flag_gems.ops.bmm.bmm`` directly.  That is a
+    different kernel from the one the backends register for ``aten::bmm``, and
+    on spacemit it dies in spine-opt for the small-M backward shapes
+    (M=15, K=160, N=1024 f32: "spine-opt" exit 134) - the whole
+    ``test_baddbmm_backward`` matrix failed on the compile, not on numerics.
+    ``torch.bmm`` reaches the backend kernel the same way every other op in
+    this repo does (see conv2d.py), including its chunked small-M path.
+    """
+    return torch.bmm(a, b)
+
+
 def compute_A_grad(d_output, B, alpha):
     B_T = B.transpose(1, 2)
     if B.dtype == torch.float16:
         Bcopy = B_T.to(torch.float32)
         dcopye = d_output.to(torch.float32)
-        mul1 = bmm(dcopye, Bcopy)
+        mul1 = _mm_dispatch(dcopye, Bcopy)
         grad_A = mul(mul1, alpha)
         grad_A = grad_A.to(torch.float16)
     else:
-        mul1 = bmm(d_output, B_T)
+        mul1 = _mm_dispatch(d_output, B_T)
         grad_A = mul(mul1, alpha)
     return grad_A
 
@@ -244,11 +257,11 @@ def compute_B_grad(A, d_output, alpha):
     if A.dtype == torch.float16:
         Acopy = A_T.to(torch.float32)
         dcopye = d_output.to(torch.float32)
-        mul2 = bmm(Acopy, dcopye)
+        mul2 = _mm_dispatch(Acopy, dcopye)
         grad_B = mul(mul2, alpha)
         grad_B = grad_B.to(torch.float16)
     else:
-        mul2 = bmm(A_T, d_output)
+        mul2 = _mm_dispatch(A_T, d_output)
         grad_B = mul(mul2, alpha)
     return grad_B
 
