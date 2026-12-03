@@ -558,29 +558,64 @@ def _conv2d_train_direct(
     # fails in spine-opt on this build (pre-existing, inference too), and f16
     # 1x1 measures 0.76x ((8,64,32,32) 18.4 -> 24.1 ms) while f32 1x1 is a
     # GEMM and wins 9.4x.
-    if (stride_h, stride_w) != (1, 1):
-        return None
-    if out_h * out_w < 256:
-        return None
-    if weight.shape[2] == 1 and weight.shape[3] == 1 and input.dtype != torch.float32:
-        return None
     n, c = input.shape[0], input.shape[1]
     oc = weight.shape[0]
+    kh, kw = weight.shape[2], weight.shape[3]
     dwise = groups == c == oc
     # The im2col forward pads a channel count below 16 up to 16 per group, and
     # depthwise pads 1 -> 16, so the fallback cost scales with max(c, 16).
     cpad = c if dwise else max(c, 16)
-    macs = n * oc * out_h * out_w * cpad * weight.shape[2] * weight.shape[3]
-    # f16/bf16 keep a lower floor: their im2col cells are 1.6-5.7x worse than
-    # the direct route even at 0.6M MACs ((8,1,32,32) f16 83.8 -> 14.7 ms).
-    if dwise:
-        floor = 1 << 12
-    elif input.dtype != torch.float32:
-        floor = 1 << 21
+    macs = n * oc * out_h * out_w * cpad * kh * kw
+    px = out_h * out_w
+
+    if (stride_h, stride_w) != (1, 1):
+        # wave180: stride > 1 on the training forward.  This is not the
+        # inference table: there the fallback is the vendor kernel, here it is
+        # our im2col kernel, which is much better at small outputs.  Measured
+        # f32 training forwards, direct/im2col: depthwise (8,64,56,56) s2
+        # 18.4x; 1x1 (8,64,32,32) s2 2.7x; k5 1024 px 7.1x, 256 px 3.3x;
+        # 3x3 c96-c512 1.5-11.1x at 49-1024 px; 3x3 c<=64 only from 1024 px
+        # (1.2-1.8x) and a wash at 784 px (1.04x) or below (0.71-0.84x);
+        # grouped stride 2 is a 0.21-0.46x loss (the per-group dispatch
+        # dominates) and stays on im2col, as does every dilation class.
+        # f16 measures like f32 at c>=96 (c128 1.64x) and at k5 (5.25x), but
+        # (8,64,64,64) c64 is 0.92x where f32 is 1.23x, so the f16 3x3 class
+        # below c96 is capped at c<=32; f16 1x1 stays off (0.32x).
+        if stride_h != stride_w or dil_h != 1 or dil_w != 1:
+            return None
+        if groups != 1 and not dwise:
+            return None
+        if dwise:
+            route = macs >= (1 << 12)
+        elif kh == 1 and kw == 1:
+            route = (input.dtype == torch.float32 and macs >= (1 << 20))
+        elif kh >= 5 or kw >= 5:
+            route = px >= 256 and macs >= (1 << 25)
+        elif oc >= 96 and c >= 32:
+            route = macs >= (1 << 23)
+        elif px >= 1024:
+            route = macs >= (1 << 24) and (
+                input.dtype == torch.float32 or c <= 32)
+        else:
+            route = False
+        if not route:
+            return None
     else:
-        floor = 1 << 23
-    if macs < floor:
-        return None
+        if px < 256:
+            return None
+        if kh == 1 and kw == 1 and input.dtype != torch.float32:
+            return None
+        # f16/bf16 keep a lower floor: their im2col cells are 1.6-5.7x worse
+        # than the direct route even at 0.6M MACs ((8,1,32,32) f16 83.8 ->
+        # 14.7 ms).
+        if dwise:
+            floor = 1 << 12
+        elif input.dtype != torch.float32:
+            floor = 1 << 21
+        else:
+            floor = 1 << 23
+        if macs < floor:
+            return None
     applies = conv_fast_route_applies(
         input.shape[0], input.shape[1], input.shape[2], input.shape[3],
         weight.shape[0], weight.shape[2], weight.shape[3],
@@ -697,27 +732,6 @@ class Conv2d(torch.autograd.Function):
         orig_input = input
         orig_weight = weight
 
-        # Triton tl.dot requires K >= 16. The K dimension in conv2d im2col matmul
-        # is BLOCK_CI which tiles over weight_c. When weight_c < 16, AABS
-        # (Auto-Adjusted Block Size) shrinks BLOCK_CI to next_power_of_2(weight_c)
-        # which violates the K >= 16 constraint. Pad input/weight channels to 16.
-        _MIN_DOT_K = 16
-        if weight_c < _MIN_DOT_K:
-            pad_c = _MIN_DOT_K - weight_c
-            if groups == 1:
-                # Simple case: pad channel dim at the end
-                input = torch.nn.functional.pad(input, (0, 0, 0, 0, 0, pad_c))
-            else:
-                # For grouped conv, must pad each group's channels independently.
-                # Reshape to (N, groups, weight_c, H, W), pad weight_c dim, reshape back.
-                N, C, H, W = input.shape
-                input = input.reshape(N, groups, weight_c, H, W)
-                input = torch.nn.functional.pad(input, (0, 0, 0, 0, 0, pad_c))
-                input = input.reshape(N, groups * (weight_c + pad_c), H, W)
-            # Pad weight: (out_c, weight_c, kH, kW) -> (out_c, weight_c+pad_c, kH, kW)
-            weight = torch.nn.functional.pad(weight, (0, 0, 0, 0, 0, pad_c))
-            weight_c = weight_c + pad_c
-
         out_height = conv2d_output_size(
             input_height, weight_height, stride_height, padding_height, dilation_height
         )
@@ -736,14 +750,42 @@ class Conv2d(torch.autograd.Function):
         # wave55 stride bug showed what two divergent copies cost.
 
         # wave179: the direct-conv kernels on the training forward (see
-        # _conv2d_train_direct).  Routed on the ORIGINAL tensors, before the
-        # K>=16 channel padding above, so the padding copy is not paid at all.
+        # _conv2d_train_direct).  Routed on the ORIGINAL tensors, and wave180
+        # moved this call above the K>=16 channel padding: that padding never
+        # feeds the direct route, and for depthwise (weight_c == 1) it copies
+        # the input to 16x its channels -- (8,64,56,56) -> (8,1024,56,56),
+        # 102 MB, ~650 ms per training forward in the flag_gems pad kernel
+        # against 66 ms of actual depthwise kernel.
         output = _conv2d_train_direct(
             orig_input, orig_weight, bias, out_height, out_width,
             stride_height, stride_width, padding_height, padding_width,
             dilation_height, dilation_width, groups,
         )
+
+        # Triton tl.dot requires K >= 16. The K dimension in conv2d im2col matmul
+        # is BLOCK_CI which tiles over weight_c. When weight_c < 16, AABS
+        # (Auto-Adjusted Block Size) shrinks BLOCK_CI to next_power_of_2(weight_c)
+        # which violates the K >= 16 constraint. Pad input/weight channels to 16.
+        # (wave180: only the im2col fallback needs this, so it lives inside the
+        # None branch -- the direct route reads the original tensors.)
         if output is None:
+            _MIN_DOT_K = 16
+            if weight_c < _MIN_DOT_K:
+                pad_c = _MIN_DOT_K - weight_c
+                if groups == 1:
+                    # Simple case: pad channel dim at the end
+                    input = torch.nn.functional.pad(input, (0, 0, 0, 0, 0, pad_c))
+                else:
+                    # For grouped conv, must pad each group's channels independently.
+                    # Reshape to (N, groups, weight_c, H, W), pad weight_c dim, reshape back.
+                    N, C, H, W = input.shape
+                    input = input.reshape(N, groups, weight_c, H, W)
+                    input = torch.nn.functional.pad(input, (0, 0, 0, 0, 0, pad_c))
+                    input = input.reshape(N, groups * (weight_c + pad_c), H, W)
+                # Pad weight: (out_c, weight_c, kH, kW) -> (out_c, weight_c+pad_c, kH, kW)
+                weight = torch.nn.functional.pad(weight, (0, 0, 0, 0, 0, pad_c))
+                weight_c = weight_c + pad_c
+
             output = torch.empty(
                 (in_n, out_c, out_height, out_width),
                 device=input.device,

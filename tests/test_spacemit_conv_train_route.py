@@ -24,8 +24,9 @@ dilation 3x3 98.6 -> 21.4, 1x1 f32 16.8 -> 2.2.
 
 The route is narrowed for training: the fallback here is our own im2col kernel
 (not the vendor path the inference gate was tuned against), which wins at
-outputs below 256 pixels and on stride > 1, so those stay on im2col.  f16 1x1
-(0.76x) and f16/bf16 below 2M MACs also stay; depthwise keeps a 4K floor.
+outputs below 256 pixels, so those stay on im2col.  Stride > 1 has its own
+table (wave180, see test_spacemit_conv_train_stride.py).  f16 1x1 (0.76x) and
+f16/bf16 below 2M MACs also stay; depthwise keeps a 4K floor.
 
 The oracle below is a numpy float64 direct convolution, because this backend
 does not implement f64 conv2d and its CPU reference path is unusably slow.
@@ -115,7 +116,8 @@ def test_gate_boundaries():
     x10, w10 = _mk(4, 32, 10, 10, 32, 3, torch.float32)
     assert _gate(x10, w10, None, 10, 10) is None
 
-    # stride > 1 stays on im2col (0.37-0.82x measured)
+    # this small stride-2 shape stays on im2col (0.37-0.82x measured; the
+    # stride-2 table lives in test_spacemit_conv_train_stride.py)
     x32, w32 = _mk(4, 32, 32, 32, 32, 3, torch.float32)
     assert _gate(x32, w32, None, 16, 16, s=2, p=1) is None
 
