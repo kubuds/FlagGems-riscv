@@ -174,7 +174,13 @@ def _fast_applies_shapes(n, c, h, ww, oc, kh, kw, xd, wd, sh, sw, dh, dw,
         if c % groups or oc % groups:
             return False
         if (oc // groups) < 2:
-            return False
+            # wave185: one output channel per group has its own scalar-tap
+            # kernel (conv2d_direct: OC == groups, 2 <= CG <= 8, KK >= 9).  It
+            # replaces the generic im2col fallback, which pads CG to 16 per
+            # group and tiles BLOCK_OC rows for one real row: (8,64,32,32) g32
+            # k3 p1 is 590 ms there.  Below the MAC floor the launch cost of
+            # the tap kernel is not amortised and the fallback stays.
+            return og1_applies(n, c, oc, h // sh, ww // sw, kh, kw, groups)
         sh0, sw0 = sh, sw
         area = (h // sh0) * (ww // sw0)
         if groups > 32:
@@ -219,6 +225,24 @@ def _fast_applies_shapes(n, c, h, ww, oc, kh, kw, xd, wd, sh, sw, dh, dw,
     return True
 
 
+def og1_applies(n, c, oc, oh, ow, kh, kw, groups) -> bool:
+    """wave185: one output channel per group with 2..8 input channels.
+
+    This is the forward half of the wave184 backward class (og == 1).  The
+    scalar-tap kernel has no lane padding and its K loop is one tap per load,
+    so it wins wherever the group kernel would need BLOCK_OC >= 16 rows for one
+    real row; the MAC floor only keeps launch cost from swamping tiny layers.
+    """
+    if groups <= 1 or oc != groups or c % groups or kh * kw < 9 or ow < 8:
+        return False
+    cg = c // groups
+    if not (2 <= cg <= 8):
+        return False
+    if _env_str("FLAGGEMS_SPACEMIT_CONV_OG1", "1") == "0":
+        return False
+    return n * oc * oh * ow * cg * kh * kw >= (1 << 18)
+
+
 # wave96: the public gate evaluates nine route predicates on every call; they
 # depend only on the call signature, not on tensor data.  A whole-net sweep
 # revisits the same few dozen signatures, so memoize the answer.  Any of the
@@ -241,7 +265,7 @@ _ROUTE_ENV_KEYS = (
     "FLAGGEMS_SPACEMIT_CONV_1X1", "FLAGGEMS_SPACEMIT_CONV_1X1G",
     "FLAGGEMS_SPACEMIT_CONV_1X1GT", "FLAGGEMS_SPACEMIT_CONV_1X1GT16",
     "FLAGGEMS_SPACEMIT_CONV_1X1S2G", "FLAGGEMS_SPACEMIT_CONV_STEM",
-    "FLAGGEMS_SPACEMIT_CONV_IM2COL3",
+    "FLAGGEMS_SPACEMIT_CONV_IM2COL3", "FLAGGEMS_SPACEMIT_CONV_OG1",
 )
 _ROUTE_CACHE = {}
 _ROUTE_CACHE_MAX = 1024
@@ -311,8 +335,16 @@ def conv_fast_route_applies(n, c, h, ww, oc, kh, kw, sh, sw, ph, pw, dh, dw,
             groups > 1
             and conv_phase_g_applies(n, c, oc, oh, ow, kh, kw, sh, sw, groups)
         )
+        # wave185: dilated OG1 - _fast_applies_shapes rejects every dilation,
+        # and this class had no other predicate.  The scalar-tap kernel's tap
+        # base already carries DILH/DILW, so it serves 3x3/5x5 dilated grouped
+        # conv as well ((8,64,32,32) g32 k3 d2 p2: 588 -> 10 ms).
+        og1_dil = (
+            (dh != 1 or dw != 1)
+            and og1_applies(n, c, oc, oh, ow, kh, kw, groups)
+        )
         applies = (
-            dil_tap or dil_phase or dil_phase_g or dil_dwise
+            dil_tap or dil_phase or dil_phase_g or dil_dwise or og1_dil
             or conv_1px_applies(n, c, oc, oh, ow, kh, kw, groups)
             or conv_mp_applies(n, c, oc, oh, ow, kh, kw, sh, sw, h, ww,
                                dh, dw, groups)
@@ -1679,6 +1711,108 @@ def _depthwise_kernel(X, Wt, Bs, Y,
                  mask=(cc[:, None] < C) & ((ow0 + lo)[None, :] < OW))
 
 
+@triton.jit
+def _pad2d_kernel(X, OUT, H, W, WP, HW, HPW, PADH, PADW,
+                  BH: tl.constexpr, BW: tl.constexpr):
+    """wave185: zero-pad an NCHW slab with one tile per (plane, row block).
+
+    The generic pad kernel costs 16.2 ms for 2.1 MB at (8,64,32,32) - 0.13
+    GB/s, against 0.33 ms for a raw copy_ and 1.8 ms here.  The conv kernel
+    after it reads through affine pointers and runs unmasked, which is 2.4x
+    faster than carrying the pad in the conv load masks.
+    """
+    pid = tl.program_id(0)
+    nrb = tl.cdiv(H, BH)
+    plane = pid // nrb
+    r0 = (pid % nrb) * BH
+    rr = r0 + tl.arange(0, BH)
+    for c0 in range(0, W, BW):
+        cc = c0 + tl.arange(0, BW)
+        m = (rr[:, None] < H) & (cc[None, :] < W)
+        v = tl.load(X + plane * HW + rr[:, None] * W + cc[None, :], mask=m,
+                    other=0.0)
+        tl.store(OUT + plane * HPW + (rr[:, None] + PADH) * WP + cc[None, :] + PADW,
+                 v, mask=m)
+
+
+def _pad2d(x, pad_h, pad_w):
+    n, c, h, w = x.shape
+    hp, wp = h + 2 * pad_h, w + 2 * pad_w
+    out = torch.zeros((n, c, hp, wp), dtype=x.dtype, device=x.device)
+    bw = min(64, max(16, triton.next_power_of_2(w)))
+    grid = (n * c * triton.cdiv(h, 16),)
+    _pad2d_kernel[grid](
+        x, out, h, w, wp, h * w, hp * wp, pad_h, pad_w, BH=16, BW=bw)
+    return out
+
+
+@triton.jit
+def _og1_kernel(X, Wt, Bs, Y,
+    CG: tl.constexpr, G,
+    IH, IW, OH, OW,
+    sxn, sxc, sxh, sxw,
+    swg, swc,
+    syn, syoc, syoh, syow,
+    SH: tl.constexpr, SW: tl.constexpr,
+    DILH: tl.constexpr, DILW: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr,
+    BLOCK_OW: tl.constexpr, ROWS: tl.constexpr,
+    NOMASK: tl.constexpr,
+):
+    """wave185: one output channel per group, more than one input channel.
+
+    There is no tile-shaped GEMM here: OC == groups means one output row, so a
+    dot would spend 16 of its 16 N lanes on padding.  The whole layer is a sum
+    of CG*KH*KW shifted scalar-weight taps over one output plane; CG is small
+    by the gate (<= 8), so the taps are unrolled and each is one vector load
+    times one scalar weight.  Measured (8,64,32,32) g32 k3 p1: 590 -> 10.2 ms;
+    the CG == 1 depthwise kernel at the same geometry is 11.0 ms after the same
+    _pad2d fix (it was 25.1 ms on the generic pad).
+    """
+    pid = tl.program_id(0)
+    n_ow = tl.cdiv(OW, BLOCK_OW)
+    n_oh = tl.cdiv(OH, ROWS)
+    pid_ow = pid % n_ow
+    pid_oh = (pid // n_ow) % n_oh
+    pid_n = pid // (n_ow * n_oh)
+    n = pid_n // G
+    g = pid_n % G
+    oh0 = pid_oh * ROWS
+    ow0 = pid_ow * BLOCK_OW
+    lo = tl.arange(0, BLOCK_OW)
+    ro = tl.arange(0, ROWS)
+    oh = oh0 + ro
+    ow = ow0 + lo
+    acc = tl.zeros((ROWS, BLOCK_OW), dtype=tl.float32)
+    xb = X + n * sxn + (g * CG) * sxc
+    wb = Wt + g * swg
+    for ci in tl.static_range(CG):
+        for kh in tl.static_range(KH):
+            ih = oh0 * SH + kh * DILH
+            for kw in tl.static_range(KW):
+                iw = ow0 * SW + kw * DILW
+                xp = (xb + ci * sxc + (ih + ro[:, None] * SH) * sxh
+                      + (iw + lo[None, :] * SW) * sxw)
+                wv = tl.load(wb + ci * swc + kh * KW + kw)
+                if NOMASK:
+                    acc += tl.load(xp) * wv
+                else:
+                    # the zero border is a real padded copy (_pad2d), so only
+                    # the output tile's own tail needs a mask here
+                    m = (oh[:, None] < OH) & (ow[None, :] < OW)
+                    acc += tl.load(xp, mask=m, other=0.0) * wv
+    if HAS_BIAS:
+        acc += tl.load(Bs + g)
+    yp = (Y + n * syn + g * syoc + (oh0 + ro)[:, None] * syoh
+          + (ow0 + lo)[None, :] * syow)
+    if NOMASK:
+        tl.store(yp, acc.to(Y.dtype.element_ty))
+    else:
+        tl.store(yp, acc.to(Y.dtype.element_ty),
+                 mask=(oh[:, None] < OH) & (ow[None, :] < OW))
+
+
 def _pick_tiles(n, oh, ow, oc, stride=(1, 1)):
     bow = max(16, min(64, triton.next_power_of_2(ow)))
     # wave57 probe950: BLOCK_OC=128 is a free 1.08-1.15x whenever OC >= 128 -
@@ -2875,7 +3009,9 @@ def _depthwise_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH, SW, C, KH, 
     N, _, H, W = input.shape
     x = input.contiguous()
     if pad_h or pad_w:
-        x = F.pad(x, (pad_w, pad_w, pad_h, pad_h))
+        # wave185: the generic pad kernel was 16 ms of this route's 25 ms at
+        # (8,64,32,32); _pad2d (16-row tiles) does the same copy in 1.8 ms.
+        x = _pad2d(x, pad_h, pad_w)
         H, W = x.shape[2], x.shape[3]
     wc = weight.reshape(C, KH * KW).contiguous()
     y = torch.empty((N, C, OH, OW), dtype=x.dtype, device=x.device)
@@ -2896,6 +3032,41 @@ def _depthwise_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH, SW, C, KH, 
         SH=SH, SW=SW, DILH=dil_h, DILW=dil_w,
         HAS_BIAS=(bias is not None), KH=KH, KW=KW,
         BLOCK_OW=block_ow, BLOCK_C=block_c, NOMASK=nomask,
+    )
+    return y
+
+
+def _conv_og1_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH, SW,
+                     groups, KH, KW, dil_h=1, dil_w=1):
+    """wave185: one output channel per group, CG > 1 (depthwise is CG == 1).
+
+    The tile is (ROWS x BLOCK_OW) of one output plane, so the grid is
+    N*G*ceil(OH/ROWS)*ceil(OW/BLOCK_OW).  BLOCK_OW follows the output width and
+    ROWS is chosen to keep the tile at 256 elements; both are compile-time, so
+    a whole-net sweep sees one build per (CG, KH, KW, ROWS, BLOCK_OW, dtype).
+    """
+    N, C, H, W = input.shape
+    G = groups
+    CG = C // G
+    x = input.contiguous()
+    if pad_h or pad_w:
+        x = _pad2d(x, pad_h, pad_w)
+        H, W = x.shape[2], x.shape[3]
+    wc = weight.reshape(G, CG, KH * KW).contiguous()
+    y = torch.empty((N, G, OH, OW), dtype=x.dtype, device=x.device)
+    bow = min(64, max(16, triton.next_power_of_2(OW)))
+    rows = max(1, min(16, 256 // bow))
+    nomask = (OH % rows == 0) and (OW % bow == 0)
+    grid = (N * G * triton.cdiv(OH, rows) * triton.cdiv(OW, bow),)
+    _og1_kernel[grid](
+        x, wc, bias if bias is not None else x, y,
+        CG=CG, G=G, IH=H, IW=W, OH=OH, OW=OW,
+        sxn=x.stride(0), sxc=x.stride(1), sxh=x.stride(2), sxw=x.stride(3),
+        swg=wc.stride(0), swc=wc.stride(1),
+        syn=y.stride(0), syoc=y.stride(1), syoh=y.stride(2), syow=y.stride(3),
+        SH=SH, SW=SW, DILH=dil_h, DILW=dil_w,
+        HAS_BIAS=(bias is not None), KH=KH, KW=KW,
+        BLOCK_OW=bow, ROWS=rows, NOMASK=nomask,
     )
     return y
 
@@ -4056,6 +4227,16 @@ def conv2d_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH=1, SW=1, groups=
     if groups == C == OC:
         return _depthwise_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH, SW,
                                  C, KH, KW, dil_h=dil_h, dil_w=dil_w)
+    # wave185: one output channel per group with CG > 1 (depthwise is CG == 1,
+    # handled above).  The 32-lane group kernel gives this class one real output
+    # row and CG of 32 K lanes, and the generic im2col fallback pads CG to 16
+    # per group: (8,64,32,32) g32 k3 p1 measures 590 ms there against 10 ms
+    # here.  The taps are a sum of CG*KK shifted scalar-weight planes, so no
+    # GEMM is involved.  FLAGGEMS_SPACEMIT_CONV_OG1=0 pins the old route for A/B.
+    if (groups > 1 and OC == groups and 2 <= CG <= 8 and KH * KW >= 9
+            and _env_str("FLAGGEMS_SPACEMIT_CONV_OG1", "1") != "0"):
+        return _conv_og1_direct(input, weight, bias, pad_h, pad_w, OH, OW,
+                                SH, SW, groups, KH, KW, dil_h=dil_h, dil_w=dil_w)
     # wave82: a 1-pixel output is a matrix-vector product.  Every other route
     # reads the whole weight tensor for one output element, and the phase
     # kernel's descriptor blocks stream it at 113 MB/s; the row-stream gemv
