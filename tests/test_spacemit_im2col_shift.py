@@ -185,3 +185,70 @@ def test_f16_weight_grad_precision():
     ref = w64.grad.float()
     rel = (got.float() - ref).abs().max() / ref.abs().max()
     assert rel < 5e-3, f"f16 wgrad relative error {rel:.2e}"
+
+
+# wave183: the shift kernel stores each tap plane as one flat run of BH*OW
+# elements for 16-bit data whose OW is a power of two.  The comparison is
+# against an as_strided view of the padded input, not against F.unfold, because
+# gems also answers unfold when the dispatch is "off".
+
+
+def _ref_strided(x, k, d, p, s):
+    xp = F.pad(x, (p[1], p[1], p[0], p[0])).contiguous()
+    n, c = x.shape[0], x.shape[1]
+    oh = (x.shape[-2] + 2 * p[0] - d[0] * (k[0] - 1) - 1) // s[0] + 1
+    ow = (x.shape[-1] + 2 * p[1] - d[1] * (k[1] - 1) - 1) // s[1] + 1
+    sn, sc, sh, sw = xp.stride()
+    v = xp.as_strided(
+        (n, c, k[0], k[1], oh, ow),
+        (sn, sc, d[0] * sh, d[1] * sw, s[0] * sh, s[1] * sw),
+    )
+    return v.reshape(n, c * k[0] * k[1], oh * ow)
+
+
+STORE1D_GEOMETRIES = [
+    ((4, 8, 32, 32), (3, 3), (1, 1), (1, 1), (1, 1)),
+    ((2, 8, 64, 64), (5, 5), (1, 1), (2, 2), (1, 1)),
+    ((2, 4, 30, 32), (3, 3), (1, 1), (1, 1), (1, 1)),
+    ((2, 4, 16, 16), (3, 3), (1, 1), (1, 1), (1, 1)),
+]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape,kernel,dilation,padding,stride", STORE1D_GEOMETRIES)
+def test_store1d_matches_strided_reference(shape, kernel, dilation, padding,
+                                           stride, dtype):
+    torch.manual_seed(29)
+    x = torch.randn(*shape, dtype=dtype)
+    ref = _ref_strided(x, kernel, dilation, padding, stride)
+    oh = (shape[-2] + 2 * padding[0] - dilation[0] * (kernel[0] - 1) - 1) // stride[0] + 1
+    ow = (shape[-1] + 2 * padding[1] - dilation[1] * (kernel[1] - 1) - 1) // stride[1] + 1
+    assert ref.shape == (shape[0], shape[1] * kernel[0] * kernel[1], oh * ow)
+    assert im2col_mod._im2col_store1d_ok(dtype, ow, stride[1], dilation[1])
+    with flag_gems.use_gems():
+        got = F.unfold(x, kernel, dilation=dilation, padding=padding, stride=stride)
+    assert torch.equal(got, ref)
+
+
+def test_store1d_off_still_exact(monkeypatch):
+    monkeypatch.setenv("FLAGGEMS_IM2COL_STORE1D", "0")
+    torch.manual_seed(31)
+    x = torch.randn(3, 6, 32, 32, dtype=torch.float16)
+    ref = _ref_strided(x, (3, 3), (1, 1), (1, 1), (1, 1))
+    with flag_gems.use_gems():
+        got = F.unfold(x, (3, 3), padding=1)
+    assert torch.equal(got, ref)
+
+
+def test_store1d_gate():
+    ok = im2col_mod._im2col_store1d_ok
+    assert ok(torch.float16, 32, 1, 1) is True
+    assert ok(torch.bfloat16, 128, 1, 1) is True
+    # f32 keeps the 2-D store (it is faster there), stride/dilation != 1 too
+    assert ok(torch.float32, 32, 1, 1) is False
+    assert ok(torch.float16, 32, 2, 1) is False
+    assert ok(torch.float16, 32, 1, 2) is False
+    # non-power-of-two OW, or a tile too small to amortise the flatten
+    assert ok(torch.float16, 28, 1, 1) is False
+    assert ok(torch.float16, 8, 1, 1) is False
+    assert ok(torch.float16, 2048, 1, 1) is False

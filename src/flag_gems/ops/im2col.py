@@ -173,6 +173,34 @@ def _shift_im2col_ok(x):
 
 _IM2COL_BH = 8
 _IM2COL_PAD_BH = 8
+_IM2COL_BH1D = int(os.environ.get("FLAGGEMS_IM2COL_BH1D", "32"))
+_IM2COL_1D_DTYPES = (torch.float16, torch.bfloat16)
+_IM2COL_1D_MIN_OW = 16
+
+
+def _im2col_store1d_ok(dtype, outW, sW, dW):
+    """Whether the shift kernel can write a whole row block as one flat run.
+
+    The geometry has to allow it on its own: OW a power of two so the tile
+    width equals the row stride, unit stride/dilation so source rows stay
+    contiguous (stride-2 cells were 41.4 (2-D) vs 45.4 (1-D) at 64x64 s2), and
+    a block the register tile can hold (the 1-D path takes up to 4096
+    elements, i.e. 8 KB of 16-bit data, so OW is capped at 1024 and BH stays at
+    least 4).  Within those, only 16-bit benefits -- f32 is 6.7 (2-D) vs 11.4
+    ms (1-D) at 32x32 -- so the dtype gate is the tunable part.
+    FLAGGEMS_IM2COL_STORE1D=0/1 pins the dtype decision either way;
+    FLAGGEMS_IM2COL_BH1D sets the 1-D row block (default 32).
+    """
+    if outW < _IM2COL_1D_MIN_OW or outW > 1024 or (outW & (outW - 1)) != 0:
+        return False
+    if sW != 1 or dW != 1:
+        return False
+    env = os.environ.get("FLAGGEMS_IM2COL_STORE1D")
+    if env == "0":
+        return False
+    if env == "1":
+        return True
+    return dtype in _IM2COL_1D_DTYPES
 
 
 @triton.jit
@@ -209,10 +237,19 @@ def _im2col_shift_kernel(XP, OUT, HP: tl.constexpr, WP: tl.constexpr,
                          OW_EXACT: tl.constexpr, OH_EXACT: tl.constexpr,
                          SH: tl.constexpr, SW: tl.constexpr,
                          KH: tl.constexpr, KW: tl.constexpr,
-                         DH: tl.constexpr, DW: tl.constexpr, BH: tl.constexpr):
+                         DH: tl.constexpr, DW: tl.constexpr, BH: tl.constexpr,
+                         STORE1D: tl.constexpr):
     """One program per (n*c, out-row block): store the KH*KW shifted tiles.
 
     out[n, c*kH*kW + kh*kW + kw, oh*OW + ow] = xpad[n, c, oh*sH + kh*dH, ow*sW + kw*dW]
+
+    wave183: a 2-D store drops this backend to 0.40 GB/s on 16-bit data while
+    the same bytes written as one flat run reach 2.3 GB/s -- the 2-D form makes
+    it emit one 64 B row vector per row.  When the row block is contiguous
+    (OW a power of two, unit stride/dilation in W) the tile is a single run of
+    BH*OW elements, so flatten it with tl.reshape and store 1-D.  f32 gains
+    nothing from this (6.7 -> 11.4 ms at 32x32) and stride-2 loads are already
+    gathers, so both stay on the 2-D store.
     """
     p = tl.program_id(0)
     nb = (OH + BH - 1) // BH
@@ -226,12 +263,23 @@ def _im2col_shift_kernel(XP, OUT, HP: tl.constexpr, WP: tl.constexpr,
         for kw in tl.static_range(KW):
             if OW_EXACT and OH_EXACT:
                 v = tl.load(src + (oh * SH + kh * DH) * WP + (ow * SW + kw * DW))
-                tl.store(dst + (kh * KW + kw) * OH * OW + oh * OW + ow, v)
             else:
                 m = (oh < OH) & (ow < OW)
                 v = tl.load(src + (oh * SH + kh * DH) * WP + (ow * SW + kw * DW),
                             mask=m, other=0.0)
-                tl.store(dst + (kh * KW + kw) * OH * OW + oh * OW + ow, v, mask=m)
+            if STORE1D:
+                r = tl.arange(0, BH * OW)
+                tap = dst + (kh * KW + kw) * OH * OW + hb * BH * OW + r
+                if OH_EXACT:
+                    tl.store(tap, tl.reshape(v, (BH * OW,)))
+                else:
+                    tl.store(tap, tl.reshape(v, (BH * OW,)),
+                             mask=r < (OH - hb * BH) * OW)
+            elif OW_EXACT and OH_EXACT:
+                tl.store(dst + (kh * KW + kw) * OH * OW + oh * OW + ow, v)
+            else:
+                tl.store(dst + (kh * KW + kw) * OH * OW + oh * OW + ow, v,
+                         mask=(oh < OH) & (ow < OW))
 
 
 def _im2col_shift(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
@@ -250,11 +298,20 @@ def _im2col_shift(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
     else:
         xpad = x
     ow_blk = triton.next_power_of_2(outW)
-    bh = min(_IM2COL_BH, triton.next_power_of_2(outH))
+    store1d = _im2col_store1d_ok(x.dtype, outW, sW, dW)
+    # A flat store is bandwidth-bound on the run length: 512 B per program
+    # reaches 3.6 GB/s and 2 KB reaches 10.2 (wave182 bucket sweep), so the
+    # 1-D path takes as many rows as the register tile allows (8 KB of 16-bit
+    # data) instead of the 2-D path's 8.
+    want = _IM2COL_BH1D if store1d else _IM2COL_BH
+    cap = max(1, 4096 // max(1, outW))
+    bh = min(want, cap, triton.next_power_of_2(outH))
+    bh = triton.next_power_of_2(bh)
     _im2col_shift_kernel[(N * C * triton.cdiv(outH, bh),)](
         xpad, out, HP=HP, WP=WP, OH=outH, OW=outW, OW_BLK=ow_blk,
         OW_EXACT=ow_blk == outW, OH_EXACT=outH % bh == 0,
-        SH=sH, SW=sW, KH=kH, KW=kW, DH=dH, DW=dW, BH=bh)
+        SH=sH, SW=sW, KH=kH, KW=kW, DH=dH, DW=dW, BH=bh,
+        STORE1D=store1d)
     return out
 
 
