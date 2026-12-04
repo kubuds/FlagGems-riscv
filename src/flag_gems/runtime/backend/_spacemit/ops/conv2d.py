@@ -60,6 +60,139 @@ def materialize_out_grad(g):
     return g.contiguous()
 
 
+# cols[n, g*KK + t, m] = w[g, 0, t] * dy[n, g, m]  (depthwise dX, wave184).
+#
+# One program per (sample, group).  Every dst row is a scaled copy of the same
+# dy row, so the whole thing is 1-D runs: load dy once per block, store KK
+# times.  The per-group matmul it replaces is [KK,1] @ [1,L] - a rank-1 outer
+# product that the mm entry answers with a full dispatch (0.39 ms) per launch.
+@libentry()
+@triton.jit
+def _dw_dx_cols_kernel(
+    DY, W, COLS, G: tl.constexpr, KK: tl.constexpr, L, BLOCK: tl.constexpr,
+    EXACT: tl.constexpr,
+):
+    n = tl.program_id(0)
+    g = tl.program_id(1)
+    row = n * G + g
+    dy_row = DY + row * L
+    cols_row = COLS + row * KK * L
+    w_row = W + g * KK
+    for off0 in range(0, L, BLOCK):
+        off = off0 + tl.arange(0, BLOCK)
+        if EXACT:
+            v = tl.load(dy_row + off).to(tl.float32)
+        else:
+            m = off < L
+            v = tl.load(dy_row + off, mask=m, other=0.0).to(tl.float32)
+        for t in tl.static_range(KK):
+            wv = tl.load(w_row + t).to(tl.float32)
+            if EXACT:
+                tl.store(cols_row + t * L + off, v * wv)
+            else:
+                tl.store(cols_row + t * L + off, v * wv, mask=m)
+
+
+# dw[ci, t] = sum_{n,m} dy[n,g,m] * cols_x[n, ci*KK + t, m]  (wave184).
+#
+# Covers every convolution with ONE output channel per group (depthwise is the
+# WC == 1 case), which is where the backward used to run in_n*groups tiny
+# matmuls.  Grid (sample*channel,); the KK taps are unrolled inside the program
+# and each one is a pure 1-D stream over two contiguous runs of length L, so the
+# program count is n*C instead of n*C*KK (4608 -> 512 at (8,64,32,32) k3p1:
+# 18 ms of per-program overhead -> 3.9 ms).  One program per (n, ci) writes its
+# own KK partial sums; the caller reduces over the sample axis.  A loop over the
+# sample axis inside the program does NOT compile here - spine-opt answers
+# "scf.for op not bufferizable ... cannot avoid RaW conflict" for a loop-carried
+# accumulator - and this backend has no atomics to fold samples in one launch.
+@libentry()
+@triton.jit
+def _dw_wgrad_kernel(
+    DY, COLS, DW, G: tl.constexpr, WC: tl.constexpr, C: tl.constexpr,
+    KK: tl.constexpr, L, BLOCK: tl.constexpr, EXACT: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    ci = ng % C
+    n = ng // C
+    g = ci // WC
+    d = DY + (n * G + g) * L
+    for t in tl.static_range(KK):
+        c = COLS + (ng * KK + t) * L
+        acc = tl.zeros((BLOCK,), tl.float32)
+        for off0 in range(0, L, BLOCK):
+            off = off0 + tl.arange(0, BLOCK)
+            if EXACT:
+                a = tl.load(d + off).to(tl.float32)
+                b = tl.load(c + off).to(tl.float32)
+            else:
+                m = off < L
+                a = tl.load(d + off, mask=m, other=0.0).to(tl.float32)
+                b = tl.load(c + off, mask=m, other=0.0).to(tl.float32)
+            acc += a * b
+        tl.store(DW + ng * KK + t, tl.sum(acc, axis=0))
+
+
+def dw_dx_cols(out_grad, weight, in_n, groups, kk, length, acc_dtype):
+    """Patch matrix of a one-output-per-group dX as a scaled copy of dy.
+
+    ``weight`` is the [groups, 1, kk] view of the conv weight: with a single
+    output channel per group the matmul ``W_g^T @ dy_g`` is a rank-1 outer
+    product, so every row of the patch matrix is ``dy`` times one scalar.
+    """
+    cols = torch.empty(
+        in_n, groups * kk, length, dtype=acc_dtype, device=out_grad.device
+    )
+    dy = out_grad.reshape(in_n * groups, length)
+    wf = weight.reshape(groups, kk)
+    block = 1024
+    with torch_device_fn.device(out_grad.device):
+        _dw_dx_cols_kernel[(in_n, groups)](
+            dy,
+            wf,
+            cols,
+            G=groups,
+            KK=kk,
+            L=length,
+            BLOCK=block,
+            EXACT=(length % block == 0),
+        )
+    return cols
+
+
+def dw_weight_grad(x, out_grad, kh, kw, stride, padding, dilation, groups):
+    """Weight gradient of a one-output-per-group conv from one unfold + a reduce.
+
+    ``x`` must already be in the accumulator dtype (f32 for the 16-bit carriers).
+    Returns the f32 gradient of shape ``[channels, kh*kw]``; the caller reshapes.
+    """
+    n, c = x.shape[0], x.shape[1]
+    length = out_grad.shape[2] * out_grad.shape[3]
+    kk = kh * kw
+    wc = c // groups
+    cols = torch.nn.functional.unfold(
+        x, (kh, kw), dilation=dilation, padding=padding, stride=stride
+    ).reshape(n, c * kk, length)
+    part = torch.empty(n, c, kk, dtype=torch.float32, device=x.device)
+    dy = out_grad.reshape(n * groups, length)
+    block = 1024
+    with torch_device_fn.device(x.device):
+        _dw_wgrad_kernel[(n * c,)](
+            dy,
+            cols,
+            part,
+            G=groups,
+            WC=wc,
+            C=c,
+            KK=kk,
+            L=length,
+            BLOCK=block,
+            EXACT=(length % block == 0),
+        )
+    # n is the outer axis, so this is a non-inner reduction over n*c*kk
+    # elements (a few thousand) - the reduce kernel's own dispatch, not a copy.
+    return part.sum(dim=0)
+
+
 @libentry()
 @triton.jit
 def fused_im2col_bmm_kernel(

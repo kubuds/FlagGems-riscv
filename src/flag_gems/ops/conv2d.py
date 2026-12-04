@@ -396,6 +396,34 @@ def _conv2d_weight_grad_unfold(
     # brings that to 0 and the matmul inputs stay f16.
     acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
     to_acc = _acc_cast_fn()
+    # wave184: one output channel per group (depthwise when weight_c == 1).
+    # The per-group loop below costs one unfold and one tiny bmm per group (64
+    # of each at (8,64,32,32) k3p1), 202 ms for a 4.7M-element reduction.  With
+    # out_c == 1 every group is a single wc*kh*kw slab, so one unfold over the
+    # whole channel axis feeds a (sample*channel, tap) 1-D reduce instead.
+    # FLAGGEMS_SPACEMIT_DW_BWD=0 restores the per-group loop.
+    if (
+        out_c == 1
+        and groups > 1
+        and n * input.shape[1] * kh * kw * length <= (64 << 20)
+        and os.environ.get("FLAGGEMS_SPACEMIT_DW_BWD", "1") != "0"
+    ):
+        try:
+            from flag_gems.runtime.backend._spacemit.ops.conv2d import (
+                dw_weight_grad,
+            )
+        except ImportError:
+            dw_weight_grad = None
+        if dw_weight_grad is not None:
+            xd = input
+            if acc_dtype != input.dtype and os.environ.get(
+                "FLAGGEMS_SPACEMIT_CONV_EARLY_CAST", "1"
+            ) != "0":
+                xd = to_acc(input.contiguous(), acc_dtype)
+            dw = dw_weight_grad(
+                xd, out_grad, kh, kw, stride, padding, dilation, groups
+            )
+            return dw.to(dtype).reshape(groups * out_c, weight_c, kh, kw)
     out = torch.zeros(
         groups * out_c, weight_c * kh * kw, dtype=acc_dtype, device=input.device
     )
@@ -493,6 +521,32 @@ def _conv2d_input_grad_fold(
         if w2t.stride(1) != 1:
             w2t = to_acc(w2t, acc_dtype)
         torch.bmm(w2t.expand(in_n, kk, og), dy_all, out=cols)
+    elif (
+        og == 1
+        and groups > 1
+        and os.environ.get("FLAGGEMS_SPACEMIT_DW_BWD", "1") != "0"
+    ):
+        # wave184: one output channel per group (depthwise when weight_c == 1).
+        # The matmul below then reduces to a rank-1 outer product [kk,1] @
+        # [1,L] and the loop runs in_n*groups of them - 512 launches at
+        # (8,64,32,32) k3p1, 0.39 ms of dispatch each (450 ms for the call).
+        # W_g^T is a column that only scales dy, so the patch matrix is a
+        # scaled copy and the fold is unchanged.
+        # FLAGGEMS_SPACEMIT_DW_BWD=0 restores the mm loop.
+        try:
+            from flag_gems.runtime.backend._spacemit.ops.conv2d import dw_dx_cols
+        except ImportError:
+            dw_dx_cols = None
+        if dw_dx_cols is not None:
+            cols = dw_dx_cols(out_grad, w2, in_n, groups, kk, length, acc_dtype)
+        else:
+            for n in range(in_n):
+                for g in range(groups):
+                    dy = to_acc(
+                        out_grad[n, g * og:(g + 1) * og].reshape(og, length),
+                        acc_dtype,
+                    )
+                    cols[n, g * kk:(g + 1) * kk] = torch.mm(w2[g].transpose(0, 1), dy)
     else:
         for n in range(in_n):
             for g in range(groups):
