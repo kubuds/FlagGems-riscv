@@ -2610,7 +2610,9 @@ def _conv_stem_im2col(input, weight, bias, OH, OW, SH, SW, pad_h, pad_w,
     N, C, H, W = input.shape
     OC = weight.shape[0]
     KH, KW = weight.shape[2], weight.shape[3]
-    xp = F.pad(input, (pad_w, pad_w, pad_h, pad_h)) if (pad_h or pad_w) else input
+    xp = (_pad2d(input if input.is_contiguous() else input.contiguous(),
+                 pad_h, pad_w)
+          if (pad_h or pad_w) else input)
     IH, IW = xp.shape[2], xp.shape[3]
     M = OH * OW
     K = C * KH * KW
@@ -2735,7 +2737,7 @@ def _conv3x3_im2col(input, weight, bias, OH, OW, pad_h, pad_w, out_dtype=None):
     N, C, H, W = input.shape
     OC = weight.shape[0]
     x = input.contiguous()
-    xp = F.pad(x, (pad_w, pad_w, pad_h, pad_h)) if (pad_h or pad_w) else x
+    xp = _pad2d(x, pad_h, pad_w) if (pad_h or pad_w) else x
     IH, IW = xp.shape[2], xp.shape[3]
     M = OH * OW
     KK = 9 * C
@@ -3317,7 +3319,18 @@ def dense_g_applies(n, c, oc, oh, ow, kh, kw, sh, sw, groups, dil_h=1,
     if _env_str("FLAGGEMS_SPACEMIT_CONV_DENSEG", "1") == "0":
         return False
     cg, ocg = c // groups, oc // groups
-    if not (1 <= cg < 8):
+    # wave186: CG <= 16 goes dense.  CG 8 used to be left to the grouped phase
+    # kernel, which pads every group to a 32-lane K block (4x at CG=8, 2x at
+    # CG=16) and rereads the plane per group; the dense block-diagonal rewrite
+    # measured faster on every cell tried, interleaved in one process, ms:
+    # phase -> dense  g8 c64 32x32 oc64 95.6 -> 35.3 (2.71x), g8 c64 56x56 oc64
+    # 165.9 -> 87.0 (1.91x), g8 c64 32x32 oc32 n4 47.1 -> 15.6 (3.02x),
+    # g8 c128 28x28 oc64 93.6 -> 43.4 (2.15x), g4 c64 32x32 oc64 56.6 -> 35.1
+    # (1.61x), g16 c256 14x14 oc64 133.1 -> 29.2 (4.56x), g8 c128 32x32 oc128
+    # 111.3 -> 64.1 (1.74x), g8 c128 56x56 oc128 215.3 -> 170.2 (1.27x).  The
+    # block-diagonal weight multiplies the nominal MAC count by CG/8 relative
+    # to the lane-padded grouped count, hence the 4x allowance below.
+    if not (1 <= cg <= 16):
         return False
     # a dense dot with fewer than 32 output rows leaves the A100 lanes idle:
     # g16 c64 3x3 s2 56 with OC=16 measured 20.75 against 20.82 grouped (a tie,
@@ -3330,7 +3343,14 @@ def dense_g_applies(n, c, oc, oh, ow, kh, kw, sh, sw, groups, dil_h=1,
     cp = triton.next_power_of_2(c)
     dense_mac = _oc_pad(oc) * cp
     grouped_mac = groups * _oc_pad(ocg) * max(32, triton.next_power_of_2(cg))
-    if dense_mac > grouped_mac:
+    # wave186: the allowance grows with CG - only the newly routed CG 9..16
+    # class buys the 4x one; every group thinner than 8 keeps the 1x rule it
+    # was tuned on, and CG == 8 keeps the 2x it measured with.
+    if cg <= 8:
+        allow = 2 * grouped_mac if cg == 8 else grouped_mac
+    else:
+        allow = 4 * grouped_mac
+    if dense_mac > allow:
         return False
     if n * oc * oh * ow * kh * kw * c < (1 << 20):
         return False
@@ -4449,7 +4469,7 @@ def conv2d_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH=1, SW=1, groups=
                                out_dtype=_out_dtype)
     x = input.contiguous()
     if pad_h or pad_w:
-        x = F.pad(x, (pad_w, pad_w, pad_h, pad_h))
+        x = _pad2d(x, pad_h, pad_w)
         H, W = x.shape[2], x.shape[3]
     if C < 16:
         if groups > 1:

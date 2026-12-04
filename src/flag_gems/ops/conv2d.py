@@ -424,6 +424,53 @@ def _conv2d_weight_grad_unfold(
                 xd, out_grad, kh, kw, stride, padding, dilation, groups
             )
             return dw.to(dtype).reshape(groups * out_c, weight_c, kh, kw)
+    wrow = weight_c * kh * kw
+    if (
+        out_c > 1
+        and groups > 1
+        and n * input.shape[1] * wrow * length * 4 <= (256 << 20)
+        and os.environ.get("FLAGGEMS_SPACEMIT_CONV_WGRAD_SHUNFOLD", "1") != "0"
+    ):
+        # wave186: the loop below unfolds the group slice and casts it twice per
+        # group - 16 unfolds + 32 casts at (8,64,32,32) g16 oc64, 73 ms of a
+        # 4.7M-element reduction.  Channel order is group-major, so one unfold
+        # over the whole channel axis feeds every group: group g owns rows
+        # g*wrow .. (g+1)*wrow of that one patch matrix.  bmm over the sample
+        # axis then gives (n, out_c, wrow) per group, summed over n.  Bitwise
+        # identical to the loop (err 0.0 measured).
+        # FLAGGEMS_SPACEMIT_CONV_WGRAD_SHUNFOLD=0 restores the loop.  The whole
+        # patch matrix is bounded at 256 MB here; past that the per-group slices
+        # of the loop are the smaller working set.
+        try:
+            xd = input
+            if acc_dtype != input.dtype:
+                xd = to_acc(
+                    input if input.is_contiguous() else input.contiguous(),
+                    acc_dtype,
+                )
+            cols_all = torch.nn.functional.unfold(
+                xd,
+                kernel_size=(kh, kw),
+                dilation=dilation,
+                padding=padding,
+                stride=stride,
+            )
+            dy_all = to_acc(
+                out_grad.reshape(n, groups, out_c, length), acc_dtype
+            )
+            out = torch.empty(
+                groups * out_c, wrow, dtype=acc_dtype, device=input.device
+            )
+            for g in range(groups):
+                cg = cols_all[:, g * wrow:(g + 1) * wrow]
+                pg = torch.bmm(dy_all[:, g], cg.transpose(1, 2))
+                out[g * out_c:(g + 1) * out_c] = pg.sum(dim=0)
+        except Exception:
+            pass
+        else:
+            return to_acc(
+                out.reshape(groups * out_c, weight_c, kh, kw), dtype
+            )
     out = torch.zeros(
         groups * out_c, weight_c * kh * kw, dtype=acc_dtype, device=input.device
     )
@@ -547,11 +594,50 @@ def _conv2d_input_grad_fold(
                         acc_dtype,
                     )
                     cols[n, g * kk:(g + 1) * kk] = torch.mm(w2[g].transpose(0, 1), dy)
+    elif (
+        og > 1
+        and groups > 1
+        and os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_BMM_G", "1") != "0"
+    ):
+        # wave186: more than one output channel per group ran in_n*groups mm
+        # calls of [kk,og] @ [og,L] - 128 launches, 144.2 ms at
+        # (8,64,32,32) g16 oc64.  The same products are one bmm over the
+        # (sample, group) batch: the A operand is the per-group weight
+        # transpose stacked over the sample axis (18K elements, a 0.05 ms
+        # rebuild per call), the output lands in the same cols buffer, so the
+        # fold below is untouched.  Each output element is still one dot over
+        # og terms in the same order, so the result is bitwise identical to the
+        # mm loop (measured err 0.0 at two geometries).
+        # FLAGGEMS_SPACEMIT_CONV_DX_BMM_G=0 restores the mm loop.
+        try:
+            dy_all = to_acc(
+                out_grad.reshape(in_n * groups, og, length), acc_dtype
+            )
+            wt = (
+                w2.transpose(1, 2)
+                .expand(in_n, groups, kk, og)
+                .contiguous()
+                .view(in_n * groups, kk, og)
+            )
+            torch.bmm(
+                wt, dy_all, out=cols.view(in_n * groups, kk, length)
+            )
+        except Exception:
+            for n in range(in_n):
+                for g in range(groups):
+                    dy = to_acc(
+                        out_grad[n, g * og:(g + 1) * og].reshape(og, length),
+                        acc_dtype,
+                    )
+                    cols[n, g * kk:(g + 1) * kk] = torch.mm(
+                        w2[g].transpose(0, 1), dy
+                    )
     else:
         for n in range(in_n):
             for g in range(groups):
                 dy = to_acc(
-                    out_grad[n, g * og:(g + 1) * og].reshape(og, length), acc_dtype
+                    out_grad[n, g * og:(g + 1) * og].reshape(og, length),
+                    acc_dtype,
                 )
                 cols[n, g * kk:(g + 1) * kk] = torch.mm(w2[g].transpose(0, 1), dy)
     dx = torch.nn.functional.fold(

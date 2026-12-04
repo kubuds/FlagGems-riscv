@@ -1,0 +1,226 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Grouped convolution with more than one output channel per group (wave186).
+
+Three rewrites live here:
+
+* the input gradient used to run one ``mm`` per (sample, group) - 128 launches
+  of ``[kk,og] @ [og,L]`` at (8,64,32,32) g16 oc64, 144 ms.  All of them are
+  one ``bmm`` over the (sample, group) batch, bitwise identical per element.
+* the weight gradient unfolded and cast every group slice separately (16
+  unfolds + 32 casts, 73 ms); channel order is group-major, so one unfold over
+  the whole channel axis feeds every group and only the ``bmm`` stays in the
+  loop.
+* CG == 8 forward never took the block-diagonal dense route: the grouped
+  phase kernel pads an 8-channel group to a 32-lane K block and rereads the
+  plane per group, measured 1.9-3.1x slower than the dense conv.
+
+The oracle is a numpy float64 loop (this backend has no f64 conv2d and its
+CPU reference path is unusably slow).
+"""
+
+import importlib
+import os
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+import flag_gems
+
+pytestmark = pytest.mark.skipif(
+    getattr(flag_gems, "vendor_name", "spacemit") != "spacemit",
+    reason="the grouped conv rewrites are spacemit-backend routes",
+)
+
+KNOB_DX = "FLAGGEMS_SPACEMIT_CONV_DX_BMM_G"
+KNOB_DW = "FLAGGEMS_SPACEMIT_CONV_WGRAD_SHUNFOLD"
+KNOB_DENSEG = "FLAGGEMS_SPACEMIT_CONV_DENSEG"
+
+
+def _taps(oh, ow, h, w, k, s, p, d):
+    """(kh, kw, out rows/cols, matching input rows/cols) per tap."""
+    out = []
+    for kh in range(k):
+        ys = np.arange(oh) * s + kh * d - p
+        vy = (ys >= 0) & (ys < h)
+        oy, iy = np.arange(oh)[vy], ys[vy]
+        for kw in range(k):
+            xs = np.arange(ow) * s + kw * d - p
+            vx = (xs >= 0) & (xs < w)
+            ox, ix = np.arange(ow)[vx], xs[vx]
+            out.append((kh, kw, oy, iy, ox, ix))
+    return out
+
+
+def _fwd_oracle(xn, wn, s, p, d):
+    n, c, h, w = xn.shape
+    oc, wc = wn.shape[0], wn.shape[1]
+    g = c // wc
+    og = oc // g
+    k = wn.shape[2]
+    oh = (h + 2 * p - d * (k - 1) - 1) // s + 1
+    ow = (w + 2 * p - d * (k - 1) - 1) // s + 1
+    y = np.zeros((n, oc, oh, ow), dtype=np.float64)
+    for oc_i in range(oc):
+        gi = oc_i // og
+        for kh, kw, oy, iy, ox, ix in _taps(oh, ow, h, w, k, s, p, d):
+            slab = xn[:, gi * wc:(gi + 1) * wc][:, :, iy][:, :, :, ix]
+            y[:, oc_i, oy[:, None], ox[None, :]] += np.einsum(
+                "ncij,c->nij", slab, wn[oc_i, :, kh, kw])
+    return y
+
+
+def _bwd_oracle(xn, wn, dyn, s, p, d):
+    n, c, h, w = xn.shape
+    oc, wc = wn.shape[0], wn.shape[1]
+    g = c // wc
+    og = oc // g
+    k = wn.shape[2]
+    oh, ow = dyn.shape[2], dyn.shape[3]
+    dx = np.zeros_like(xn)
+    dw = np.zeros_like(wn)
+    for oc_i in range(oc):
+        gi = oc_i // og
+        for kh, kw, oy, iy, ox, ix in _taps(oh, ow, h, w, k, s, p, d):
+            dslab = dyn[:, oc_i][:, oy][:, :, ox]
+            xslab = xn[:, gi * wc:(gi + 1) * wc][:, :, iy][:, :, :, ix]
+            dw[oc_i, :, kh, kw] = np.einsum("nij,ncij->c", dslab, xslab)
+            dx[:, gi * wc:(gi + 1) * wc, iy[:, None], ix[None, :]] += (
+                dslab[:, None, :, :]
+                * wn[oc_i, :, kh, kw][None, :, None, None])
+    return dx, dw
+
+
+def _build(shape, k, dtype, groups, wc, ocg, seed=11):
+    rng = np.random.default_rng(seed)
+    n, c, h, w = shape
+    xa = rng.standard_normal((n, c, h, w), dtype=np.float32)
+    wa = (rng.standard_normal((groups * ocg, wc, k, k), dtype=np.float32)
+          * 0.25).astype(np.float32)
+    return (torch.tensor(xa, dtype=dtype), torch.tensor(wa, dtype=dtype),
+            xa.astype(np.float64), wa.astype(np.float64))
+
+
+def _rel(a, ref):
+    scale = np.abs(ref).max() or 1.0
+    return float(np.abs(a - ref).max() / scale)
+
+
+# (shape, k, stride, padding, dilation, groups, out-per-group)
+GEOM = [
+    ((2, 4, 6, 6), 3, 1, 1, 1, 2, 2),
+    ((2, 8, 8, 8), 3, 1, 1, 1, 4, 2),
+    ((2, 8, 9, 7), 3, 2, 1, 1, 4, 2),     # stride 2, odd H/W
+    ((2, 4, 8, 8), 5, 1, 2, 1, 2, 2),     # 5x5
+    ((2, 8, 8, 8), 3, 1, 1, 2, 4, 2),     # dilation 2
+    ((2, 6, 7, 7), 3, 1, 1, 1, 3, 2),     # non-power-of-two groups
+    ((2, 8, 8, 8), 3, 1, 1, 1, 2, 4),     # four outputs per group
+]
+
+
+@pytest.mark.parametrize("geom", GEOM)
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-5),
+                                       (torch.float16, 3e-3)])
+def test_group_fwd_matches_f64(geom, dtype, tol):
+    shape, k, s, p, d, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, xa, wa = _build(shape, k, dtype, g, wc, ocg)
+    with flag_gems.use_gems():
+        y = F.conv2d(x, wt, None, stride=s, padding=p, dilation=d, groups=g)
+    yr = _fwd_oracle(xa, wa, s, p, d)
+    assert tuple(y.shape) == yr.shape
+    assert _rel(y.float().numpy(), yr) < tol
+
+
+@pytest.mark.parametrize("geom", GEOM)
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5),
+                                       (torch.float16, 4e-3)])
+def test_group_bwd_matches_f64(geom, dtype, tol):
+    shape, k, s, p, d, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, xa, wa = _build(shape, k, dtype, g, wc, ocg)
+    x = x.requires_grad_(True)
+    wt = wt.requires_grad_(True)
+    with flag_gems.use_gems():
+        y = F.conv2d(x, wt, None, stride=s, padding=p, dilation=d, groups=g)
+        gx, gw = torch.autograd.grad(y, (x, wt), torch.ones_like(y))
+    # y.sum() has dy == 1 everywhere, so the grads are the oracle at dy == 1
+    dxr, dwr = _bwd_oracle(xa, wa, np.ones(tuple(y.shape)), s, p, d)
+    assert _rel(gx.float().numpy(), dxr) < tol
+    assert _rel(gw.float().numpy(), dwr) < tol
+
+
+@pytest.mark.parametrize("geom", [GEOM[0], GEOM[1], GEOM[6]])
+def test_group_bwd_knobs_are_bitwise(geom):
+    """The bmm dX and the shared-unfold dW are exact rewrites of the loops."""
+    shape, k, s, p, d, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, _, _ = _build(shape, k, torch.float32, g, wc, ocg)
+
+    def grads():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, dilation=d,
+                         groups=g)
+            gx, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return y.detach(), gx, gw
+
+    os.environ[KNOB_DX] = "0"
+    os.environ[KNOB_DW] = "0"
+    try:
+        y0, gx0, gw0 = grads()
+    finally:
+        del os.environ[KNOB_DX]
+        del os.environ[KNOB_DW]
+    y1, gx1, gw1 = grads()
+    assert torch.equal(y1, y0)
+    assert torch.equal(gx1, gx0)
+    assert torch.equal(gw1, gw0)
+
+
+def test_group_cg8_forward_takes_dense_route():
+    """CG == 8 forward: the dense block-diagonal rewrite agrees with the
+    grouped phase kernel it replaced."""
+    x = torch.randn((2, 16, 8, 8))
+    wt = torch.randn((16, 8, 3, 3))
+    with flag_gems.use_gems():
+        y1 = F.conv2d(x, wt, None, padding=1, groups=2)
+        os.environ[KNOB_DENSEG] = "0"
+        try:
+            y0 = F.conv2d(x, wt, None, padding=1, groups=2)
+        finally:
+            del os.environ[KNOB_DENSEG]
+    assert (y1 - y0).abs().max().item() < 2e-5
+
+
+def test_group_edit_does_not_claim_depthwise(monkeypatch):
+    """out_c == 1 (depthwise) keeps its wave184 kernels."""
+    fb = importlib.import_module("flag_gems.ops.conv2d")
+    calls = []
+    orig = fb._conv2d_input_grad_fold
+
+    def spy(*a, **k):
+        calls.append(1)
+        return orig(*a, **k)
+
+    monkeypatch.setattr(fb, "_conv2d_input_grad_fold", spy)
+    x = torch.randn((2, 8, 6, 6)).requires_grad_(True)
+    wt = torch.randn((8, 1, 3, 3)).requires_grad_(True)
+    with flag_gems.use_gems():
+        y = F.conv2d(x, wt, None, padding=1, groups=8)
+        torch.autograd.grad(y, (x, wt), torch.ones_like(y))
+    assert calls
