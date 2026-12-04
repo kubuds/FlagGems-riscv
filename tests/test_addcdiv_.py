@@ -41,4 +41,8 @@ def test_addcdiv_(shape, dtype):
     with flag_gems.use_gems():
         res_out = res_inp.addcdiv_(t1, t2, value=v)
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    # wave182: f16 randn on this build lands on exact zeros often enough
+    # (~7e-4) that 0/0 happens a few times per large shape; both sides then
+    # produce NaN at the same indices (verified 8/8 and 5/5 on the two large
+    # POINTWISE_SHAPES), so a NaN pair is agreement, not a mismatch.
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)

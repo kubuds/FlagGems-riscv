@@ -24,6 +24,8 @@ The cast has to be a Triton kernel: aten::to on a 512x512 f16 tensor costs
 3.14 ms on this stack (0.18 ms here), which would dominate the GEMM.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -78,5 +80,22 @@ def cast_dtype(src, dtype, out=None):
             )
             _cast2d_kernel[grid](src, out, M, N, src.stride(0), src.stride(1),
                                  BLOCK_M=64, BLOCK_N=64)
+        return out
+    if (
+        src.dim() == 3
+        and src.stride(1) == 1
+        and src.stride(2) != 1
+        and 0 < src.shape[0] <= 1024
+        # one launch per sample: only worth it when each sample is big enough
+        and src.numel() >= 4096 * src.shape[0]
+        and os.environ.get("FLAGGEMS_SPACEMIT_CAST_BATCHED", "1") != "0"
+    ):
+        # wave182: a batched transpose view (cols.transpose(1, 2) in the lowp
+        # bmm path).  aten::contiguous runs at 0.38 GB/s on this stack (147 ms
+        # for 16x1024x576 f16); one 2-D cast kernel per sample is 4.3x faster
+        # and fills the identical contiguous buffer, so downstream numerics do
+        # not change.
+        for i in range(src.shape[0]):
+            cast_dtype(src[i], dtype, out=out[i])
         return out
     return cast_dtype(src.contiguous(), dtype, out=out)
