@@ -193,6 +193,161 @@ def dw_weight_grad(x, out_grad, kh, kw, stride, padding, dilation, groups):
     return part.sum(dim=0)
 
 
+# dX of a grouped conv straight from dY, with no patch matrix and no fold
+# (wave188).
+#
+# The fold path writes cols (n, g*KK, L) - 18.9 MB at (8,64,32,32) g16 oc64 -
+# and reads it back: 15.1 ms for the bmm plus 9.0 ms for F.fold, and both are
+# dispatch-bound (the bmm moves 4 KB per program).  This kernel instead gathers
+# dY per tap into dX: 2 MB written instead of 19 MB written + 19 MB read.
+#
+# The gather stays affine because dY is copied once into a halo layout: every
+# row keeps (KW-1)*DW zero guard columns and the channel has a (KH-1)*DH zero
+# rows of prefix, so a tap is a constant flat offset
+#
+#     dX[c, r, w] = sum_{ky,kx,o} W[o, c, ky, kx] * DY[o, r*W2 + w + off(ky,kx)]
+#
+# and no load needs a mask or a per-lane division.  The SAME block computes all
+# IC channels of the group, so the 36 dY loads are shared (a per-channel
+# program would read four times as much and is slower at every geometry).
+#
+# Rows per program is picked so that ICP*RB*BW stays near 2048 lanes: 4096
+# spills (RB32 measured 3.4x slower than RB16 at (8,64,32,32)).
+@libentry()
+@triton.jit
+def _dx_direct_kernel(
+    DY, W, DX,
+    G: tl.constexpr, OG: tl.constexpr, IC: tl.constexpr, ICP: tl.constexpr,
+    IH: tl.constexpr, IW: tl.constexpr, W2: tl.constexpr, LS: tl.constexpr,
+    OFF0: tl.constexpr, KH: tl.constexpr, KW: tl.constexpr,
+    DH: tl.constexpr, DW: tl.constexpr, RB: tl.constexpr, BW: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    g = ng % G
+    r0 = tl.program_id(1) * RB
+    icr1 = tl.arange(0, ICP)
+    icm = icr1 < IC
+    r = (r0 + tl.arange(0, RB))[:, None]
+    c = tl.arange(0, BW)[None, :]
+    lin = r * W2 + c
+    dbase = DY + ng * OG * LS
+    acc = tl.zeros((ICP, RB, BW), tl.float32)
+    for ky in tl.static_range(KH):
+        for kx in tl.static_range(KW):
+            off = OFF0 - ky * DH * W2 - kx * DW
+            for o in range(OG):
+                dv = tl.load(dbase + o * LS + lin + off).to(tl.float32)
+                wv = tl.load(W + ((g * OG + o) * IC + icr1) * (KH * KW)
+                             + ky * KW + kx, mask=icm, other=0.0).to(tl.float32)
+                acc += wv[:, None, None] * dv[None, :, :]
+    tl.store(DX + ng * IC * (IH * IW) + icr1[:, None, None] * (IH * IW)
+             + (r * IW + c)[None, :, :],
+             acc.to(DX.type.element_ty),
+             mask=icm[:, None, None] & (r[None, :, :] < IH)
+             & (c[None, :, :] < IW))
+
+
+@libentry()
+@triton.jit
+def _dx_halo_copy_kernel(
+    DY, DYP,
+    PT: tl.constexpr, PL: tl.constexpr, IH: tl.constexpr, IW: tl.constexpr,
+    W2: tl.constexpr, LS: tl.constexpr, RB: tl.constexpr, BW: tl.constexpr,
+    EXACT: tl.constexpr,
+):
+    """Copy dY rows into the halo layout (the caller zeroed the buffer)."""
+    pid = tl.program_id(0)
+    r0 = tl.program_id(1) * RB
+    r = (r0 + tl.arange(0, RB))[:, None]
+    c = tl.arange(0, BW)[None, :]
+    if EXACT:
+        v = tl.load(DY + pid * IH * IW + r * IW + c)
+        tl.store(DYP + pid * LS + (PT + r) * W2 + PL + c, v)
+    else:
+        m = (r < IH) & (c < IW)
+        v = tl.load(DY + pid * IH * IW + r * IW + c, mask=m, other=0.0)
+        tl.store(DYP + pid * LS + (PT + r) * W2 + PL + c, v, mask=m)
+
+
+def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
+              groups, out_dtype):
+    """Input gradient of a same-size grouped conv without cols/fold.
+
+    Gate (caller checks it): stride 1, OH == IH, OW == IW, OG > 1, sizes fit.
+    """
+    og = out_grad.shape[1] // groups
+    acc_dtype = (
+        torch.float32
+        if out_dtype in (torch.float16, torch.bfloat16)
+        else out_dtype
+    )
+    dy = out_grad if out_grad.dtype == acc_dtype else out_grad.to(acc_dtype)
+    if not dy.is_contiguous():
+        dy = dy.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    w2 = iw + (kw - 1) * dw
+    pt = (kh - 1) * dh
+    pl = (kw - 1) * dw
+    p0 = pt * w2 + pl
+    rb = max(1, min(2048 // (triton.next_power_of_2(ic) * triton.next_power_of_2(iw)),
+                    triton.next_power_of_2(ih)))
+    bw = triton.next_power_of_2(iw)
+    p1 = (rb + 2) * w2 + bw + (kw - 1) * dw + 1
+    ls = p0 + ih * w2 + p1
+    # The halo buffer has to be built by our own kernels: with flag_gems
+    # enabled, `torch.zeros` + a rank-5 strided `.copy_()` fall into the generic
+    # pointwise copy, which scalarises on the stride arithmetic and costs 14 ms
+    # for the 2.4 MB at (8,64,32,32) - the whole gain of this route.
+    dyp = torch.empty((in_n * groups, og, ls), dtype=acc_dtype,
+                      device=out_grad.device)
+    n_el = dyp.numel()
+    ihp = triton.next_power_of_2(ih)
+    exact = ihp == ih and bw == iw
+    with torch_device_fn.device(out_grad.device):
+        _fill_scalar_kernel[(triton.cdiv(n_el, 8192),)](dyp, n_el, 0.0,
+                                                        BLOCK=8192)
+        _dx_halo_copy_kernel[(in_n * groups * og, triton.cdiv(ih, min(ihp, 32)))](
+            dy,
+            dyp,
+            PT=pt,
+            PL=pl,
+            IH=ih,
+            IW=iw,
+            W2=w2,
+            LS=ls,
+            RB=min(ihp, 32),
+            BW=bw,
+            EXACT=exact,
+            num_warps=2,
+        )
+    dx = torch.empty((in_n, groups * ic, ih, iw), dtype=out_dtype,
+                     device=out_grad.device)
+    with torch_device_fn.device(out_grad.device):
+        _dx_direct_kernel[(in_n * groups, triton.cdiv(ih, rb))](
+            dyp,
+            weight,
+            dx,
+            G=groups,
+            OG=og,
+            IC=ic,
+            ICP=triton.next_power_of_2(ic),
+            IH=ih,
+            IW=iw,
+            W2=w2,
+            LS=ls,
+            OFF0=p0 + ph * w2 + pw,
+            KH=kh,
+            KW=kw,
+            DH=dh,
+            DW=dw,
+            RB=rb,
+            BW=bw,
+            num_warps=2,
+        )
+    return dx
+
+
 @libentry()
 @triton.jit
 def fused_im2col_bmm_kernel(

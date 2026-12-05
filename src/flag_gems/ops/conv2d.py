@@ -569,6 +569,45 @@ def _conv2d_input_grad_fold(
     )
     to_acc = _acc_cast_fn()
     w2 = to_acc(weight.reshape(groups, og, kk), acc_dtype)
+    # wave188: for a same-size grouped conv (stride 1, OH == IH, OW == IW) the
+    # patch matrix + col2im pair is two 18.9 MB passes over a buffer nothing
+    # else reads.  The direct gather kernel writes dX (2 MB) once and is
+    # 1.1-1.65x faster at every geometry measured (14.9 vs 24.5 ms at
+    # (8,64,32,32) g16 oc64); see dx_direct in the spacemit backend.
+    # FLAGGEMS_SPACEMIT_CONV_DX_DIRECT=0 restores the fold path.
+    if (
+        os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_DIRECT", "1") != "0"
+        and sh == 1
+        and sw == 1
+        and oh == in_h
+        and ow == in_w
+        and groups > 1
+        and 1 < og <= 4
+        and out_dtype is torch.float32
+        and in_h * in_w >= 900
+        and triton.next_power_of_2(in_c) * triton.next_power_of_2(in_w) <= 4096
+    ):
+        try:
+            from flag_gems.runtime.backend._spacemit.ops.conv2d import dx_direct
+        except ImportError:
+            dx_direct = None
+        if dx_direct is not None:
+            return dx_direct(
+                out_grad,
+                weight,
+                in_n,
+                in_c,
+                in_h,
+                in_w,
+                kh,
+                kw,
+                ph,
+                pw,
+                dh,
+                dw,
+                groups,
+                out_dtype,
+            )
     cols = torch.empty(
         in_n, groups * kk, length, dtype=acc_dtype, device=out_grad.device
     )

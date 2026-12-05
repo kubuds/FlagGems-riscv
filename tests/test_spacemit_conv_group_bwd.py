@@ -51,6 +51,7 @@ KNOB_DX = "FLAGGEMS_SPACEMIT_CONV_DX_BMM_G"
 KNOB_DW = "FLAGGEMS_SPACEMIT_CONV_WGRAD_SHUNFOLD"
 KNOB_WBATCH = "FLAGGEMS_SPACEMIT_CONV_WGRAD_BATCH"
 KNOB_DENSEG = "FLAGGEMS_SPACEMIT_CONV_DENSEG"
+KNOB_DXD = "FLAGGEMS_SPACEMIT_CONV_DX_DIRECT"
 
 
 def _taps(oh, ow, h, w, k, s, p, d):
@@ -184,15 +185,50 @@ def test_group_bwd_knobs_are_bitwise(geom):
 
     os.environ[KNOB_DX] = "0"
     os.environ[KNOB_DW] = "0"
+    os.environ[KNOB_DXD] = "0"
     try:
         y0, gx0, gw0 = grads()
     finally:
         del os.environ[KNOB_DX]
         del os.environ[KNOB_DW]
+        del os.environ[KNOB_DXD]
     y1, gx1, gw1 = grads()
     assert torch.equal(y1, y0)
     assert torch.equal(gx1, gx0)
     assert torch.equal(gw1, gw0)
+
+
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5),
+                                       (torch.float16, 4e-3)])
+def test_dx_direct_matches_fold(dtype, tol):
+    """wave188: the direct dX gather agrees with the cols+fold path.
+
+    The geometry has to clear the route's gate (same-size output, >= 900
+    pixels, more than one output per group), so it is bigger than the GEOM
+    cases above.
+    """
+    shape, k, s, p, d, g, ocg = (1, 32, 30, 30), 3, 1, 1, 1, 8, 4
+    wc = shape[1] // g
+    x, wt, xa, wa = _build(shape, k, dtype, g, wc, ocg)
+
+    def gx_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, dilation=d,
+                         groups=g)
+            gx, _ = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gx
+
+    os.environ[KNOB_DXD] = "0"
+    try:
+        gx_fold = gx_of()
+    finally:
+        del os.environ[KNOB_DXD]
+    gx_direct = gx_of()
+    dxr, _ = _bwd_oracle(xa, wa, np.ones((1, g * ocg, 30, 30)), s, p, d)
+    assert _rel(gx_direct.float().numpy(), dxr) < tol
+    assert _rel(gx_direct.float().numpy(), gx_fold.float().numpy()) < tol
 
 
 @pytest.mark.parametrize("geom", GEOM)
