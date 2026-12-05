@@ -266,6 +266,7 @@ _ROUTE_ENV_KEYS = (
     "FLAGGEMS_SPACEMIT_CONV_1X1GT", "FLAGGEMS_SPACEMIT_CONV_1X1GT16",
     "FLAGGEMS_SPACEMIT_CONV_1X1S2G", "FLAGGEMS_SPACEMIT_CONV_STEM",
     "FLAGGEMS_SPACEMIT_CONV_IM2COL3", "FLAGGEMS_SPACEMIT_CONV_OG1",
+    "FLAGGEMS_SPACEMIT_CONV_GTAP",
 )
 _ROUTE_CACHE = {}
 _ROUTE_CACHE_MAX = 1024
@@ -3297,6 +3298,57 @@ def _dense_group_weight(weight, groups):
     return dense
 
 
+def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
+                      groups, xd, wd) -> bool:
+    """wave189: thin grouped 3x3 stride-1 forward as one tap kernel.
+
+    The only route these shapes had is `dense_g_applies` below (or the 32-lane
+    group kernel when the dense rewrite is off): a block-diagonal dense weight
+    with groups x the MACs (302M against 18.9M of real work at
+    (8,64,32,32) g16 oc64) whose tap kernel streams the whole C channel axis
+    per tap, against 9 taps over CG channels here.  Interleaved A/B in one
+    process, ms (dense -> tap): (8,64,32,32) g16 oc64 34.7 -> 15.8,
+    (8,64,56,56) 84.9 -> 55.3, (8,128,28,28) g16 oc128 171.5 -> 62.7,
+    (8,32,32,32) g16 oc64 25.9 -> 7.2, (8,64,32,32) g8 oc16 91.7 -> 33.2,
+    (8,128,32,32) g16 oc128 188.2 -> 66.8, (4,64,64,64) g16 oc64 54.0 ->
+    31.0, (2,64,112,112) g16 oc64 79.2 -> 51.4.
+
+    The class is gated to the measured band because the two sides scale
+    differently: dense cost grows with c (K axis) while the tap kernel's load
+    volume grows with cg only, so CG is nearly free but wide OG is not (the
+    acc is (OGP, RB, BW) and RB shrinks as OG grows).  Measured losses kept
+    out: CG 4 / OG 2 1.01x and OG 16 0.75x, CG 8 / OG 8 at c=64 0.57-1.02x
+    (16x16, 32x32, 56x56), pad 2 0.95x.  FLAGGEMS_SPACEMIT_CONV_GTAP=0 pins
+    the old route.
+    """
+    if groups <= 1 or groups >= c or groups >= oc:
+        return False
+    if c % groups or oc % groups:
+        return False
+    cg, og = c // groups, oc // groups
+    if cg not in (2, 4, 8) or not (2 <= og <= 16):
+        return False
+    if kh != 3 or kw != 3 or sh != 1 or sw != 1 or dh != 1 or dw != 1:
+        return False
+    if ph != pw or ph > 1:
+        return False
+    if oh * ow < 256:
+        return False
+    if n * oc * oh * ow * cg * kh * kw < (1 << 20):
+        return False
+    if xd != torch.float32 or wd != torch.float32:
+        return False
+    if n * groups * cg * (oh + 2 * ph) * (ow + 2 * pw) * 4 > (64 << 20):
+        return False
+    if cg == 4 and not (4 <= og <= 8):
+        return False
+    if cg == 8 and og > 4 and (c < 96 or oh * ow < 512):
+        return False
+    if _env_str("FLAGGEMS_SPACEMIT_CONV_GTAP", "1") == "0":
+        return False
+    return True
+
+
 def dense_g_applies(n, c, oc, oh, ow, kh, kw, sh, sw, groups, dil_h=1,
                     dil_w=1) -> bool:
     """wave81: grouped conv so thin that a dense block-diagonal weight wins.
@@ -4281,6 +4333,16 @@ def conv2d_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH=1, SW=1, groups=
         return _conv_mp_gemm_g(input, weight, bias, OH, OW, pad_h, pad_w,
                                KH, KW, SH, SW, groups, dil_h, dil_w,
                                out_dtype=_out_dtype)
+    # wave189: thin grouped 3x3 stride-1 runs the group directly off a padded
+    # input plane (one tap load per IC channel, broadcast over the group's
+    # output rows) instead of the dense block-diagonal weight below, which
+    # multiplies the MACs by groups/OGP and streams C channels per tap.
+    if (groups > 1 and _out_dtype is None
+            and group_tap_applies(N, C, OC, OH, OW, KH, KW, SH, SW,
+                                  pad_h, pad_w, dil_h, dil_w, groups,
+                                  input.dtype, weight.dtype)):
+        from .conv2d import fwd_group_tap
+        return fwd_group_tap(input, weight, bias, pad_h, pad_w, OH, OW, groups)
     # wave81: CG below the lane floor goes dense (block-diagonal weight, one
     # launch over the whole channel axis).  Everything below this point is a
     # grouped route; the dense rewrite is exact and hands the shape back to the

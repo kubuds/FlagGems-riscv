@@ -350,6 +350,128 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
 
 @libentry()
 @triton.jit
+def _fwd_group_tap_kernel(
+    XP, W, BIAS, Y,
+    G: tl.constexpr, OG: tl.constexpr, OGP: tl.constexpr, IC: tl.constexpr,
+    OH: tl.constexpr, OW: tl.constexpr, W2: tl.constexpr, LS: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr, DH: tl.constexpr, DW: tl.constexpr,
+    RB: tl.constexpr, BW: tl.constexpr, HAS_BIAS: tl.constexpr,
+):
+    """Forward of a thin grouped 3x3 conv off a zero-padded input plane."""
+    ng = tl.program_id(0)
+    g = ng % G
+    r0 = tl.program_id(1) * RB
+    ocr = tl.arange(0, OGP)
+    ocm = ocr < OG
+    r = (r0 + tl.arange(0, RB))[:, None]
+    c = tl.arange(0, BW)[None, :]
+    lin = r * W2 + c
+    xbase = XP + ng * IC * LS
+    acc = tl.zeros((OGP, RB, BW), tl.float32)
+    for ky in tl.static_range(KH):
+        for kx in tl.static_range(KW):
+            off = ky * DH * W2 + kx * DW
+            for ic in tl.static_range(IC):
+                xv = tl.load(xbase + ic * LS + lin + off).to(tl.float32)
+                wv = tl.load(W + ((g * OG + ocr) * IC + ic) * (KH * KW)
+                             + ky * KW + kx, mask=ocm, other=0.0).to(tl.float32)
+                acc += wv[:, None, None] * xv[None, :, :]
+    if HAS_BIAS:
+        bv = tl.load(BIAS + g * OG + ocr, mask=ocm, other=0.0).to(tl.float32)
+        acc += bv[:, None, None]
+    tl.store(Y + ng * OG * (OH * OW)
+             + ocr[:, None, None] * (OH * OW) + (r * OW + c)[None, :, :],
+             acc.to(Y.type.element_ty),
+             mask=ocm[:, None, None] & (r[None, :, :] < OH)
+             & (c[None, :, :] < OW))
+
+
+def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
+    """Grouped conv forward as a tap gather over a padded input plane (wave189).
+
+    Every existing route for a thin group (CG <= 16) is the dense
+    block-diagonal rewrite: 16x the MACs at CG=4 (302M against 18.9M at
+    (8,64,32,32) g16 oc64) and a tap kernel that streams the full C channel
+    axis per tap.  Here one program owns (sample, group, RB rows); the acc is
+    (OGP, RB, BW), each tap loads the padded input plane once per IC channel
+    and broadcasts it over the OGP output rows of the group, so only the real
+    MACs are issued and the input is read 9 taps deep instead of C deep.
+
+    The plane is built by the same fill + row copy pair as the dX halo: F.pad
+    costs 16.3 ms at (8,64,32,32) because the generic pad kernel scalarises
+    the 34-wide rows, while the fill+copy pair measures 0.9 ms there and
+    5.1 ms at 56x56.
+
+    Gate (caller checks it): 3x3 stride 1, dilation 1, CG in {2,4,8},
+    2 <= OG <= 16, f32.
+    """
+    n, c, ih, iw = input.shape
+    oc = weight.shape[0]
+    cg = c // groups
+    og = oc // groups
+    ogp = triton.next_power_of_2(og)
+    w2 = iw + 2 * pad_w
+    bw = triton.next_power_of_2(max(iw, ow))
+    rb = max(1, min(2048 // (ogp * bw), triton.next_power_of_2(ih)))
+    ls = (ih + 2 * pad_h) * w2 + bw + 8
+    if not input.is_contiguous():
+        input = input.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    if bias is not None and not bias.is_contiguous():
+        bias = bias.contiguous()
+    xp = torch.empty((n * groups, cg, ls), dtype=torch.float32,
+                     device=input.device)
+    n_el = xp.numel()
+    ihp = triton.next_power_of_2(ih)
+    exact = ihp == ih and bw == iw
+    with torch_device_fn.device(input.device):
+        _fill_scalar_kernel[(triton.cdiv(n_el, 8192),)](xp, n_el, 0.0,
+                                                        BLOCK=8192)
+        _dx_halo_copy_kernel[(n * groups * cg,
+                              triton.cdiv(ih, min(ihp, 32)))](
+            input,
+            xp,
+            PT=pad_h,
+            PL=pad_w,
+            IH=ih,
+            IW=iw,
+            W2=w2,
+            LS=ls,
+            RB=min(ihp, 32),
+            BW=bw,
+            EXACT=exact,
+            num_warps=2,
+        )
+    y = torch.empty((n, oc, oh, ow), dtype=torch.float32, device=input.device)
+    with torch_device_fn.device(input.device):
+        _fwd_group_tap_kernel[(n * groups, triton.cdiv(oh, rb))](
+            xp,
+            weight,
+            bias if bias is not None else weight,
+            y,
+            G=groups,
+            OG=og,
+            OGP=ogp,
+            IC=cg,
+            OH=oh,
+            OW=ow,
+            W2=w2,
+            LS=ls,
+            KH=weight.shape[2],
+            KW=weight.shape[3],
+            DH=1,
+            DW=1,
+            RB=rb,
+            BW=bw,
+            HAS_BIAS=(bias is not None),
+            num_warps=2,
+        )
+    return y
+
+
+@libentry()
+@triton.jit
 def fused_im2col_bmm_kernel(
     input_ptr,
     weight_ptr,

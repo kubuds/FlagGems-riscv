@@ -1,0 +1,196 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The grouped-conv forward tap route (wave189).
+
+Thin grouped 3x3 stride-1 convs used to run through the dense block-diagonal
+rewrite (``dense_g_applies``): groups x the MACs of the real convolution and a
+tap kernel that streams the whole C channel axis per tap.  The new route
+(``_spacemit/ops/conv2d.py: fwd_group_tap``) runs one program per
+(sample, group, row block), loads the zero-padded input plane once per IC
+channel per tap, and broadcasts over the group's output rows.
+
+Measured interleaved A/B, ms (dense -> tap): (8,64,32,32) g16 oc64 34.7 ->
+15.8, (8,64,56,56) 84.9 -> 55.3, (8,128,28,28) g16 oc128 171.5 -> 62.7,
+(8,32,32,32) g16 oc64 25.9 -> 7.2, (8,64,32,32) g8 oc16 91.9 -> 33.1,
+(8,128,32,32) g16 oc128 187.6 -> 66.9.  Regression guard: pad 2, CG 4 / OG
+16, CG 8 / OG 8 at c=64 and 16x16 stay on the old route (0.57-1.00x).
+
+The oracle is a numpy float64 grouped convolution, because this backend has no
+f64 conv2d and its CPU reference path is unusably slow.
+"""
+
+import importlib
+import os
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+import flag_gems
+
+conv_mod = importlib.import_module("flag_gems.ops.conv2d")
+fast_mod = importlib.import_module(
+    "flag_gems.runtime.backend._spacemit.ops.conv2d_fast")
+
+pytestmark = pytest.mark.skipif(
+    getattr(flag_gems, "vendor_name", "spacemit") != "spacemit",
+    reason="the grouped-conv tap route is a spacemit-backend op",
+)
+
+KNOB = "FLAGGEMS_SPACEMIT_CONV_GTAP"
+
+
+def _oracle(x, w, b, p):
+    """f64 grouped forward, one einsum per (group, tap)."""
+    xn = x.double().numpy()
+    wn = w.double().numpy()
+    n, c, h, ww = xn.shape
+    oc, cg, kh, kw = wn.shape
+    groups = c // cg
+    og = oc // groups
+    oh = h + 2 * p - kh + 1
+    ow = ww + 2 * p - kw + 1
+    xp = np.pad(xn, ((0, 0), (0, 0), (p, p), (p, p)))
+    y = np.zeros((n, oc, oh, ow))
+    for gi in range(groups):
+        xs = xp[:, gi * cg:(gi + 1) * cg]
+        ws = wn[gi * og:(gi + 1) * og]
+        for i in range(kh):
+            for j in range(kw):
+                sl = xs[:, :, i:i + oh, j:j + ow]
+                y[:, gi * og:(gi + 1) * og] += np.einsum(
+                    "nchw,oc->nohw", sl, ws[:, :, i, j], optimize=True)
+    if b is not None:
+        y += b.double().numpy()[None, :, None, None]
+    return torch.from_numpy(y)
+
+
+def _rel(got, want):
+    d = (got.float() - want.float()).abs().max().item()
+    s = want.float().abs().max().item()
+    return d / s if s > 0 else d
+
+
+def _gate(n, c, oc, oh, ow, groups, p=1, k=3, s=1, dtype=torch.float32):
+    return fast_mod.group_tap_applies(
+        n, c, oc, oh, ow, k, k, s, s, p, p, 1, 1, groups, dtype, dtype)
+
+
+def test_gate_boundaries():
+    # measured wins
+    assert _gate(8, 64, 64, 32, 32, 16)
+    assert _gate(8, 64, 64, 56, 56, 16)
+    assert _gate(8, 128, 128, 28, 28, 16)
+    assert _gate(8, 32, 64, 32, 32, 16)      # CG 2
+    assert _gate(8, 64, 32, 32, 32, 8)       # CG 8 / OG 4
+    assert _gate(8, 96, 96, 28, 28, 12)      # CG 8 / OG 8 with c >= 96
+    assert _gate(8, 128, 128, 32, 32, 16)    # CG 8 / OG 8, c=128
+    assert _gate(8, 64, 64, 32, 32, 16, p=0)
+
+    # measured losses / outside the band
+    assert not _gate(8, 64, 64, 32, 32, 16, p=2)   # 0.95x
+    assert not _gate(8, 64, 256, 32, 32, 16)       # OG 16, 0.75x
+    assert not _gate(8, 64, 64, 32, 32, 8)         # CG 8 / OG 8 at c=64
+    assert not _gate(8, 64, 64, 16, 16, 8)         # 0.57x
+    assert not _gate(8, 64, 32, 32, 32, 16)        # OG 2, 1.01x
+    assert not _gate(8, 64, 64, 14, 14, 16)        # below the pixel floor
+    assert not _gate(8, 64, 64, 32, 32, 16, dtype=torch.float16)
+    # kernel size and stride classes the kernel does not serve
+    assert not _gate(8, 64, 64, 32, 32, 16, k=5)
+    assert not _gate(8, 64, 64, 32, 32, 16, s=2)
+
+
+@pytest.mark.parametrize("shape,oc,groups,p,bias", [
+    ((4, 32, 16, 16), 32, 8, 1, False),
+    ((4, 64, 16, 16), 64, 16, 1, True),
+    ((2, 32, 32, 32), 64, 16, 1, False),
+    ((2, 32, 32, 32), 64, 16, 0, True),
+    ((2, 96, 28, 28), 96, 12, 1, False),
+    ((4, 64, 16, 16), 32, 8, 1, False),
+])
+def test_forward_matches_f64(shape, oc, groups, p, bias):
+    n, c, h, w = shape
+    gen = torch.Generator().manual_seed(31)
+    x = torch.randn(shape, generator=gen)
+    wt = (torch.randn((oc, c // groups, 3, 3), generator=gen) * 0.1)
+    b = torch.randn(oc, generator=gen) * 0.1 if bias else None
+
+    old = os.environ.get(KNOB)
+    try:
+        with flag_gems.use_gems():
+            os.environ[KNOB] = "0"
+            y0 = F.conv2d(x, wt, b, stride=1, padding=p, groups=groups)
+            os.environ[KNOB] = "1"
+            y1 = F.conv2d(x, wt, b, stride=1, padding=p, groups=groups)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB, None)
+        else:
+            os.environ[KNOB] = old
+
+    ry = _oracle(x, wt, b, p)
+    assert y0.shape == y1.shape == ry.shape
+    assert _rel(y1, ry) <= 1e-5
+    assert _rel(y0, ry) <= 1e-5
+    # both arms are f32; the tap route only reorders the accumulation
+    assert y1.dtype == torch.float32
+
+
+def test_training_forward_matches_f64():
+    """The training forward picks the same route; grads stay identical."""
+    n, c, h, w, oc, groups = 4, 32, 16, 16, 32, 8
+    gen = torch.Generator().manual_seed(7)
+    x = torch.randn(n, c, h, w, generator=gen)
+    wt = (torch.randn((oc, c // groups, 3, 3), generator=gen) * 0.1)
+
+    with flag_gems.use_gems():
+        xg = x.clone().requires_grad_(True)
+        wg = wt.clone().requires_grad_(True)
+        y = F.conv2d(xg, wg, None, stride=1, padding=1, groups=groups)
+        y.sum().backward()
+
+    ry = _oracle(x, wt, None, 1)
+    assert _rel(y, ry) <= 1e-5
+    # dX = dy ones convolved with the flipped weight; check against torch's
+    # reference autograd on the same input (f32 tolerance)
+    xr = x.clone().requires_grad_(True)
+    wr = wt.clone().requires_grad_(True)
+    yr = torch.nn.functional.conv2d(xr, wr, None, stride=1, padding=1,
+                                    groups=groups)
+    yr.sum().backward()
+    assert _rel(y, yr) <= 1e-5
+    assert _rel(xg.grad, xr.grad) <= 1e-4
+    assert _rel(wg.grad, wr.grad) <= 1e-4
+
+
+def test_declined_shape_is_bitwise_unchanged():
+    """Outside the gate the knob must not change a single bit."""
+    gen = torch.Generator().manual_seed(5)
+    x = torch.randn(8, 64, 32, 32, generator=gen)
+    wt = torch.randn(64, 8, 3, 3, generator=gen) * 0.1  # CG 8 / OG 8 at c=64
+    old = os.environ.get(KNOB)
+    outs = {}
+    try:
+        with flag_gems.use_gems():
+            for arm in ("0", "1"):
+                os.environ[KNOB] = arm
+                outs[arm] = F.conv2d(x, wt, None, stride=1, padding=1,
+                                     groups=8)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB, None)
+        else:
+            os.environ[KNOB] = old
+    assert torch.equal(outs["0"], outs["1"])
