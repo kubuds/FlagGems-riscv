@@ -194,3 +194,59 @@ def test_declined_shape_is_bitwise_unchanged():
         else:
             os.environ[KNOB] = old
     assert torch.equal(outs["0"], outs["1"])
+
+
+KNOB_GF4 = "FLAGGEMS_SPACEMIT_CONV_GF4"
+
+
+@pytest.mark.parametrize("shape,oc,groups", [
+    ((8, 64, 32, 32), 64, 16),
+    ((4, 64, 64, 64), 64, 16),
+    ((2, 64, 32, 32), 64, 16),
+])
+def test_flat4_forward_matches_oracle(shape, oc, groups):
+    """wave190: OG == 4 on power-of-two planes runs the flat 1-D tap route."""
+    gen = torch.Generator().manual_seed(11)
+    x = torch.randn(shape, generator=gen)
+    wt = torch.randn((oc, shape[1] // groups, 3, 3), generator=gen) * 0.1
+    old = os.environ.get(KNOB_GF4)
+    outs = {}
+    try:
+        with flag_gems.use_gems():
+            for arm in ("0", "1"):
+                os.environ[KNOB_GF4] = arm
+                outs[arm] = F.conv2d(x, wt, None, stride=1, padding=1,
+                                     groups=groups)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB_GF4, None)
+        else:
+            os.environ[KNOB_GF4] = old
+    ry = _oracle(x, wt, None, 1)
+    assert _rel(outs["1"], ry) <= 1e-5
+    assert _rel(outs["0"], ry) <= 1e-5
+    # only the accumulation order changes between the two arms
+    assert _rel(outs["1"], outs["0"]) <= 1e-5
+
+
+def test_flat4_declined_shapes_are_bitwise_unchanged():
+    """pad 0 (OH != IH) and 56x56 (not a power of two) stay on wave189."""
+    gen = torch.Generator().manual_seed(3)
+    cases = [((8, 64, 32, 32), 0), ((8, 64, 56, 56), 1)]
+    old = os.environ.get(KNOB_GF4)
+    try:
+        with flag_gems.use_gems():
+            for shape, p in cases:
+                x = torch.randn(shape, generator=gen)
+                wt = torch.randn((64, 4, 3, 3), generator=gen) * 0.1
+                outs = {}
+                for arm in ("0", "1"):
+                    os.environ[KNOB_GF4] = arm
+                    outs[arm] = F.conv2d(x, wt, None, stride=1, padding=p,
+                                         groups=16)
+                assert torch.equal(outs["0"], outs["1"]), (shape, p)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB_GF4, None)
+        else:
+            os.environ[KNOB_GF4] = old

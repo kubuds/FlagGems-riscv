@@ -386,6 +386,180 @@ def _fwd_group_tap_kernel(
              & (c[None, :, :] < OW))
 
 
+
+# wave190: grouped conv forward with FLAT 1-D tap loads (OG == 4).
+#
+# The wave189 kernel accumulates into (OGP, RB, BW) and therefore broadcasts a
+# weight vector into every acc row.  This backend answers that broadcast with
+# scalar code: measured 0.4-0.7 GB/s for `wv[:, None] * xv[None, :]` at every
+# block size, against 16-17 GB/s for a plain 1-D FMA at BLOCK >= 2048.  Here
+# each output channel keeps its own 1-D accumulator and a scalar weight, the
+# plane is padded by whole rows only (PT = KH-1 zero rows top and bottom, no
+# column guard), so every tap is ONE constant flat offset into a contiguous
+# run.  Price: for kx != PW the load wraps into the neighbouring row's edge
+# pixels, so a small border kernel rewrites the two edge columns exactly.
+@triton.jit
+def _fwd_flat4_kernel(
+    XP, W, BIAS, Y,
+    G: tl.constexpr, IC: tl.constexpr, IH: tl.constexpr, IW: tl.constexpr,
+    LS: tl.constexpr, PT: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr, RB: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    g = ng % G
+    r0 = tl.program_id(1) * RB
+    idx = r0 * IW + tl.arange(0, RB * IW)
+    xbase = XP + ng * IC * LS
+    ybase = Y + ng * 4 * (IH * IW)
+    acc0 = tl.zeros((RB * IW,), tl.float32)
+    acc1 = tl.zeros((RB * IW,), tl.float32)
+    acc2 = tl.zeros((RB * IW,), tl.float32)
+    acc3 = tl.zeros((RB * IW,), tl.float32)
+    for ic in range(IC):
+        for ky in tl.static_range(KH):
+            for kx in tl.static_range(KW):
+                off = (ky - PH + PT) * IW + (kx - PW)
+                xv = tl.load(xbase + ic * LS + idx + off)
+                acc0 += tl.load(
+                    W + ((g * 4 + 0) * IC + ic) * (KH * KW) + ky * KW + kx
+                ) * xv
+                acc1 += tl.load(
+                    W + ((g * 4 + 1) * IC + ic) * (KH * KW) + ky * KW + kx
+                ) * xv
+                acc2 += tl.load(
+                    W + ((g * 4 + 2) * IC + ic) * (KH * KW) + ky * KW + kx
+                ) * xv
+                acc3 += tl.load(
+                    W + ((g * 4 + 3) * IC + ic) * (KH * KW) + ky * KW + kx
+                ) * xv
+    if HAS_BIAS:
+        acc0 += tl.load(BIAS + g * 4 + 0)
+        acc1 += tl.load(BIAS + g * 4 + 1)
+        acc2 += tl.load(BIAS + g * 4 + 2)
+        acc3 += tl.load(BIAS + g * 4 + 3)
+    tl.store(ybase + idx, acc0)
+    tl.store(ybase + IH * IW + idx, acc1)
+    tl.store(ybase + 2 * IH * IW + idx, acc2)
+    tl.store(ybase + 3 * IH * IW + idx, acc3)
+
+
+@triton.jit
+def _fwd_flat4_border_kernel(
+    XP, W, BIAS, Y,
+    G: tl.constexpr, IC: tl.constexpr, IH: tl.constexpr, IW: tl.constexpr,
+    LS: tl.constexpr, PT: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr, HAS_BIAS: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    o = tl.program_id(1)
+    g = ng % G
+    oc = g * 4 + o
+    r = tl.arange(0, IH)
+    xbase = XP + ng * IC * LS
+    acc0 = tl.zeros((IH,), tl.float32)
+    acc1 = tl.zeros((IH,), tl.float32)
+    for ky in tl.static_range(KH):
+        for kx in tl.static_range(KW):
+            row = (r + ky - PH + PT) * IW
+            for ic in tl.static_range(IC):
+                wv = tl.load(W + (oc * IC + ic) * (KH * KW) + ky * KW + kx)
+                if kx >= PW:
+                    acc0 += wv * tl.load(xbase + ic * LS + row + (kx - PW))
+                if kx <= PW:
+                    acc1 += wv * tl.load(
+                        xbase + ic * LS + row + (IW - 1 + kx - PW)
+                    )
+    if HAS_BIAS:
+        bv = tl.load(BIAS + oc)
+        acc0 += bv
+        acc1 += bv
+    yb = Y + ng * 4 * (IH * IW) + o * (IH * IW)
+    tl.store(yb + r * IW, acc0)
+    tl.store(yb + r * IW + IW - 1, acc1)
+
+
+def fwd_group_flat4(input, weight, bias, pad_h, pad_w, oh, ow, groups):
+    """wave190: OG == 4, 3x3, pad <= 1, IH/IW powers of two, f32 only."""
+    n, c, ih, iw = input.shape
+    oc = weight.shape[0]
+    cg = c // groups
+    kh, kw = weight.shape[2], weight.shape[3]
+    pt = kh - 1
+    # one extra guard row: with PH < PT the right-edge taps of the last output
+    # row land one element past the plane without it
+    ls = (ih + 2 * pt + 1) * iw
+    rb = max(1, 512 // iw)
+    while rb > 1 and ih % rb:
+        rb //= 2
+    if not input.is_contiguous():
+        input = input.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    if bias is not None and not bias.is_contiguous():
+        bias = bias.contiguous()
+    xp = torch.empty((n * groups, cg, ls), dtype=torch.float32,
+                     device=input.device)
+    n_el = xp.numel()
+    with torch_device_fn.device(input.device):
+        _fill_scalar_kernel[(triton.cdiv(n_el, 8192),)](xp, n_el, 0.0,
+                                                        BLOCK=8192)
+        _dx_halo_copy_kernel[(n * groups * cg, triton.cdiv(ih, min(ih, 32)))](
+            input,
+            xp,
+            PT=pt,
+            PL=0,
+            IH=ih,
+            IW=iw,
+            W2=iw,
+            LS=ls,
+            RB=min(ih, 32),
+            BW=iw,
+            EXACT=True,
+            num_warps=2,
+        )
+    y = torch.empty((n, oc, oh, ow), dtype=torch.float32, device=input.device)
+    with torch_device_fn.device(input.device):
+        _fwd_flat4_kernel[(n * groups, ih // rb)](
+            xp,
+            weight,
+            bias if bias is not None else weight,
+            y,
+            G=groups,
+            IC=cg,
+            IH=ih,
+            IW=iw,
+            LS=ls,
+            PT=pt,
+            PH=pad_h,
+            PW=pad_w,
+            KH=kh,
+            KW=kw,
+            RB=rb,
+            HAS_BIAS=(bias is not None),
+            num_warps=2,
+        )
+        _fwd_flat4_border_kernel[(n * groups, 4)](
+            xp,
+            weight,
+            bias if bias is not None else weight,
+            y,
+            G=groups,
+            IC=cg,
+            IH=ih,
+            IW=iw,
+            LS=ls,
+            PT=pt,
+            PH=pad_h,
+            PW=pad_w,
+            KH=kh,
+            KW=kw,
+            HAS_BIAS=(bias is not None),
+            num_warps=1,
+        )
+    return y
+
+
 def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     """Grouped conv forward as a tap gather over a padded input plane (wave189).
 
@@ -409,6 +583,24 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     oc = weight.shape[0]
     cg = c // groups
     og = oc // groups
+    # wave190: flat 1-D tap route (see _fwd_flat4_kernel) for OG == 4 on
+    # power-of-two planes; every other geometry keeps the wave189 kernel.
+    if (
+        og == 4
+        and cg >= 4
+        and weight.shape[2] == 3
+        and weight.shape[3] == 3
+        and ih == triton.next_power_of_2(ih)
+        and iw == triton.next_power_of_2(iw)
+        and ih >= 16
+        and iw >= 16
+        and pad_h == 1
+        and pad_w == 1
+        and input.dtype == torch.float32
+        and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GF4", "1") != "0"
+    ):
+        return fwd_group_flat4(input, weight, bias, pad_h, pad_w, oh, ow,
+                               groups)
     ogp = triton.next_power_of_2(og)
     w2 = iw + 2 * pad_w
     bw = triton.next_power_of_2(max(iw, ow))
