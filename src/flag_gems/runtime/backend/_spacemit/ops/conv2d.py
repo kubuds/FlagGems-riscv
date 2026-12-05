@@ -269,6 +269,126 @@ def _dx_halo_copy_kernel(
         tl.store(DYP + pid * LS + (PT + r) * W2 + PL + c, v, mask=m)
 
 
+@triton.jit
+def _flat_copy_kernel(
+    DST, SRC,
+    DN: tl.constexpr, SN: tl.constexpr, DOFF: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Copy every contiguous SN-element plane of SRC into a DN-strided slot.
+
+    The halo copy above is a (RB, BW) 2-D tile; the same multi-dimensional load
+    path that caps the tap kernels also caps it at 1.3 GB/s, while this flat
+    form moves 4-6 GB/s.
+    """
+    p = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    v = tl.load(SRC + p * SN + i)
+    tl.store(DST + p * DN + DOFF + i, v)
+
+
+# wave191: dX as flat 1-D taps with one accumulator per input channel.
+#
+# wave190 measured what this backend can stream: a pure 1-D contiguous block
+# reaches 16-17 GB/s at BLOCK >= 2048, while the broadcast form
+# `acc += wv[:, None, None] * dv[None, :, :]` used by _dx_direct above runs at
+# 0.4-0.7 GB/s whatever the block shape.  So one program owns IC named 1-D
+# accumulators over a flat chunk of its output plane, every tap is ONE constant
+# flat offset into a plane padded by whole rows only (no column guard), and
+# each (o, ic, tap) weight is a scalar load.
+#
+# Without a column guard the kx != PW taps read into the neighbouring row's
+# edge pixels.  Those lanes are zeroed by multiplying the loaded vector by a
+# precomputed 0/1 float mask: a VALUE op, so the pointer expression stays a
+# plain flat offset and the load still vectorises.  Measured at
+# (8,64,32,32) g16 oc64: 16.8 -> 4.6 ms; `tl.where` on the same mask costs
+# 7.3 ms (the select blocks the fma fusion, the multiply does not).  The
+# multiply turns a NaN/inf in the neighbouring row into NaN here, which cannot
+# spread anywhere the source plane was not already NaN.
+#
+# Chunk size is a cache decision, not a block-size one: the plane slice is
+# re-read KH*KW times, so a chunk of 512 floats (2 KB) stays in L1 and measures
+# 7.2 ms at 32x32 against 15.2 for the whole 1024-element plane.
+@triton.jit
+def _dx_flat4_kernel(
+    DY, W, DX,
+    G: tl.constexpr, OG: tl.constexpr, IC: tl.constexpr,
+    P: tl.constexpr, IW: tl.constexpr, LS: tl.constexpr,
+    PT: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr, CHUNK: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    g = ng % G
+    idx = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)
+    dbase = DY + ng * OG * LS
+    a0 = tl.zeros((CHUNK,), tl.float32)
+    a1 = tl.zeros((CHUNK,), tl.float32)
+    a2 = tl.zeros((CHUNK,), tl.float32)
+    a3 = tl.zeros((CHUNK,), tl.float32)
+    c = idx & (IW - 1)
+    for ky in tl.static_range(KH):
+        for kx in tl.static_range(KW):
+            off = (PT + PH - ky) * IW + (PW - kx)
+            mf = c >= 0
+            if kx > PW:
+                mf = c >= (kx - PW)
+            elif kx < PW:
+                mf = c < IW - (PW - kx)
+            mf = mf.to(tl.float32)
+            for o in range(OG):
+                dv = tl.load(dbase + o * LS + idx + off)
+                if kx != PW:
+                    dv = dv * mf
+                wb = W + ((g * OG + o) * IC) * (KH * KW) + ky * KW + kx
+                a0 += tl.load(wb) * dv
+                a1 += tl.load(wb + KH * KW) * dv
+                a2 += tl.load(wb + 2 * KH * KW) * dv
+                a3 += tl.load(wb + 3 * KH * KW) * dv
+    db = DX + ng * IC * P
+    tl.store(db + idx, a0)
+    tl.store(db + P + idx, a1)
+    tl.store(db + 2 * P + idx, a2)
+    tl.store(db + 3 * P + idx, a3)
+
+
+def dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
+             out_dtype):
+    """Grouped same-size conv input gradient as flat 1-D taps (wave191).
+
+    Gate (caller checks it): IC == 4, stride 1, dilation 1, OH == IH,
+    OW == IW, IH*IW a power of two in [256, 4096], pad == k // 2, f32.
+    """
+    og = out_grad.shape[1] // groups
+    p = ih * iw
+    pt = kh - 1
+    ls = (pt + ih + kh) * iw + kw * 2
+    dy = out_grad
+    if dy.dtype is not torch.float32:
+        dy = dy.float()
+    if not dy.is_contiguous():
+        dy = dy.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    dyp = torch.empty((in_n * groups, og, ls), dtype=torch.float32,
+                      device=out_grad.device)
+    with torch_device_fn.device(out_grad.device):
+        n_el = dyp.numel()
+        _fill_scalar_kernel[(triton.cdiv(n_el, 8192),)](dyp, n_el, 0.0,
+                                                        BLOCK=8192)
+        blk = min(p, 2048)
+        _flat_copy_kernel[(in_n * groups * og, p // blk)](
+            dyp, dy, DN=ls, SN=p, DOFF=pt * iw, BLOCK=blk, num_warps=2)
+    dx = torch.empty((in_n, groups * ic, ih, iw), dtype=out_dtype,
+                     device=out_grad.device)
+    chunk = min(1024, max(128, p // 2))
+    with torch_device_fn.device(out_grad.device):
+        _dx_flat4_kernel[(in_n * groups, p // chunk)](
+            dyp, weight, dx,
+            G=groups, OG=og, IC=ic, P=p, IW=iw, LS=ls, PT=pt, PH=ph, PW=pw,
+            KH=kh, KW=kw, CHUNK=chunk, num_warps=2)
+    return dx
+
+
 def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
               groups, out_dtype):
     """Input gradient of a same-size grouped conv without cols/fold.
@@ -276,6 +396,27 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
     Gate (caller checks it): stride 1, OH == IH, OW == IW, OG > 1, sizes fit.
     """
     og = out_grad.shape[1] // groups
+    p = ih * iw
+    # wave191: flat 1-D tap route.  The broadcast kernel below measures
+    # 0.4-0.7 GB/s because `wv[:, None, None] * dv[None, :, :]` is a weight
+    # broadcast, while a 1-D accumulator with a scalar weight runs at 5-6 GB/s.
+    # FLAGGEMS_SPACEMIT_CONV_DX_FLAT4=0 restores the block kernel.
+    if (
+        os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
+        and 1 < og <= 4
+        and ic == 4
+        and dh == 1
+        and dw == 1
+        and out_dtype is torch.float32
+        and 256 <= p <= 4096
+        and p == triton.next_power_of_2(p)
+        and iw >= 8
+        and ph == kh // 2
+        and pw == kw // 2
+        and 3 <= kh <= 7
+    ):
+        return dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw,
+                        groups, out_dtype)
     acc_dtype = (
         torch.float32
         if out_dtype in (torch.float16, torch.bfloat16)

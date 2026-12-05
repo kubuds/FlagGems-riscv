@@ -52,6 +52,7 @@ KNOB_DW = "FLAGGEMS_SPACEMIT_CONV_WGRAD_SHUNFOLD"
 KNOB_WBATCH = "FLAGGEMS_SPACEMIT_CONV_WGRAD_BATCH"
 KNOB_DENSEG = "FLAGGEMS_SPACEMIT_CONV_DENSEG"
 KNOB_DXD = "FLAGGEMS_SPACEMIT_CONV_DX_DIRECT"
+KNOB_DXF = "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4"
 
 
 def _taps(oh, ow, h, w, k, s, p, d):
@@ -229,6 +230,64 @@ def test_dx_direct_matches_fold(dtype, tol):
     dxr, _ = _bwd_oracle(xa, wa, np.ones((1, g * ocg, 30, 30)), s, p, d)
     assert _rel(gx_direct.float().numpy(), dxr) < tol
     assert _rel(gx_direct.float().numpy(), gx_fold.float().numpy()) < tol
+
+
+FLAT_GEOM = [
+    # (shape, k, stride, padding, groups, out-per-group)
+    ((1, 16, 32, 32), 3, 1, 1, 4, 2),   # ic 4, og 2, power-of-two plane
+    ((1, 16, 32, 32), 5, 1, 2, 4, 2),   # 5x5, same gate
+]
+
+
+@pytest.mark.parametrize("geom", FLAT_GEOM)
+def test_dx_flat4_matches_f64_and_block(geom):
+    """wave191: the flat 1-D tap dX agrees with the block kernel and the oracle."""
+    shape, k, s, p, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, xa, wa = _build(shape, k, torch.float32, g, wc, ocg)
+
+    def gx_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, groups=g)
+            gx, _ = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gx
+
+    os.environ[KNOB_DXF] = "0"
+    try:
+        gx_block = gx_of()
+    finally:
+        del os.environ[KNOB_DXF]
+    gx_flat = gx_of()
+    n, c, h, w = shape
+    oh = h + 2 * p - k + 1
+    dxr, _ = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, oh)), s, p, 1)
+    assert _rel(gx_flat.float().numpy(), dxr) < 2e-5
+    assert _rel(gx_flat.float().numpy(), gx_block.float().numpy()) < 2e-5
+
+
+def test_dx_flat4_knob_off_is_bitwise_out_of_gate():
+    """A plane that is not a power of two stays on the block kernel either way."""
+    shape, k, s, p, g, ocg = ((1, 32, 30, 30), 3, 1, 1, 8, 4)
+    wc = shape[1] // g
+    x, wt, _, _ = _build(shape, k, torch.float32, g, wc, ocg)
+
+    def gx_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, groups=g)
+            gx, _ = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gx
+
+    os.environ[KNOB_DXF] = "0"
+    try:
+        gx0 = gx_of()
+    finally:
+        del os.environ[KNOB_DXF]
+    gx1 = gx_of()
+    assert torch.equal(gx1, gx0)
 
 
 @pytest.mark.parametrize("geom", GEOM)
