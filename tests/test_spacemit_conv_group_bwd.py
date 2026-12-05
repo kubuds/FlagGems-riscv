@@ -21,7 +21,9 @@ Three rewrites live here:
 * the weight gradient unfolded and cast every group slice separately (16
   unfolds + 32 casts, 73 ms); channel order is group-major, so one unfold over
   the whole channel axis feeds every group and only the ``bmm`` stays in the
-  loop.
+  loop.  wave187 runs that bmm once over the flattened (sample, group) batch
+  and reduces over the sample axis in one pass instead of `groups` bmm calls,
+  `groups` tiny sums and `groups` slice stores (42.4 -> 12.5 ms).
 * CG == 8 forward never took the block-diagonal dense route: the grouped
   phase kernel pads an 8-channel group to a 32-lane K block and rereads the
   plane per group, measured 1.9-3.1x slower than the dense conv.
@@ -47,6 +49,7 @@ pytestmark = pytest.mark.skipif(
 
 KNOB_DX = "FLAGGEMS_SPACEMIT_CONV_DX_BMM_G"
 KNOB_DW = "FLAGGEMS_SPACEMIT_CONV_WGRAD_SHUNFOLD"
+KNOB_WBATCH = "FLAGGEMS_SPACEMIT_CONV_WGRAD_BATCH"
 KNOB_DENSEG = "FLAGGEMS_SPACEMIT_CONV_DENSEG"
 
 
@@ -189,6 +192,32 @@ def test_group_bwd_knobs_are_bitwise(geom):
     y1, gx1, gw1 = grads()
     assert torch.equal(y1, y0)
     assert torch.equal(gx1, gx0)
+    assert torch.equal(gw1, gw0)
+
+
+@pytest.mark.parametrize("geom", GEOM)
+def test_group_dw_batch_is_bitwise(geom):
+    """wave187: one bmm over (sample, group) is the group loop reordered."""
+    shape, k, s, p, d, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, _, _ = _build(shape, k, torch.float32, g, wc, ocg)
+
+    def wgrad():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, dilation=d,
+                         groups=g)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return y.detach(), gw
+
+    os.environ[KNOB_WBATCH] = "0"
+    try:
+        y0, gw0 = wgrad()
+    finally:
+        del os.environ[KNOB_WBATCH]
+    y1, gw1 = wgrad()
+    assert torch.equal(y1, y0)
     assert torch.equal(gw1, gw0)
 
 
