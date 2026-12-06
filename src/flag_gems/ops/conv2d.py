@@ -436,6 +436,9 @@ def _conv2d_weight_grad_unfold(
     # patch matrix the unfold path would build, so k5 at 64x64 and 28x28 fits.
     # The kernels are dw_flat_taps in the spacemit backend;
     # FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT=0 restores the unfold + bmm path.
+    # wave194: f16/bf16 take the same route.  The planes follow the input
+    # dtype (half the copy and half the tap re-read), the multiply and the
+    # accumulators stay f32, and the result is cast back once at the end.
     if (
         out_c > 1
         and groups > 1
@@ -444,10 +447,12 @@ def _conv2d_weight_grad_unfold(
         and stride == (1, 1)
         and padding == ((kh - 1) // 2, (kw - 1) // 2)
         and dilation == (1, 1)
-        and dtype is torch.float32
+        and dtype in (torch.float32, torch.float16, torch.bfloat16)
         and (n * (input.shape[1] + out_c * groups)
              * (input.shape[2] + 2 * padding[0])
-             * (input.shape[3] + 2 * padding[1]) * 4) <= (256 << 20)
+             * (input.shape[3] + 2 * padding[1])
+             * (2 if dtype in (torch.float16, torch.bfloat16) else 4)
+             ) <= (256 << 20)
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT", "1") != "0"
     ):
         try:
@@ -620,7 +625,7 @@ def _conv2d_input_grad_fold(
         and ow == in_w
         and groups > 1
         and 1 < og <= 4
-        and out_dtype is torch.float32
+        and out_dtype in (torch.float32, torch.float16, torch.bfloat16)
         and in_h * in_w >= 900
         and triton.next_power_of_2(in_c) * triton.next_power_of_2(in_w) <= 4096
     ):

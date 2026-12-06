@@ -449,3 +449,109 @@ def test_group_dw_flat_output_channel_tiles(shape, k, g, ocg):
     _, dwr = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, ow)), s, p, d)
     assert _rel(gw_new.float().numpy(), dwr) < 2e-5
     assert _rel(gw_new.float().numpy(), gw_old.float().numpy()) < 2e-5
+
+
+# wave194: the flat dW route carries 16-bit planes (f32 multiply and
+# accumulators), and the half-precision step rides the f32 carrier with the
+# backend cast at both boundaries instead of aten::to.
+
+@pytest.mark.parametrize("geom", [GEOM[0], GEOM[1], GEOM[3], GEOM[6]])
+@pytest.mark.parametrize("dtype,tol", [(torch.float16, 2e-3)])
+def test_group_dw_flat_taps_16bit_matches_f64_and_fold(geom, dtype, tol):
+    """wave194: f16 planes, f32 multiply and accumulate, f16 result.
+
+    The plane copy stays exact (a conversion of the input), the products of
+    two f16 values are exact in f32 (11 mantissa bits), so the only new error
+    is the f32 summation order.  The tolerance is the dtype's rounding of the
+    result, which dominates.  bf16 is not covered here: this wheel's bf16
+    im2col forward aborts in spine-opt (wave65), so the unfold arm these
+    shapes would compare against cannot even run; the flat route's bf16
+    fallback (f32 planes) is measured in the wave194 report instead.
+    """
+    shape, k, s, p, d, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, xa, wa = _build(shape, k, dtype, g, wc, ocg)
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, dilation=d,
+                         groups=g)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    os.environ[KNOB_WFLAT] = "0"
+    try:
+        gw_old = gw_of()
+    finally:
+        del os.environ[KNOB_WFLAT]
+    gw_new = gw_of()
+    assert gw_new.dtype == dtype
+    n, c, h, w = shape
+    oh, ow = h + 2 * p - k + 1, w + 2 * p - k + 1
+    _, dwr = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, ow)), s, p, d)
+    # _build keeps the oracle at the unquantised f32 values, so this includes
+    # the input quantisation; the arm-to-arm check does not.
+    assert _rel(gw_new.float().numpy(), dwr) < tol
+    assert _rel(gw_new.float().numpy(), gw_old.float().numpy()) < tol
+
+
+@pytest.mark.parametrize("k", [3, 5])
+def test_group_step_16bit_matches_f32(k):
+    """wave194: an f16 forward + backward matches the f32 cell of the same
+    weights to within the f16 rounding of the outputs."""
+    shape, g, ocg = (2, 32, 32, 32), 8, 4
+    n, c, h, w = shape
+    wc = c // g
+    p = (k - 1) // 2
+    x, wt, _, _ = _build(shape, k, torch.float16, g, wc, ocg)
+
+    def grads(dtype):
+        xx = x.to(dtype).clone().requires_grad_(True)
+        ww = wt.to(dtype).clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=p, groups=g)
+            dy = torch.ones_like(y)
+            gx, gw = torch.autograd.grad(y, (xx, ww), dy)
+            return y, gx, gw
+
+    y32, dx32, dw32 = grads(torch.float32)
+    y16, dx16, dw16 = grads(torch.float16)
+    assert _rel(y16.detach().float().numpy(),
+                y32.detach().float().numpy()) < 2e-3
+    assert _rel(dx16.detach().float().numpy(),
+                dx32.detach().float().numpy()) < 2e-3
+    assert _rel(dw16.detach().float().numpy(),
+                dw32.detach().float().numpy()) < 2e-3
+
+
+def test_f16_carrier_fast_cast_agrees_with_aten():
+    """wave194: the backend cast at the carrier's boundaries must reproduce
+    aten::to to within the f16 rounding of the result (one ulp at the peak).
+
+    The old arm asks the tap kernel to store f16 directly; the new arm keeps
+    the core in f32 and casts once, so a handful of elements may differ by one
+    f16 ulp.  The relative bound below is that ulp at the output's peak.
+    """
+    shape, oc, g, k, p = (4, 32, 16, 16), 32, 8, 3, 1
+    x = torch.randn(shape, dtype=torch.float16)
+    wt = torch.randn((oc, shape[1] // g, k, k), dtype=torch.float16) * 0.25
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d_fast")
+    n, c, h, w = shape
+    assert cf.conv_fast_route_applies(
+        n, c, h, w, oc, k, k, 1, 1, p, p, 1, 1, g,
+        torch.float16, torch.float16, h, w) is True
+    knob = "FLAGGEMS_SPACEMIT_CONV_CARRIER_FASTCAST"
+    y = {}
+    for arm in ("0", "1"):
+        os.environ[knob] = arm
+        try:
+            with flag_gems.use_gems():
+                y[arm] = F.conv2d(x, wt, None, padding=p, groups=g)
+        finally:
+            del os.environ[knob]
+    assert y["1"].dtype is torch.float16
+    ref = y["0"].float()
+    assert _rel(y["1"].float().numpy(), ref.numpy()) < 1.5e-3

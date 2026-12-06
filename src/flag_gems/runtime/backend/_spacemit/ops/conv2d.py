@@ -36,6 +36,26 @@ def _fill_scalar_kernel(OUT, n, VAL, BLOCK: tl.constexpr):
 _FILL_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
+def _fast_cast(t, dtype):
+    """Elementwise cast through the backend kernel (wave194).
+
+    ``aten::to`` lowers to the generic copy kernel on this stack and runs at
+    0.09 GB/s: 11.0 ms for the 1 MB f16 input of (8,64,32,32) and 21.5 ms for
+    the 4 MB of (4,64,64,64), against 0.3 / 0.5 ms through lowp_gemm's 1-D
+    cast.  Bit-exact (an elementwise conversion), so it is safe on every path
+    that only needs the values in another dtype.
+    """
+    if t.dtype == dtype:
+        return t
+    if os.environ.get("FLAGGEMS_SPACEMIT_CONV_FAST_CAST", "1") == "0":
+        return t.to(dtype)
+    try:
+        from flag_gems.runtime.backend._spacemit.ops.lowp_gemm import cast_dtype
+    except ImportError:
+        return t.to(dtype)
+    return cast_dtype(t, dtype)
+
+
 def materialize_out_grad(g):
     """Turn an expanded (stride-0) conv2d output grad into a real tensor.
 
@@ -235,6 +255,18 @@ def _dw_plane_copy_kernel(SRC, DST, IH: tl.constexpr, IW: tl.constexpr,
     tl.store(DST + p * DROW + (r + ROFF) * W2 + c + COLP, v, mask=m)
 
 
+@triton.jit
+def _ld32(ptr):
+    """Load a plane element and widen it to f32 (a no-op for f32 planes).
+
+    wave194: the dW planes follow the input dtype, so f16/bf16 planes load as
+    16-bit while the multiply and the accumulator stay f32.  An explicit
+    widening is needed because the product of two f16 loads would otherwise
+    stay f16.
+    """
+    return tl.load(ptr).to(tl.float32)
+
+
 @libentry()
 @triton.jit
 def _dw_flat3_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
@@ -259,16 +291,16 @@ def _dw_flat3_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
         db = DYP + (s * G + g) * OG * LQX + oc * LQX
         xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
         for c0 in range(0, LQ, CHUNK):
-            dv = tl.load(db + c0 + idx)
-            a0 += tl.load(xb + c0 + idx - 1) * dv
-            a1 += tl.load(xb + c0 + idx) * dv
-            a2 += tl.load(xb + c0 + idx + 1) * dv
-            a3 += tl.load(xb + c0 + idx + W2 - 1) * dv
-            a4 += tl.load(xb + c0 + idx + W2) * dv
-            a5 += tl.load(xb + c0 + idx + W2 + 1) * dv
-            a6 += tl.load(xb + c0 + idx + 2 * W2 - 1) * dv
-            a7 += tl.load(xb + c0 + idx + 2 * W2) * dv
-            a8 += tl.load(xb + c0 + idx + 2 * W2 + 1) * dv
+            dv = _ld32(db + c0 + idx)
+            a0 += _ld32(xb + c0 + idx - 1) * dv
+            a1 += _ld32(xb + c0 + idx) * dv
+            a2 += _ld32(xb + c0 + idx + 1) * dv
+            a3 += _ld32(xb + c0 + idx + W2 - 1) * dv
+            a4 += _ld32(xb + c0 + idx + W2) * dv
+            a5 += _ld32(xb + c0 + idx + W2 + 1) * dv
+            a6 += _ld32(xb + c0 + idx + 2 * W2 - 1) * dv
+            a7 += _ld32(xb + c0 + idx + 2 * W2) * dv
+            a8 += _ld32(xb + c0 + idx + 2 * W2 + 1) * dv
     ob = OUT + ((g * OG + oc) * IC + ci) * 9
     tl.store(ob + 0, tl.sum(a0, 0))
     tl.store(ob + 1, tl.sum(a1, 0))
@@ -363,51 +395,51 @@ def _dw_flat3_ot4_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
         db = DYP + (s * G + g) * OG * LQX + ob * 4 * LQX
         xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
         for c0 in range(0, LQ, CHUNK):
-            d0 = tl.load(db + 0 * LQX + c0 + idx)
-            d1 = tl.load(db + 1 * LQX + c0 + idx)
-            d2 = tl.load(db + 2 * LQX + c0 + idx)
-            d3 = tl.load(db + 3 * LQX + c0 + idx)
-            x0 = tl.load(xb + c0 + idx - 1)
+            d0 = _ld32(db + 0 * LQX + c0 + idx)
+            d1 = _ld32(db + 1 * LQX + c0 + idx)
+            d2 = _ld32(db + 2 * LQX + c0 + idx)
+            d3 = _ld32(db + 3 * LQX + c0 + idx)
+            x0 = _ld32(xb + c0 + idx - 1)
             a0_0 += x0 * d0
             a1_0 += x0 * d1
             a2_0 += x0 * d2
             a3_0 += x0 * d3
-            x1 = tl.load(xb + c0 + idx)
+            x1 = _ld32(xb + c0 + idx)
             a0_1 += x1 * d0
             a1_1 += x1 * d1
             a2_1 += x1 * d2
             a3_1 += x1 * d3
-            x2 = tl.load(xb + c0 + idx + 1)
+            x2 = _ld32(xb + c0 + idx + 1)
             a0_2 += x2 * d0
             a1_2 += x2 * d1
             a2_2 += x2 * d2
             a3_2 += x2 * d3
-            x3 = tl.load(xb + c0 + idx + W2 - 1)
+            x3 = _ld32(xb + c0 + idx + W2 - 1)
             a0_3 += x3 * d0
             a1_3 += x3 * d1
             a2_3 += x3 * d2
             a3_3 += x3 * d3
-            x4 = tl.load(xb + c0 + idx + W2)
+            x4 = _ld32(xb + c0 + idx + W2)
             a0_4 += x4 * d0
             a1_4 += x4 * d1
             a2_4 += x4 * d2
             a3_4 += x4 * d3
-            x5 = tl.load(xb + c0 + idx + W2 + 1)
+            x5 = _ld32(xb + c0 + idx + W2 + 1)
             a0_5 += x5 * d0
             a1_5 += x5 * d1
             a2_5 += x5 * d2
             a3_5 += x5 * d3
-            x6 = tl.load(xb + c0 + idx + 2 * W2 - 1)
+            x6 = _ld32(xb + c0 + idx + 2 * W2 - 1)
             a0_6 += x6 * d0
             a1_6 += x6 * d1
             a2_6 += x6 * d2
             a3_6 += x6 * d3
-            x7 = tl.load(xb + c0 + idx + 2 * W2)
+            x7 = _ld32(xb + c0 + idx + 2 * W2)
             a0_7 += x7 * d0
             a1_7 += x7 * d1
             a2_7 += x7 * d2
             a3_7 += x7 * d3
-            x8 = tl.load(xb + c0 + idx + 2 * W2 + 1)
+            x8 = _ld32(xb + c0 + idx + 2 * W2 + 1)
             a0_8 += x8 * d0
             a1_8 += x8 * d1
             a2_8 += x8 * d2
@@ -521,33 +553,33 @@ def _dw_flat3_ot2_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
         db = DYP + (s * G + g) * OG * LQX + ob * 2 * LQX
         xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
         for c0 in range(0, LQ, CHUNK):
-            d0 = tl.load(db + 0 * LQX + c0 + idx)
-            d1 = tl.load(db + 1 * LQX + c0 + idx)
-            x0 = tl.load(xb + c0 + idx - 1)
+            d0 = _ld32(db + 0 * LQX + c0 + idx)
+            d1 = _ld32(db + 1 * LQX + c0 + idx)
+            x0 = _ld32(xb + c0 + idx - 1)
             a0_0 += x0 * d0
             a1_0 += x0 * d1
-            x1 = tl.load(xb + c0 + idx)
+            x1 = _ld32(xb + c0 + idx)
             a0_1 += x1 * d0
             a1_1 += x1 * d1
-            x2 = tl.load(xb + c0 + idx + 1)
+            x2 = _ld32(xb + c0 + idx + 1)
             a0_2 += x2 * d0
             a1_2 += x2 * d1
-            x3 = tl.load(xb + c0 + idx + W2 - 1)
+            x3 = _ld32(xb + c0 + idx + W2 - 1)
             a0_3 += x3 * d0
             a1_3 += x3 * d1
-            x4 = tl.load(xb + c0 + idx + W2)
+            x4 = _ld32(xb + c0 + idx + W2)
             a0_4 += x4 * d0
             a1_4 += x4 * d1
-            x5 = tl.load(xb + c0 + idx + W2 + 1)
+            x5 = _ld32(xb + c0 + idx + W2 + 1)
             a0_5 += x5 * d0
             a1_5 += x5 * d1
-            x6 = tl.load(xb + c0 + idx + 2 * W2 - 1)
+            x6 = _ld32(xb + c0 + idx + 2 * W2 - 1)
             a0_6 += x6 * d0
             a1_6 += x6 * d1
-            x7 = tl.load(xb + c0 + idx + 2 * W2)
+            x7 = _ld32(xb + c0 + idx + 2 * W2)
             a0_7 += x7 * d0
             a1_7 += x7 * d1
-            x8 = tl.load(xb + c0 + idx + 2 * W2 + 1)
+            x8 = _ld32(xb + c0 + idx + 2 * W2 + 1)
             a0_8 += x8 * d0
             a1_8 += x8 * d1
     tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 0,
@@ -636,56 +668,56 @@ def _dw_flat5_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
         db = DYP + (s * G + g) * OG * LQX + oc * LQX
         xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
         for c0 in range(0, LQ, CHUNK):
-            d = tl.load(db + c0 + idx)
-            x0 = tl.load(xb + c0 + idx - 2)
+            d = _ld32(db + c0 + idx)
+            x0 = _ld32(xb + c0 + idx - 2)
             a0 += x0 * d
-            x1 = tl.load(xb + c0 + idx - 1)
+            x1 = _ld32(xb + c0 + idx - 1)
             a1 += x1 * d
-            x2 = tl.load(xb + c0 + idx)
+            x2 = _ld32(xb + c0 + idx)
             a2 += x2 * d
-            x3 = tl.load(xb + c0 + idx + 1)
+            x3 = _ld32(xb + c0 + idx + 1)
             a3 += x3 * d
-            x4 = tl.load(xb + c0 + idx + 2)
+            x4 = _ld32(xb + c0 + idx + 2)
             a4 += x4 * d
-            x5 = tl.load(xb + c0 + idx + W2 - 2)
+            x5 = _ld32(xb + c0 + idx + W2 - 2)
             a5 += x5 * d
-            x6 = tl.load(xb + c0 + idx + W2 - 1)
+            x6 = _ld32(xb + c0 + idx + W2 - 1)
             a6 += x6 * d
-            x7 = tl.load(xb + c0 + idx + W2)
+            x7 = _ld32(xb + c0 + idx + W2)
             a7 += x7 * d
-            x8 = tl.load(xb + c0 + idx + W2 + 1)
+            x8 = _ld32(xb + c0 + idx + W2 + 1)
             a8 += x8 * d
-            x9 = tl.load(xb + c0 + idx + W2 + 2)
+            x9 = _ld32(xb + c0 + idx + W2 + 2)
             a9 += x9 * d
-            x10 = tl.load(xb + c0 + idx + 2 * W2 - 2)
+            x10 = _ld32(xb + c0 + idx + 2 * W2 - 2)
             a10 += x10 * d
-            x11 = tl.load(xb + c0 + idx + 2 * W2 - 1)
+            x11 = _ld32(xb + c0 + idx + 2 * W2 - 1)
             a11 += x11 * d
-            x12 = tl.load(xb + c0 + idx + 2 * W2)
+            x12 = _ld32(xb + c0 + idx + 2 * W2)
             a12 += x12 * d
-            x13 = tl.load(xb + c0 + idx + 2 * W2 + 1)
+            x13 = _ld32(xb + c0 + idx + 2 * W2 + 1)
             a13 += x13 * d
-            x14 = tl.load(xb + c0 + idx + 2 * W2 + 2)
+            x14 = _ld32(xb + c0 + idx + 2 * W2 + 2)
             a14 += x14 * d
-            x15 = tl.load(xb + c0 + idx + 3 * W2 - 2)
+            x15 = _ld32(xb + c0 + idx + 3 * W2 - 2)
             a15 += x15 * d
-            x16 = tl.load(xb + c0 + idx + 3 * W2 - 1)
+            x16 = _ld32(xb + c0 + idx + 3 * W2 - 1)
             a16 += x16 * d
-            x17 = tl.load(xb + c0 + idx + 3 * W2)
+            x17 = _ld32(xb + c0 + idx + 3 * W2)
             a17 += x17 * d
-            x18 = tl.load(xb + c0 + idx + 3 * W2 + 1)
+            x18 = _ld32(xb + c0 + idx + 3 * W2 + 1)
             a18 += x18 * d
-            x19 = tl.load(xb + c0 + idx + 3 * W2 + 2)
+            x19 = _ld32(xb + c0 + idx + 3 * W2 + 2)
             a19 += x19 * d
-            x20 = tl.load(xb + c0 + idx + 4 * W2 - 2)
+            x20 = _ld32(xb + c0 + idx + 4 * W2 - 2)
             a20 += x20 * d
-            x21 = tl.load(xb + c0 + idx + 4 * W2 - 1)
+            x21 = _ld32(xb + c0 + idx + 4 * W2 - 1)
             a21 += x21 * d
-            x22 = tl.load(xb + c0 + idx + 4 * W2)
+            x22 = _ld32(xb + c0 + idx + 4 * W2)
             a22 += x22 * d
-            x23 = tl.load(xb + c0 + idx + 4 * W2 + 1)
+            x23 = _ld32(xb + c0 + idx + 4 * W2 + 1)
             a23 += x23 * d
-            x24 = tl.load(xb + c0 + idx + 4 * W2 + 2)
+            x24 = _ld32(xb + c0 + idx + 4 * W2 + 2)
             a24 += x24 * d
     tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 0,
              tl.sum(a0, 0))
@@ -766,10 +798,35 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
 
     kk == 25 (5x5, pad 2) takes _dw_flat5_kernel: 52.9 -> 20.8 ms at
     (8,64,32,32) and 224 -> 30.6 at (4,64,64,64) against unfold + bmm.
+
+    wave194: with an f16 input the two planes are f16 as well (the copy and
+    the nine tap re-reads are what the route is bound by), while every load is
+    widened to f32 and every accumulator, the multiply and the output stay
+    f32.  Against the f16 unfold path, same process, min of 3: 19.6 -> 6.1 ms
+    at (8,64,32,32), 52.7 -> 11.9 at (4,64,64,64), 55.0 -> 8.7 at
+    (8,128,28,28), 230.7 -> 23.2 for 5x5 at 64x64.  bf16 keeps f32 planes:
+    spine-opt aborts (exit 134) widening a bf16 load inside this core (the
+    same wheel limitation wave65 recorded), and the f32 plane still measures
+    19.5 -> 12.2 ms at (8,64,32,32) and 229.2 -> 37.3 for 5x5 at 64x64.
     """
     og = out_grad.shape[1] // groups
     xc = x if x.is_contiguous() else x.contiguous()
     dy = out_grad if out_grad.is_contiguous() else out_grad.contiguous()
+    # wave194: the planes follow the input dtype.  A 16-bit plane halves the
+    # two copies the route is bound by and halves the nine tap re-reads, while
+    # the multiply and every accumulator stay f32 (wave123: f16 accumulation
+    # misses the f64 truth by up to 3.7e-4).  f16 only: spine-opt aborts
+    # (exit 134) on a bf16 load widened into this core, the same wheel
+    # limitation wave65 recorded for every bf16 vendor path, so bf16 keeps
+    # f32 planes and pays one fast cast instead.  Mixed dtypes fall back to
+    # f32 planes so one kernel never sees two element types.
+    pdt = torch.float32
+    if xc.dtype is torch.float16 and dy.dtype is torch.float16:
+        pdt = torch.float16
+    odt = xc.dtype
+    if pdt is torch.float32:
+        xc = _fast_cast(xc, torch.float32)
+        dy = _fast_cast(dy, torch.float32)
     w2 = iw + 2 * pw
     kk = kh * kw
     if kk == 25:
@@ -783,8 +840,8 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
     lq = triton.cdiv((ih + 2 * ph) * w2, chunk) * chunk
     lqx = lq + kh * w2 + 64
     gn = in_n * groups
-    xp = torch.empty((gn * ic, lqx), dtype=torch.float32, device=x.device)
-    dyp = torch.empty((gn * og, lqx), dtype=torch.float32, device=dy.device)
+    xp = torch.empty((gn * ic, lqx), dtype=pdt, device=x.device)
+    dyp = torch.empty((gn * og, lqx), dtype=pdt, device=dy.device)
     bw = triton.next_power_of_2(iw)
     rb = 32 if bw <= 64 else 16
     cpw = 8 if bw <= 32 else 4
@@ -805,7 +862,7 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
         kernel[(groups, (og // ot) * ic)](
             dyp, xp, out, G=groups, OG=og, IC=ic, W2=w2, CHUNK=chunk, LQ=lq,
             TB=(kh - 1 - ph) * w2, LQX=lqx, N=in_n, num_warps=1)
-    return out.reshape(groups * og, ic, kh, kw)
+    return out.to(odt).reshape(groups * og, ic, kh, kw)
 
 
 # dX of a grouped conv straight from dY, with no patch matrix and no fold
@@ -1037,7 +1094,7 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
         if out_dtype in (torch.float16, torch.bfloat16)
         else out_dtype
     )
-    dy = out_grad if out_grad.dtype == acc_dtype else out_grad.to(acc_dtype)
+    dy = _fast_cast(out_grad, acc_dtype)
     if not dy.is_contiguous():
         dy = dy.contiguous()
     if not weight.is_contiguous():
@@ -1077,7 +1134,13 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
             EXACT=exact,
             num_warps=2,
         )
-    dx = torch.empty((in_n, groups * ic, ih, iw), dtype=out_dtype,
+    # wave194: a 16-bit dX is written to an f32 buffer and cast once at the
+    # end.  The tap kernel's f16 store runs at a third of the f32 rate on this
+    # stack (34.7 vs 9.8 ms for the same core, measured on the carrier), while
+    # the cast costs 0.3 ms.
+    dx_dtype = (acc_dtype if out_dtype in (torch.float16, torch.bfloat16)
+                else out_dtype)
+    dx = torch.empty((in_n, groups * ic, ih, iw), dtype=dx_dtype,
                      device=out_grad.device)
     with torch_device_fn.device(out_grad.device):
         _dx_direct_kernel[(in_n * groups, triton.cdiv(ih, rb))](
@@ -1101,6 +1164,8 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
             BW=bw,
             num_warps=2,
         )
+    if dx_dtype is not out_dtype:
+        return _fast_cast(dx, out_dtype)
     return dx
 
 

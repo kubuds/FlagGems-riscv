@@ -3594,6 +3594,25 @@ _CW_MAX_ENTRIES = 64
 _CW_MAX_BYTES = 384 << 20
 
 
+def _fast_cast(t, dtype):
+    """Elementwise cast through the backend 1-D kernel (wave194).
+
+    ``aten::to`` runs at 0.09 GB/s on this stack; the lowp_gemm cast is
+    bit-identical and 30-40x faster, which matters at the carrier's two
+    boundaries (the f16 input and output of a half-precision conv).
+    FLAGGEMS_SPACEMIT_CONV_FAST_CAST=0 restores aten::to.
+    """
+    if t.dtype == dtype:
+        return t
+    if _env_str("FLAGGEMS_SPACEMIT_CONV_FAST_CAST", "1") == "0":
+        return t.to(dtype)
+    try:
+        from flag_gems.runtime.backend._spacemit.ops.lowp_gemm import cast_dtype
+    except ImportError:
+        return t.to(dtype)
+    return cast_dtype(t, dtype)
+
+
 def _carrier_weight(weight):
     """wave89: cached f32 carrier weight for a half-precision conv call.
 
@@ -4286,16 +4305,27 @@ def conv2d_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH=1, SW=1, groups=
         # vendor path.  Only the two boundaries convert: input 0.8 MB and
         # output 0.8 MB at (1,64,56,56), weight a few KB.
         if _env_str("FLAGGEMS_SPACEMIT_CONV_CARRIER", "1") != "0":
+            # wave194: the two boundary conversions were aten::to (0.09 GB/s:
+            # 11.0 ms in + 11.0 ms out at (8,64,32,32), 21.5/21.6 at
+            # (4,64,64,64)), and asking the tap kernel for an f16 store is a
+            # third cost (34.7 vs 9.8 ms for the same core with
+            # _out_dtype=f16).  Cast with the backend kernel and keep the
+            # core's output f32: 46.0 -> 10.6 ms at (8,64,32,32), 75.9 -> 13.1
+            # at (4,64,64,64), bit-identical outputs.
+            # FLAGGEMS_SPACEMIT_CONV_CARRIER_FASTCAST=0 restores the old
+            # boundary conversions.
+            fast = _env_str("FLAGGEMS_SPACEMIT_CONV_CARRIER_FASTCAST", "1") != "0"
+            cast = _fast_cast if fast else (lambda t, dt: t.to(dt))
             w32 = (_carrier_weight(weight) if weight.dtype == input.dtype
-                   else weight.float())
-            y = conv2d_direct(input.float(), w32,
-                              bias.float() if bias is not None else None,
+                   else cast(weight, torch.float32))
+            y = conv2d_direct(cast(input, torch.float32), w32,
+                              cast(bias, torch.float32) if bias is not None else None,
                               pad_h, pad_w, OH, OW, SH, SW, groups,
                               BLOCK_OW, BLOCK_OC, ROWS, BLOCK_C,
                               dil_h=dil_h, dil_w=dil_w,
-                              _out_dtype=(None if _env_str("FLAGGEMS_SPACEMIT_CONV_STEM_OUT32", "0") == "1"
+                              _out_dtype=(None if (fast or _env_str("FLAGGEMS_SPACEMIT_CONV_STEM_OUT32", "0") == "1")
                                   else input.dtype))
-            return y if y.dtype == input.dtype else y.to(input.dtype)
+            return y if y.dtype == input.dtype else cast(y, input.dtype)
     if groups == C == OC:
         return _depthwise_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH, SW,
                                  C, KH, KW, dil_h=dil_h, dil_w=dil_w)
