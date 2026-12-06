@@ -344,6 +344,18 @@ def conv_fast_route_applies(n, c, h, ww, oc, kh, kw, sh, sw, ph, pw, dh, dw,
             (dh != 1 or dw != 1)
             and og1_applies(n, c, oc, oh, ow, kh, kw, groups)
         )
+        # wave196: a 16-bit pair reaches the f32 tap kernel through the
+        # carrier, so ask the tap predicate as if the operands were f32 - the
+        # carrier itself decides whether it is enabled.
+        tap_xd = xd
+        tap_wd = wd
+        if xd is wd:
+            if xd is torch.float16 and _env_str(
+                    "FLAGGEMS_SPACEMIT_CONV_F16_CARRIER", "1") == "1":
+                tap_xd = tap_wd = torch.float32
+            elif xd is torch.bfloat16 and _env_str(
+                    "FLAGGEMS_SPACEMIT_CONV_BF16_CARRIER", "1") != "0":
+                tap_xd = tap_wd = torch.float32
         applies = (
             dil_tap or dil_phase or dil_phase_g or dil_dwise or og1_dil
             or conv_1px_applies(n, c, oc, oh, ow, kh, kw, groups)
@@ -358,8 +370,14 @@ def conv_fast_route_applies(n, c, h, ww, oc, kh, kw, sh, sw, ph, pw, dh, dw,
             # to the im2col fallback at 41-172 ms against this kernel's
             # 1.2-13.6 ms; the predicate needs ph/pw, so it is asked here
             # rather than inside the shape-only body.
+            # A 16-bit cell reaches the same kernel through the f32 carrier
+            # (conv2d_direct converts and recurses), which is already the
+            # default for every shape the f32 rules accept: the native f16
+            # fallback measures 257 ms at (2,32,64,64) g8 CG 4 OG 2 against
+            # 6.5 ms through the carrier, so the carrier dtypes are asked as
+            # f32 here and the carrier decides.
             or group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw,
-                                 dh, dw, groups, xd, wd)
+                                 dh, dw, groups, tap_xd, tap_wd)
             or _fast_applies_shapes(n, c, h, ww, oc, kh, kw, xd, wd,
                                     sh, sw, dh, dw, groups)
         )
