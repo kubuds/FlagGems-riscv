@@ -353,6 +353,13 @@ def conv_fast_route_applies(n, c, h, ww, oc, kh, kw, sh, sw, ph, pw, dh, dw,
                                  dh, dw, groups)
             or conv_1x1_dense_applies(n, c, oc, oh, ow, sh, sw, h, ww, kh, kw,
                                       ph, pw, groups)
+            # wave196: the thin grouped 3x3 tap route.  _fast_applies_shapes
+            # requires CG >= 8 at 512 px/group and up, which sent CG 2/3/4/6
+            # to the im2col fallback at 41-172 ms against this kernel's
+            # 1.2-13.6 ms; the predicate needs ph/pw, so it is asked here
+            # rather than inside the shape-only body.
+            or group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw,
+                                 dh, dw, groups, xd, wd)
             or _fast_applies_shapes(n, c, h, ww, oc, kh, kw, xd, wd,
                                     sh, sw, dh, dw, groups)
         )
@@ -3320,13 +3327,25 @@ def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
     out: CG 4 / OG 2 1.01x and OG 16 0.75x, CG 8 / OG 8 at c=64 0.57-1.02x
     (16x16, 32x32, 56x56), pad 2 0.95x.  FLAGGEMS_SPACEMIT_CONV_GTAP=0 pins
     the old route.
+
+    wave196 measured the band this gate was excluding, and the exclusion was
+    worth 6-77x: with groups <= 8 the public gate below required CG >= 8 at
+    512 px/group and up, so CG 2/3/4/6 with OG 2..4 fell to the im2col
+    fallback (41 ms at 32x32, 168-172 ms at 64x64) while this kernel runs it
+    in 1.2-13.6 ms.  The kernel's IC loop is a runtime loop, so CG is not a
+    register parameter and the old {2,4,8} set was inherited from the
+    block-diagonal route, not from a kernel limit.  Measured (n=2, 3x3 s1 p1,
+    min of 3, tap against the fallback): 64x64 CG 2/3/4/6 at OG 2..4 168-172
+    -> 2.2-13.6 ms; 32x32 the same widths 41-43 -> 1.2-6.7 ms.  CG 16 at OG 4
+    wins 3.1-3.6x (32x32 12.1 -> 3.9, 64x64 39.3 -> 10.8) but at OG 2 only
+    0.99-1.66x, so it is held to OG 4 and >= 1024 px.
     """
     if groups <= 1 or groups >= c or groups >= oc:
         return False
     if c % groups or oc % groups:
         return False
     cg, og = c // groups, oc // groups
-    if cg not in (2, 4, 8) or not (2 <= og <= 16):
+    if cg not in (2, 3, 4, 6, 8, 16) or not (2 <= og <= 16):
         return False
     if kh != 3 or kw != 3 or sh != 1 or sw != 1 or dh != 1 or dw != 1:
         return False
@@ -3334,13 +3353,21 @@ def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
         return False
     if oh * ow < 256:
         return False
-    if n * oc * oh * ow * cg * kh * kw < (1 << 20):
+    # wave196: the MAC floor was 1<<20, which left CG 2/3 at 32x32 (288-576k)
+    # on the 41 ms fallback against 1.2-2.7 ms of tap kernel.  The smallest
+    # cell the 256-pixel floor allows still wins 4.5-8x (n1 16x16 g4 cg4 og2,
+    # 72k MACs: 3.08 -> 0.69 ms), so the floor drops to 1<<16.
+    if n * oc * oh * ow * cg * kh * kw < (1 << 16):
         return False
     if xd != torch.float32 or wd != torch.float32:
         return False
     if n * groups * cg * (oh + 2 * ph) * (ow + 2 * pw) * 4 > (64 << 20):
         return False
-    if cg == 4 and not (4 <= og <= 8):
+    if cg in (2, 3, 6) and og > 4:
+        return False
+    if cg == 4 and og > 8:
+        return False
+    if cg == 16 and (og not in (2, 4) or oh * ow < (2048 if og == 2 else 1024)):
         return False
     if cg == 8 and og > 4 and (c < 96 or oh * ow < 512):
         return False

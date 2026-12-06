@@ -98,15 +98,27 @@ def test_gate_boundaries():
     assert _gate(8, 96, 96, 28, 28, 12)      # CG 8 / OG 8 with c >= 96
     assert _gate(8, 128, 128, 32, 32, 16)    # CG 8 / OG 8, c=128
     assert _gate(8, 64, 64, 32, 32, 16, p=0)
+    # wave196: CG 2..6 at OG 2..4 and CG 16 at OG 4 - the band the public
+    # gate used to send to the im2col fallback (41 ms at 32x32, 168-172 at
+    # 64x64) against 1.2-13.6 ms here.
+    assert _gate(8, 64, 32, 32, 32, 16)      # CG 4 / OG 2: 42 -> 3.9 ms
+    assert _gate(2, 32, 16, 64, 64, 8)       # CG 4 / OG 2: 170 -> 4.6 ms
+    assert _gate(2, 16, 16, 64, 64, 8)       # CG 2 / OG 2: 168 -> 2.2 ms
+    assert _gate(2, 24, 16, 64, 64, 8)       # CG 3 / OG 2: 169 -> 3.2 ms
+    assert _gate(2, 64, 16, 32, 32, 8)       # CG 8 / OG 2
+    assert _gate(1, 16, 8, 16, 16, 4)        # 72k MACs, the new floor: 3.1 -> 0.7
 
     # measured losses / outside the band
     assert not _gate(8, 64, 64, 32, 32, 16, p=2)   # 0.95x
     assert not _gate(8, 64, 256, 32, 32, 16)       # OG 16, 0.75x
     assert not _gate(8, 64, 64, 32, 32, 8)         # CG 8 / OG 8 at c=64
     assert not _gate(8, 64, 64, 16, 16, 8)         # 0.57x
-    assert not _gate(8, 64, 32, 32, 32, 16)        # OG 2, 1.01x
     assert not _gate(8, 64, 64, 14, 14, 16)        # below the pixel floor
     assert not _gate(8, 64, 64, 32, 32, 16, dtype=torch.float16)
+    # wave196: CG 16 is held to OG 4 (and OG 2 only from 2048 px up); OG 3
+    # measured 0.59x at 32x32 and 0.99x at 64x64
+    assert _gate(8, 32, 8, 32, 32, 2)              # CG 16 / OG 4
+    assert not _gate(2, 32, 6, 32, 32, 2)          # CG 16 / OG 3
     # kernel size and stride classes the kernel does not serve
     assert not _gate(8, 64, 64, 32, 32, 16, k=5)
     assert not _gate(8, 64, 64, 32, 32, 16, s=2)
