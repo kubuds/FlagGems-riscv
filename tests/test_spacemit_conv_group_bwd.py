@@ -270,7 +270,12 @@ def test_dx_flat4_matches_f64_and_block(geom):
 
 
 def test_dx_flat4_knob_off_is_bitwise_out_of_gate():
-    """A plane that is not a power of two stays on the block kernel either way."""
+    """wave196: a 30x30 (900 px) plane now runs the flat tap kernel.
+
+    Wave191 asserted that a plane which is not a power of two stays on the
+    block kernel; the gate has since been widened to non-pow2 planes, so both
+    arms are the flat kernel and the outputs agree to f32 rounding.
+    """
     shape, k, s, p, g, ocg = ((1, 32, 30, 30), 3, 1, 1, 8, 4)
     wc = shape[1] // g
     x, wt, _, _ = _build(shape, k, torch.float32, g, wc, ocg)
@@ -289,7 +294,76 @@ def test_dx_flat4_knob_off_is_bitwise_out_of_gate():
     finally:
         del os.environ[KNOB_DXF]
     gx1 = gx_of()
-    assert torch.equal(gx1, gx0)
+    assert _rel(gx1.float().numpy(), gx0.float().numpy()) < 2e-5
+
+
+# wave196: planes that CHUNK does not divide and IC up to eight.  The kernel
+# derives its column with `idx % IW` and covers the tail by restarting the
+# last block at P-CHUNK, so none of these shapes is gated out any more.
+FLAT_GEOM_W196 = [
+    # (shape, k, stride, padding, groups, out-per-group)
+    ((1, 16, 28, 28), 3, 1, 1, 4, 4),    # ic 4, og 4, 784 px
+    ((1, 32, 28, 28), 3, 1, 1, 4, 8),    # ic 8, og 8, 784 px
+    ((1, 32, 56, 56), 3, 1, 1, 8, 4),    # ic 4, og 4, 3136 px
+]
+
+
+@pytest.mark.parametrize("geom", FLAT_GEOM_W196)
+def test_dx_flat_nonpow2_plane_matches_block_and_f64(geom):
+    """wave196: the flat tap dX covers non-pow2 planes and IC up to eight."""
+    shape, k, s, p, g, ocg = geom
+    wc = shape[1] // g
+
+    def gx_of(dtype):
+        x, wt, xa, wa = _build(shape, k, dtype, g, wc, ocg)
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, groups=g)
+            gx, _ = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gx, xa, wa
+
+    os.environ[KNOB_DXF] = "0"
+    try:
+        gx_block, xa, wa = gx_of(torch.float32)
+    finally:
+        del os.environ[KNOB_DXF]
+    gx_flat, _, _ = gx_of(torch.float32)
+    n, c, h, w = shape
+    oh = h + 2 * p - k + 1
+    dxr, _ = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, oh)), s, p, 1)
+    assert _rel(gx_flat.float().numpy(), gx_block.float().numpy()) < 2e-5
+    assert _rel(gx_flat.float().numpy(), dxr) < 2e-5
+
+
+@pytest.mark.parametrize("geom", FLAT_GEOM_W196)
+def test_dx_flat_nonpow2_plane_16bit(geom):
+    """wave196: a 16-bit dY on a non-pow2 plane keeps a 16-bit halo plane."""
+    shape, k, s, p, g, ocg = geom
+    wc = shape[1] // g
+
+    def gx_of():
+        x, wt, xa, wa = _build(shape, k, torch.float16, g, wc, ocg)
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, groups=g)
+            gx, _ = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gx, xa, wa
+
+    os.environ[KNOB_DXF16] = "0"
+    try:
+        gx_block, xa, wa = gx_of()
+    finally:
+        del os.environ[KNOB_DXF16]
+    gx_flat, _, _ = gx_of()
+    n, c, h, w = shape
+    oh = h + 2 * p - k + 1
+    dxr, _ = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, oh)), s, p, 1)
+    # a 1-ulp f32 difference in the accumulate order flips one f16 rounding
+    # boundary, which is a whole f16 ulp at the peak (4.9e-4 at magnitude 1)
+    assert _rel(gx_flat.float().numpy(), gx_block.float().numpy()) < 2e-3
+    assert _rel(gx_flat.float().numpy(), dxr) < 4e-3
 
 
 @pytest.mark.parametrize("geom", FLAT_GEOM)

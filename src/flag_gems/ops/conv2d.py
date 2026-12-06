@@ -624,16 +624,24 @@ def _conv2d_input_grad_fold(
         and oh == in_h
         and ow == in_w
         and groups > 1
-        and 1 < og <= 4
         and out_dtype in (torch.float32, torch.float16, torch.bfloat16)
-        and in_h * in_w >= 900
-        and triton.next_power_of_2(in_c) * triton.next_power_of_2(in_w) <= 4096
     ):
         try:
-            from flag_gems.runtime.backend._spacemit.ops.conv2d import dx_direct
+            from flag_gems.runtime.backend._spacemit.ops.conv2d import (
+                dx_direct,
+                dx_direct_applies,
+            )
         except ImportError:
             dx_direct = None
-        if dx_direct is not None:
+            dx_direct_applies = None
+        # wave196: the route's envelope lives in dx_direct_applies (the flat
+        # tap kernel now covers non-pow2 planes, IC up to 8 and OG up to 8,
+        # which is what the 28x28 and 56x56 cells need), so the gate asks the
+        # backend instead of repeating a narrower condition here.  in_c is
+        # already the per-group channel count in this function.
+        if dx_direct is not None and dx_direct_applies(
+            in_c, og, in_h, in_w, kh, kw, ph, pw, out_dtype
+        ):
             return dx_direct(
                 out_grad,
                 weight,

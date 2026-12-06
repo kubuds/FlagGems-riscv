@@ -952,9 +952,16 @@ def _flat_copy_kernel(
     The halo copy above is a (RB, BW) 2-D tile; the same multi-dimensional load
     path that caps the tap kernels also caps it at 1.3 GB/s, while this flat
     form moves 4-6 GB/s.
+
+    wave196: SN no longer has to be a multiple of BLOCK - when it is not, the
+    last block starts at SN-BLOCK and rewrites the overlap instead of masking
+    a load (a masked 1-D run scalarises on this backend).
     """
     p = tl.program_id(0)
-    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    base = tl.program_id(1) * BLOCK
+    if SN % BLOCK != 0:
+        base = tl.minimum(base, SN - BLOCK)
+    i = base + tl.arange(0, BLOCK)
     v = tl.load(SRC + p * SN + i)
     tl.store(DST + p * DN + DOFF + i, v)
 
@@ -979,57 +986,103 @@ def _flat_copy_kernel(
 # spread anywhere the source plane was not already NaN.
 #
 # Chunk size is a cache decision, not a block-size one: the plane slice is
-# re-read KH*KW times, so a chunk of 512 floats (2 KB) stays in L1 and measures
-# 7.2 ms at 32x32 against 15.2 for the whole 1024-element plane.
+# re-read KH*KW*OG times, so a chunk of 512 floats (2 KB) stays in L1 and
+# measures 7.2 ms at 32x32 against 15.2 for the whole 1024-element plane.
+#
+# wave196: the wave191 kernel needed IH*IW and IW to be powers of two (the
+# column came from `idx & (IW-1)`) and named exactly four accumulators, which
+# left every 28x28 and 56x56 plane on the block kernel (28.9 / 26.2 ms against
+# 4.6 at 32x32).  Three changes make the same layout cover them:
+#   * the column is `idx % IW` on a non-pow2 width (a value op - the pointer
+#     expression stays `idx + constant`), `idx & (IW-1)` otherwise;
+#   * the tail of a plane that CHUNK does not divide is covered by starting the
+#     last block at P-CHUNK, so no lane needs a mask (scalar `min`);
+#   * accumulators up to eight behind IC constexpr guards.
+# Same process, min of 4, bitwise equal to the block kernel everywhere:
+# (8,128,28,28) g16 oc128 k3 f32 53.8 -> 15.7 (3.4x), f16 56.6 -> 14.4 (3.9x);
+# (4,64,56,56) g16 oc64 k3 26.1 -> 8.0 (3.3x); (8,64,28,28) 15.0 -> 6.9
+# (2.2x).  The pow2 IC=4 cells tie the old kernel (32x32 4.52 -> 4.62, 64x64
+# 7.86 -> 7.93), so this one kernel replaces it.
 @triton.jit
-def _dx_flat4_kernel(
+def _dx_flatn_kernel(
     DY, W, DX,
     G: tl.constexpr, OG: tl.constexpr, IC: tl.constexpr,
     P: tl.constexpr, IW: tl.constexpr, LS: tl.constexpr,
     PT: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr,
     KH: tl.constexpr, KW: tl.constexpr, CHUNK: tl.constexpr,
+    POW2W: tl.constexpr,
 ):
     ng = tl.program_id(0)
     g = ng % G
-    idx = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)
+    KK: tl.constexpr = KH * KW
+    base = tl.program_id(1) * CHUNK
+    if P % CHUNK != 0:
+        base = tl.minimum(base, P - CHUNK)
+    idx = base + tl.arange(0, CHUNK)
+    if POW2W:
+        c = idx & (IW - 1)
+    else:
+        c = idx % IW
     dbase = DY + ng * OG * LS
     a0 = tl.zeros((CHUNK,), tl.float32)
-    a1 = tl.zeros((CHUNK,), tl.float32)
-    a2 = tl.zeros((CHUNK,), tl.float32)
-    a3 = tl.zeros((CHUNK,), tl.float32)
-    c = idx & (IW - 1)
+    if IC > 1:
+        a1 = tl.zeros((CHUNK,), tl.float32)
+    if IC > 2:
+        a2 = tl.zeros((CHUNK,), tl.float32)
+        a3 = tl.zeros((CHUNK,), tl.float32)
+    if IC > 4:
+        a4 = tl.zeros((CHUNK,), tl.float32)
+        a5 = tl.zeros((CHUNK,), tl.float32)
+        a6 = tl.zeros((CHUNK,), tl.float32)
+        a7 = tl.zeros((CHUNK,), tl.float32)
     for ky in tl.static_range(KH):
         for kx in tl.static_range(KW):
             off = (PT + PH - ky) * IW + (PW - kx)
-            mf = c >= 0
-            if kx > PW:
-                mf = c >= (kx - PW)
-            elif kx < PW:
-                mf = c < IW - (PW - kx)
-            mf = mf.to(tl.float32)
+            if kx != PW:
+                mf = c >= 0
+                if kx > PW:
+                    mf = c >= (kx - PW)
+                elif kx < PW:
+                    mf = c < IW - (PW - kx)
+                mfv = mf.to(tl.float32)
             for o in range(OG):
                 dv = tl.load(dbase + o * LS + idx + off).to(tl.float32)
                 if kx != PW:
-                    dv = dv * mf
-                wb = W + ((g * OG + o) * IC) * (KH * KW) + ky * KW + kx
+                    dv = dv * mfv
+                wb = W + ((g * OG + o) * IC) * KK + ky * KW + kx
                 a0 += tl.load(wb).to(tl.float32) * dv
-                a1 += tl.load(wb + KH * KW).to(tl.float32) * dv
-                a2 += tl.load(wb + 2 * KH * KW).to(tl.float32) * dv
-                a3 += tl.load(wb + 3 * KH * KW).to(tl.float32) * dv
+                if IC > 1:
+                    a1 += tl.load(wb + KK).to(tl.float32) * dv
+                if IC > 2:
+                    a2 += tl.load(wb + 2 * KK).to(tl.float32) * dv
+                    a3 += tl.load(wb + 3 * KK).to(tl.float32) * dv
+                if IC > 4:
+                    a4 += tl.load(wb + 4 * KK).to(tl.float32) * dv
+                    a5 += tl.load(wb + 5 * KK).to(tl.float32) * dv
+                    a6 += tl.load(wb + 6 * KK).to(tl.float32) * dv
+                    a7 += tl.load(wb + 7 * KK).to(tl.float32) * dv
     db = DX + ng * IC * P
     tl.store(db + idx, a0)
-    tl.store(db + P + idx, a1)
-    tl.store(db + 2 * P + idx, a2)
-    tl.store(db + 3 * P + idx, a3)
+    if IC > 1:
+        tl.store(db + P + idx, a1)
+    if IC > 2:
+        tl.store(db + 2 * P + idx, a2)
+        tl.store(db + 3 * P + idx, a3)
+    if IC > 4:
+        tl.store(db + 4 * P + idx, a4)
+        tl.store(db + 5 * P + idx, a5)
+        tl.store(db + 6 * P + idx, a6)
+        tl.store(db + 7 * P + idx, a7)
 
 
-def dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
-             out_dtype):
-    """Grouped same-size conv input gradient as flat 1-D taps (wave191).
+def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
+            out_dtype):
+    """Grouped same-size conv input gradient as flat 1-D taps (wave191/196).
 
-    Gate (caller checks it): IC == 4, stride 1, dilation 1, OH == IH,
-    OW == IW, IH*IW a power of two in [256, 4096], pad == k // 2, f32 or a
-    16-bit dtype whose plane is kept 16-bit (wave195).
+    Gate (caller checks it): IC in {1, 2, 4, 8}, stride 1, dilation 1,
+    OH == IH, OW == IW, pad == k // 2, 3 <= k <= 7, IW >= 8,
+    256 <= IH*IW <= 4096, f32 or a 16-bit dtype whose plane is kept 16-bit
+    (wave195).
     """
     og = out_grad.shape[1] // groups
     p = ih * iw
@@ -1057,8 +1110,11 @@ def dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
         n_el = dyp.numel()
         _fill_scalar_kernel[(triton.cdiv(n_el, 8192),)](dyp, n_el, 0.0,
                                                         BLOCK=8192)
-        blk = min(p, 2048)
-        _flat_copy_kernel[(in_n * groups * og, p // blk)](
+        # one contiguous run per plane, pow2 BLOCK, last block clamped back
+        # instead of masked (wave196)
+        pp = 1 << (p.bit_length() - 1)
+        blk = min(1024, pp)
+        _flat_copy_kernel[(in_n * groups * og, triton.cdiv(p, blk))](
             dyp, dy, DN=ls, SN=p, DOFF=pt * iw, BLOCK=blk, num_warps=2)
     # the accumulator stays f32 and the result is cast once: an f16 store from
     # the tap kernel runs at a third of the f32 rate (wave194)
@@ -1067,15 +1123,47 @@ def dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
                 else out_dtype)
     dx = torch.empty((in_n, groups * ic, ih, iw), dtype=dx_dtype,
                      device=out_grad.device)
-    chunk = min(1024, max(128, p // 2))
+    # 2 programs per plane on a pow2 plane (a whole-plane block measures 9.3
+    # against 4.6 at 32x32), one block covering a non-pow2 plane
+    chunk = min(1024, max(128, p // 2 if pp == p else pp))
     with torch_device_fn.device(out_grad.device):
-        _dx_flat4_kernel[(in_n * groups, p // chunk)](
+        _dx_flatn_kernel[(in_n * groups, triton.cdiv(p, chunk))](
             dyp, weight, dx,
             G=groups, OG=og, IC=ic, P=p, IW=iw, LS=ls, PT=pt, PH=ph, PW=pw,
-            KH=kh, KW=kw, CHUNK=chunk, num_warps=2)
+            KH=kh, KW=kw, CHUNK=chunk, POW2W=(iw == triton.next_power_of_2(iw)),
+            num_warps=2)
     if dx_dtype is not out_dtype:
         return _fast_cast(dx, out_dtype)
     return dx
+
+
+def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype):
+    """Whether dx_direct has a route for this cell (wave196).
+
+    Kept next to the routes it describes so the generic module's gate cannot
+    drift from the backend's: the flat tap route covers IC in {1,2,4,8} and
+    OG <= 8 at 256..4096 pixels, the block kernel keeps its measured
+    envelope of 1 < OG <= 4 and >= 900 pixels.
+    """
+    if dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return False
+    p = ih * iw
+    flat_ok = (
+        os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
+        and 1 < og <= 8
+        and ic in (1, 2, 4, 8)
+        and 256 <= p <= 4096
+        and iw >= 8
+        and ph == kh // 2
+        and pw == kw // 2
+        and 3 <= kh <= 7
+    )
+    block_ok = (
+        1 < og <= 4
+        and p >= 900
+        and triton.next_power_of_2(ic) * triton.next_power_of_2(iw) <= 4096
+    )
+    return flat_ok or block_ok
 
 
 def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
@@ -1092,8 +1180,8 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
     # FLAGGEMS_SPACEMIT_CONV_DX_FLAT4=0 restores the block kernel.
     if (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
-        and 1 < og <= 4
-        and ic == 4
+        and 1 < og <= 8
+        and ic in (1, 2, 4, 8)
         and dh == 1
         and dw == 1
         and (out_dtype is torch.float32
@@ -1101,14 +1189,13 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
                  and os.environ.get(
                      "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4_16", "1") != "0"))
         and 256 <= p <= 4096
-        and p == triton.next_power_of_2(p)
         and iw >= 8
         and ph == kh // 2
         and pw == kw // 2
         and 3 <= kh <= 7
     ):
-        return dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw,
-                        groups, out_dtype)
+        return dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw,
+                       groups, out_dtype)
     acc_dtype = (
         torch.float32
         if out_dtype in (torch.float16, torch.bfloat16)
