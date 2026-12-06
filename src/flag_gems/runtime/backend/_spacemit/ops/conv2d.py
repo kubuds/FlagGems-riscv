@@ -281,42 +281,531 @@ def _dw_flat3_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
     tl.store(ob + 8, tl.sum(a8, 0))
 
 
-def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
-                 chunk=256):
-    """dW of a 3x3 stride-1 pad-1 grouped conv from padded planes (wave192).
+@triton.jit
+def _dw_plane_copy2d_kernel(SRC, DST, IH: tl.constexpr, IW: tl.constexpr,
+                            W2: tl.constexpr, COLP: tl.constexpr,
+                            ROFF: tl.constexpr, DROW: tl.constexpr,
+                            RB: tl.constexpr, BW: tl.constexpr):
+    """Copy dW input planes row by row with no per-lane division (wave193).
 
-    ``x`` is the f32 conv input, ``out_grad`` the f32 upstream gradient.  Both
-    are copied into planes of width W2 = IW + 2*PW and height IH + 2*PH, the
-    whole plane zeroed first so the taps need no mask.
+    ``_dw_plane_copy_kernel`` above needs ``r = i // IW``; the spacemit
+    PtrAnalysis will not rewrite an addptr fed by arith.divsi, so that store
+    is scalarised (9.0 ms at 28x28, 22.1 ms at 56x56 for ~3 MB).  Here the row
+    and column come from two aranges, the address stays affine, and the same
+    copy runs 2.5x / 1.9x faster.
+    """
+    p = tl.program_id(0)
+    r = tl.program_id(1) * RB + tl.arange(0, RB)
+    c = tl.arange(0, BW)
+    m = (r < IH)[:, None] & (c < IW)[None, :]
+    v = tl.load(SRC + p * (IH * IW) + r[:, None] * IW + c[None, :], mask=m,
+                other=0.0)
+    tl.store(DST + p * DROW + (r[:, None] + ROFF) * W2 + (c[None, :] + COLP),
+             v, mask=m)
+
+@libentry()
+@triton.jit
+def _dw_flat3_ot4_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
+                        IC: tl.constexpr, W2: tl.constexpr,
+                        CHUNK: tl.constexpr, LQ: tl.constexpr,
+                        TB: tl.constexpr, LQX: tl.constexpr,
+                        N: tl.constexpr):
+    """wave193: four output channels per program, x taps loaded once.
+
+    Same layout as _dw_flat3_kernel, but the og = 4 outputs of a group share
+    the nine x loads and each keeps its own nine accumulators (36 total).
+    Loads per 128-lane block drop from og*(1+9) = 40 lanes to 4+9 = 13, which
+    is what this core is bound by: 7.3 -> 5.6 ms at (8,64,32,32),
+    14.2 -> 10.2 at (8,128,28,28), 19.0 -> 16.2 at (8,64,56,56).
+    """
+    g = tl.program_id(0)
+    j = tl.program_id(1)
+    ob = j // IC
+    ci = j - ob * IC
+    idx = tl.arange(0, CHUNK)
+    a0_0 = tl.zeros((CHUNK,), tl.float32)
+    a0_1 = tl.zeros((CHUNK,), tl.float32)
+    a0_2 = tl.zeros((CHUNK,), tl.float32)
+    a0_3 = tl.zeros((CHUNK,), tl.float32)
+    a0_4 = tl.zeros((CHUNK,), tl.float32)
+    a0_5 = tl.zeros((CHUNK,), tl.float32)
+    a0_6 = tl.zeros((CHUNK,), tl.float32)
+    a0_7 = tl.zeros((CHUNK,), tl.float32)
+    a0_8 = tl.zeros((CHUNK,), tl.float32)
+    a1_0 = tl.zeros((CHUNK,), tl.float32)
+    a1_1 = tl.zeros((CHUNK,), tl.float32)
+    a1_2 = tl.zeros((CHUNK,), tl.float32)
+    a1_3 = tl.zeros((CHUNK,), tl.float32)
+    a1_4 = tl.zeros((CHUNK,), tl.float32)
+    a1_5 = tl.zeros((CHUNK,), tl.float32)
+    a1_6 = tl.zeros((CHUNK,), tl.float32)
+    a1_7 = tl.zeros((CHUNK,), tl.float32)
+    a1_8 = tl.zeros((CHUNK,), tl.float32)
+    a2_0 = tl.zeros((CHUNK,), tl.float32)
+    a2_1 = tl.zeros((CHUNK,), tl.float32)
+    a2_2 = tl.zeros((CHUNK,), tl.float32)
+    a2_3 = tl.zeros((CHUNK,), tl.float32)
+    a2_4 = tl.zeros((CHUNK,), tl.float32)
+    a2_5 = tl.zeros((CHUNK,), tl.float32)
+    a2_6 = tl.zeros((CHUNK,), tl.float32)
+    a2_7 = tl.zeros((CHUNK,), tl.float32)
+    a2_8 = tl.zeros((CHUNK,), tl.float32)
+    a3_0 = tl.zeros((CHUNK,), tl.float32)
+    a3_1 = tl.zeros((CHUNK,), tl.float32)
+    a3_2 = tl.zeros((CHUNK,), tl.float32)
+    a3_3 = tl.zeros((CHUNK,), tl.float32)
+    a3_4 = tl.zeros((CHUNK,), tl.float32)
+    a3_5 = tl.zeros((CHUNK,), tl.float32)
+    a3_6 = tl.zeros((CHUNK,), tl.float32)
+    a3_7 = tl.zeros((CHUNK,), tl.float32)
+    a3_8 = tl.zeros((CHUNK,), tl.float32)
+    for s in tl.static_range(N):
+        db = DYP + (s * G + g) * OG * LQX + ob * 4 * LQX
+        xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
+        for c0 in range(0, LQ, CHUNK):
+            d0 = tl.load(db + 0 * LQX + c0 + idx)
+            d1 = tl.load(db + 1 * LQX + c0 + idx)
+            d2 = tl.load(db + 2 * LQX + c0 + idx)
+            d3 = tl.load(db + 3 * LQX + c0 + idx)
+            x0 = tl.load(xb + c0 + idx - 1)
+            a0_0 += x0 * d0
+            a1_0 += x0 * d1
+            a2_0 += x0 * d2
+            a3_0 += x0 * d3
+            x1 = tl.load(xb + c0 + idx)
+            a0_1 += x1 * d0
+            a1_1 += x1 * d1
+            a2_1 += x1 * d2
+            a3_1 += x1 * d3
+            x2 = tl.load(xb + c0 + idx + 1)
+            a0_2 += x2 * d0
+            a1_2 += x2 * d1
+            a2_2 += x2 * d2
+            a3_2 += x2 * d3
+            x3 = tl.load(xb + c0 + idx + W2 - 1)
+            a0_3 += x3 * d0
+            a1_3 += x3 * d1
+            a2_3 += x3 * d2
+            a3_3 += x3 * d3
+            x4 = tl.load(xb + c0 + idx + W2)
+            a0_4 += x4 * d0
+            a1_4 += x4 * d1
+            a2_4 += x4 * d2
+            a3_4 += x4 * d3
+            x5 = tl.load(xb + c0 + idx + W2 + 1)
+            a0_5 += x5 * d0
+            a1_5 += x5 * d1
+            a2_5 += x5 * d2
+            a3_5 += x5 * d3
+            x6 = tl.load(xb + c0 + idx + 2 * W2 - 1)
+            a0_6 += x6 * d0
+            a1_6 += x6 * d1
+            a2_6 += x6 * d2
+            a3_6 += x6 * d3
+            x7 = tl.load(xb + c0 + idx + 2 * W2)
+            a0_7 += x7 * d0
+            a1_7 += x7 * d1
+            a2_7 += x7 * d2
+            a3_7 += x7 * d3
+            x8 = tl.load(xb + c0 + idx + 2 * W2 + 1)
+            a0_8 += x8 * d0
+            a1_8 += x8 * d1
+            a2_8 += x8 * d2
+            a3_8 += x8 * d3
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 0,
+             tl.sum(a0_0, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 1,
+             tl.sum(a0_1, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 2,
+             tl.sum(a0_2, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 3,
+             tl.sum(a0_3, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 4,
+             tl.sum(a0_4, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 5,
+             tl.sum(a0_5, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 6,
+             tl.sum(a0_6, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 7,
+             tl.sum(a0_7, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 0) * IC + ci) * 9 + 8,
+             tl.sum(a0_8, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 0,
+             tl.sum(a1_0, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 1,
+             tl.sum(a1_1, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 2,
+             tl.sum(a1_2, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 3,
+             tl.sum(a1_3, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 4,
+             tl.sum(a1_4, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 5,
+             tl.sum(a1_5, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 6,
+             tl.sum(a1_6, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 7,
+             tl.sum(a1_7, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 1) * IC + ci) * 9 + 8,
+             tl.sum(a1_8, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 0,
+             tl.sum(a2_0, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 1,
+             tl.sum(a2_1, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 2,
+             tl.sum(a2_2, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 3,
+             tl.sum(a2_3, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 4,
+             tl.sum(a2_4, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 5,
+             tl.sum(a2_5, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 6,
+             tl.sum(a2_6, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 7,
+             tl.sum(a2_7, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 2) * IC + ci) * 9 + 8,
+             tl.sum(a2_8, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 0,
+             tl.sum(a3_0, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 1,
+             tl.sum(a3_1, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 2,
+             tl.sum(a3_2, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 3,
+             tl.sum(a3_3, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 4,
+             tl.sum(a3_4, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 5,
+             tl.sum(a3_5, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 6,
+             tl.sum(a3_6, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 7,
+             tl.sum(a3_7, 0))
+    tl.store(OUT + ((g * OG + ob * 4 + 3) * IC + ci) * 9 + 8,
+             tl.sum(a3_8, 0))
+
+@libentry()
+@triton.jit
+def _dw_flat3_ot2_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
+                        IC: tl.constexpr, W2: tl.constexpr,
+                        CHUNK: tl.constexpr, LQ: tl.constexpr,
+                        TB: tl.constexpr, LQX: tl.constexpr,
+                        N: tl.constexpr):
+    """wave193: two output channels per program (og even but not a multiple
+    of four)."""
+    g = tl.program_id(0)
+    j = tl.program_id(1)
+    ob = j // IC
+    ci = j - ob * IC
+    idx = tl.arange(0, CHUNK)
+    a0_0 = tl.zeros((CHUNK,), tl.float32)
+    a0_1 = tl.zeros((CHUNK,), tl.float32)
+    a0_2 = tl.zeros((CHUNK,), tl.float32)
+    a0_3 = tl.zeros((CHUNK,), tl.float32)
+    a0_4 = tl.zeros((CHUNK,), tl.float32)
+    a0_5 = tl.zeros((CHUNK,), tl.float32)
+    a0_6 = tl.zeros((CHUNK,), tl.float32)
+    a0_7 = tl.zeros((CHUNK,), tl.float32)
+    a0_8 = tl.zeros((CHUNK,), tl.float32)
+    a1_0 = tl.zeros((CHUNK,), tl.float32)
+    a1_1 = tl.zeros((CHUNK,), tl.float32)
+    a1_2 = tl.zeros((CHUNK,), tl.float32)
+    a1_3 = tl.zeros((CHUNK,), tl.float32)
+    a1_4 = tl.zeros((CHUNK,), tl.float32)
+    a1_5 = tl.zeros((CHUNK,), tl.float32)
+    a1_6 = tl.zeros((CHUNK,), tl.float32)
+    a1_7 = tl.zeros((CHUNK,), tl.float32)
+    a1_8 = tl.zeros((CHUNK,), tl.float32)
+    for s in tl.static_range(N):
+        db = DYP + (s * G + g) * OG * LQX + ob * 2 * LQX
+        xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
+        for c0 in range(0, LQ, CHUNK):
+            d0 = tl.load(db + 0 * LQX + c0 + idx)
+            d1 = tl.load(db + 1 * LQX + c0 + idx)
+            x0 = tl.load(xb + c0 + idx - 1)
+            a0_0 += x0 * d0
+            a1_0 += x0 * d1
+            x1 = tl.load(xb + c0 + idx)
+            a0_1 += x1 * d0
+            a1_1 += x1 * d1
+            x2 = tl.load(xb + c0 + idx + 1)
+            a0_2 += x2 * d0
+            a1_2 += x2 * d1
+            x3 = tl.load(xb + c0 + idx + W2 - 1)
+            a0_3 += x3 * d0
+            a1_3 += x3 * d1
+            x4 = tl.load(xb + c0 + idx + W2)
+            a0_4 += x4 * d0
+            a1_4 += x4 * d1
+            x5 = tl.load(xb + c0 + idx + W2 + 1)
+            a0_5 += x5 * d0
+            a1_5 += x5 * d1
+            x6 = tl.load(xb + c0 + idx + 2 * W2 - 1)
+            a0_6 += x6 * d0
+            a1_6 += x6 * d1
+            x7 = tl.load(xb + c0 + idx + 2 * W2)
+            a0_7 += x7 * d0
+            a1_7 += x7 * d1
+            x8 = tl.load(xb + c0 + idx + 2 * W2 + 1)
+            a0_8 += x8 * d0
+            a1_8 += x8 * d1
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 0,
+             tl.sum(a0_0, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 1,
+             tl.sum(a0_1, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 2,
+             tl.sum(a0_2, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 3,
+             tl.sum(a0_3, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 4,
+             tl.sum(a0_4, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 5,
+             tl.sum(a0_5, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 6,
+             tl.sum(a0_6, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 7,
+             tl.sum(a0_7, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 8,
+             tl.sum(a0_8, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 0,
+             tl.sum(a1_0, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 1,
+             tl.sum(a1_1, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 2,
+             tl.sum(a1_2, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 3,
+             tl.sum(a1_3, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 4,
+             tl.sum(a1_4, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 5,
+             tl.sum(a1_5, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 6,
+             tl.sum(a1_6, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 7,
+             tl.sum(a1_7, 0))
+    tl.store(OUT + ((g * OG + ob * 2 + 1) * IC + ci) * 9 + 8,
+             tl.sum(a1_8, 0))
+
+@libentry()
+@triton.jit
+def _dw_flat5_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
+                    IC: tl.constexpr, W2: tl.constexpr,
+                    CHUNK: tl.constexpr, LQ: tl.constexpr,
+                    TB: tl.constexpr, LQX: tl.constexpr,
+                    N: tl.constexpr):
+    """wave193: 5x5 stride-1 pad-2 dW from the same padded planes.
+
+    25 named accumulators; the spacemit frontend rejects a Python list of
+    accumulators ("only tuple comprehensions are supported"), and 4x25 would
+    not fit the register budget.  Against unfold + bmm: 52.9 -> 20.8 ms at
+    (8,64,32,32), 224 -> 30.6 at (4,64,64,64), 185 -> 34.1 at (8,128,28,28),
+    266 -> 52.2 at (8,64,56,56).
+    """
+    g = tl.program_id(0)
+    j = tl.program_id(1)
+    oc = j // IC
+    ci = j - oc * IC
+    idx = tl.arange(0, CHUNK)
+    a0 = tl.zeros((CHUNK,), tl.float32)
+    a1 = tl.zeros((CHUNK,), tl.float32)
+    a2 = tl.zeros((CHUNK,), tl.float32)
+    a3 = tl.zeros((CHUNK,), tl.float32)
+    a4 = tl.zeros((CHUNK,), tl.float32)
+    a5 = tl.zeros((CHUNK,), tl.float32)
+    a6 = tl.zeros((CHUNK,), tl.float32)
+    a7 = tl.zeros((CHUNK,), tl.float32)
+    a8 = tl.zeros((CHUNK,), tl.float32)
+    a9 = tl.zeros((CHUNK,), tl.float32)
+    a10 = tl.zeros((CHUNK,), tl.float32)
+    a11 = tl.zeros((CHUNK,), tl.float32)
+    a12 = tl.zeros((CHUNK,), tl.float32)
+    a13 = tl.zeros((CHUNK,), tl.float32)
+    a14 = tl.zeros((CHUNK,), tl.float32)
+    a15 = tl.zeros((CHUNK,), tl.float32)
+    a16 = tl.zeros((CHUNK,), tl.float32)
+    a17 = tl.zeros((CHUNK,), tl.float32)
+    a18 = tl.zeros((CHUNK,), tl.float32)
+    a19 = tl.zeros((CHUNK,), tl.float32)
+    a20 = tl.zeros((CHUNK,), tl.float32)
+    a21 = tl.zeros((CHUNK,), tl.float32)
+    a22 = tl.zeros((CHUNK,), tl.float32)
+    a23 = tl.zeros((CHUNK,), tl.float32)
+    a24 = tl.zeros((CHUNK,), tl.float32)
+    for s in tl.static_range(N):
+        db = DYP + (s * G + g) * OG * LQX + oc * LQX
+        xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
+        for c0 in range(0, LQ, CHUNK):
+            d = tl.load(db + c0 + idx)
+            x0 = tl.load(xb + c0 + idx - 2)
+            a0 += x0 * d
+            x1 = tl.load(xb + c0 + idx - 1)
+            a1 += x1 * d
+            x2 = tl.load(xb + c0 + idx)
+            a2 += x2 * d
+            x3 = tl.load(xb + c0 + idx + 1)
+            a3 += x3 * d
+            x4 = tl.load(xb + c0 + idx + 2)
+            a4 += x4 * d
+            x5 = tl.load(xb + c0 + idx + W2 - 2)
+            a5 += x5 * d
+            x6 = tl.load(xb + c0 + idx + W2 - 1)
+            a6 += x6 * d
+            x7 = tl.load(xb + c0 + idx + W2)
+            a7 += x7 * d
+            x8 = tl.load(xb + c0 + idx + W2 + 1)
+            a8 += x8 * d
+            x9 = tl.load(xb + c0 + idx + W2 + 2)
+            a9 += x9 * d
+            x10 = tl.load(xb + c0 + idx + 2 * W2 - 2)
+            a10 += x10 * d
+            x11 = tl.load(xb + c0 + idx + 2 * W2 - 1)
+            a11 += x11 * d
+            x12 = tl.load(xb + c0 + idx + 2 * W2)
+            a12 += x12 * d
+            x13 = tl.load(xb + c0 + idx + 2 * W2 + 1)
+            a13 += x13 * d
+            x14 = tl.load(xb + c0 + idx + 2 * W2 + 2)
+            a14 += x14 * d
+            x15 = tl.load(xb + c0 + idx + 3 * W2 - 2)
+            a15 += x15 * d
+            x16 = tl.load(xb + c0 + idx + 3 * W2 - 1)
+            a16 += x16 * d
+            x17 = tl.load(xb + c0 + idx + 3 * W2)
+            a17 += x17 * d
+            x18 = tl.load(xb + c0 + idx + 3 * W2 + 1)
+            a18 += x18 * d
+            x19 = tl.load(xb + c0 + idx + 3 * W2 + 2)
+            a19 += x19 * d
+            x20 = tl.load(xb + c0 + idx + 4 * W2 - 2)
+            a20 += x20 * d
+            x21 = tl.load(xb + c0 + idx + 4 * W2 - 1)
+            a21 += x21 * d
+            x22 = tl.load(xb + c0 + idx + 4 * W2)
+            a22 += x22 * d
+            x23 = tl.load(xb + c0 + idx + 4 * W2 + 1)
+            a23 += x23 * d
+            x24 = tl.load(xb + c0 + idx + 4 * W2 + 2)
+            a24 += x24 * d
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 0,
+             tl.sum(a0, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 1,
+             tl.sum(a1, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 2,
+             tl.sum(a2, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 3,
+             tl.sum(a3, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 4,
+             tl.sum(a4, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 5,
+             tl.sum(a5, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 6,
+             tl.sum(a6, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 7,
+             tl.sum(a7, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 8,
+             tl.sum(a8, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 9,
+             tl.sum(a9, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 10,
+             tl.sum(a10, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 11,
+             tl.sum(a11, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 12,
+             tl.sum(a12, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 13,
+             tl.sum(a13, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 14,
+             tl.sum(a14, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 15,
+             tl.sum(a15, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 16,
+             tl.sum(a16, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 17,
+             tl.sum(a17, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 18,
+             tl.sum(a18, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 19,
+             tl.sum(a19, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 20,
+             tl.sum(a20, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 21,
+             tl.sum(a21, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 22,
+             tl.sum(a22, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 23,
+             tl.sum(a23, 0))
+    tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 24,
+             tl.sum(a24, 0))
+
+
+
+def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
+    """dW of a stride-1 pad=(k-1)/2 grouped conv straight from padded planes.
+
+    wave192 established the layout: x and out_grad are copied once into planes
+    of width W2 = IW + 2*PW (whole plane zeroed first), so every tap of the
+    weight gradient is one constant flat offset and no load needs a mask.
+
+        dW[oc, ci, ky, kx] = sum_{n, q} DY[n, oc, q] * XP[n, ci, q + off]
+
+    wave193 fixes the two places that layout was leaving on the table:
+
+    * the plane copy divided every lane by IW to recover the row.  The
+      spacemit PtrAnalysis refuses to rewrite an addptr fed by arith.divsi
+      ("pointer is not replaced with tts.make_tptr"), so that store ran
+      scalarised: 9.0 ms at 28x28, 22.1 ms at 56x56.  The div-free (RB,BW)
+      tile in _dw_plane_copy2d_kernel does the same copy in 3.6 / 11.8 ms.
+    * one program per (group, output channel, input channel) re-read the nine
+      x taps for every output channel.  Folding OG_OT output channels into one
+      program shares those loads: per 128-lane block a group goes from
+      og*(1+9) = 40 lanes to 4+9 = 13, and the 3x3 core goes 7.3 -> 5.6 ms at
+      (8,64,32,32), 14.2 -> 10.2 at (8,128,28,28), 19.0 -> 16.2 at
+      (8,64,56,56).  CHUNK 128 with one warp measured best; 256 leaves two
+      lanes per thread and gives up 5-17%.
+
+    kk == 25 (5x5, pad 2) takes _dw_flat5_kernel: 52.9 -> 20.8 ms at
+    (8,64,32,32) and 224 -> 30.6 at (4,64,64,64) against unfold + bmm.
     """
     og = out_grad.shape[1] // groups
     xc = x if x.is_contiguous() else x.contiguous()
     dy = out_grad if out_grad.is_contiguous() else out_grad.contiguous()
     w2 = iw + 2 * pw
+    kk = kh * kw
+    if kk == 25:
+        kernel, chunk, ot = _dw_flat5_kernel, 256, 1
+    elif og % 4 == 0:
+        kernel, chunk, ot = _dw_flat3_ot4_kernel, 128, 4
+    elif og % 2 == 0:
+        kernel, chunk, ot = _dw_flat3_ot2_kernel, 128, 2
+    else:
+        kernel, chunk, ot = _dw_flat3_kernel, 256, 1
     lq = triton.cdiv((ih + 2 * ph) * w2, chunk) * chunk
     lqx = lq + kh * w2 + 64
     gn = in_n * groups
     xp = torch.empty((gn * ic, lqx), dtype=torch.float32, device=x.device)
     dyp = torch.empty((gn * og, lqx), dtype=torch.float32, device=dy.device)
-    blk = triton.next_power_of_2(ih * iw)
+    bw = triton.next_power_of_2(iw)
+    rb = 32 if bw <= 64 else 16
+    cpw = 8 if bw <= 32 else 4
     with torch_device_fn.device(x.device):
         _fill_scalar_kernel[(triton.cdiv(xp.numel(), 8192),)](
             xp, xp.numel(), 0.0, BLOCK=8192)
         _fill_scalar_kernel[(triton.cdiv(dyp.numel(), 8192),)](
             dyp, dyp.numel(), 0.0, BLOCK=8192)
-        _dw_plane_copy_kernel[(gn * ic,)](
+        _dw_plane_copy2d_kernel[(gn * ic, triton.cdiv(ih, rb))](
             xc, xp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=kh - 1 + ph,
-            DROW=lqx, BLOCK=blk)
-        _dw_plane_copy_kernel[(gn * og,)](
-            dy, dyp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=ph, DROW=lqx,
-            BLOCK=blk)
-    out = torch.empty((groups * og, ic * 9), dtype=torch.float32,
+            DROW=lqx, RB=rb, BW=bw, num_warps=cpw)
+        _dw_plane_copy2d_kernel[(gn * og, triton.cdiv(ih, rb))](
+            dy, dyp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=ph,
+            DROW=lqx, RB=rb, BW=bw, num_warps=cpw)
+    out = torch.empty((groups * og, ic * kk), dtype=torch.float32,
                       device=x.device)
     with torch_device_fn.device(x.device):
-        _dw_flat3_kernel[(groups, og * ic)](
+        kernel[(groups, (og // ot) * ic)](
             dyp, xp, out, G=groups, OG=og, IC=ic, W2=w2, CHUNK=chunk, LQ=lq,
-            TB=(kh - 1 - ph) * w2, LQX=lqx, N=in_n, num_warps=4)
-    return out.reshape(groups * og, ic, 3, 3)
+            TB=(kh - 1 - ph) * w2, LQX=lqx, N=in_n, num_warps=1)
+    return out.reshape(groups * og, ic, kh, kw)
 
 
 # dX of a grouped conv straight from dY, with no patch matrix and no fold

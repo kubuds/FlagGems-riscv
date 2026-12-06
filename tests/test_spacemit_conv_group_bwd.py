@@ -351,9 +351,9 @@ def test_group_edit_does_not_claim_depthwise(monkeypatch):
     assert calls
 
 
-@pytest.mark.parametrize("geom", [GEOM[0], GEOM[1], GEOM[6]])
+@pytest.mark.parametrize("geom", [GEOM[0], GEOM[1], GEOM[3], GEOM[6]])
 def test_group_dw_flat_taps_matches_f64_and_fold(geom):
-    """wave192: flat 1-D tap dW agrees with the unfold+bmm path and f64."""
+    """wave192/193: flat 1-D tap dW (3x3 and 5x5) agrees with unfold and f64."""
     shape, k, s, p, d, g, ocg = geom
     wc = shape[1] // g
     x, wt, xa, wa = _build(shape, k, torch.float32, g, wc, ocg)
@@ -381,9 +381,9 @@ def test_group_dw_flat_taps_matches_f64_and_fold(geom):
 
 
 def test_group_dw_flat_knob_off_is_bitwise_out_of_gate():
-    """k5 / pad 0 / stride 2 stay on the unfold path, bitwise either way."""
+    """pad 0 / stride 2 / k5 stride 2 stay on the unfold path, bitwise either way."""
     cells = [
-        ((2, 8, 8, 8), 5, 1, 2, 1, 2, 2),
+        ((2, 8, 8, 8), 5, 2, 2, 1, 2, 2),
         ((2, 8, 8, 8), 3, 1, 0, 1, 2, 2),
         ((2, 8, 9, 7), 3, 2, 1, 1, 4, 2),
     ]
@@ -407,3 +407,45 @@ def test_group_dw_flat_knob_off_is_bitwise_out_of_gate():
             del os.environ[KNOB_WFLAT]
         b = gw_of()
         assert torch.equal(a, b), (shape, k, s, p)
+
+
+@pytest.mark.parametrize("shape,k,g,ocg", [
+    ((2, 6, 9, 7), 3, 2, 2),     # og 2, IW 7: OT=2 core, non-power-of-two rows
+    ((2, 12, 8, 8), 3, 3, 4),    # og 4 with three groups: OT=4 core
+    ((2, 6, 8, 8), 3, 3, 2),     # og 2 with three groups
+    ((2, 6, 8, 8), 3, 2, 3),     # og 3: untiled core
+    ((2, 4, 9, 7), 5, 2, 2),     # 5x5, IW 7
+])
+def test_group_dw_flat_output_channel_tiles(shape, k, g, ocg):
+    """wave193: the OT=4 / OT=2 / untiled picks and the div-free copy all agree.
+
+    The 3x3 core now folds four (or two) output channels into one program so
+    the nine x taps are read once per group instead of once per output
+    channel; the plane copy lost its per-lane division.  Both are layout
+    preserving, so every cell must still match the unfold path and the f64
+    oracle.
+    """
+    wc = shape[1] // g
+    s, p, d = 1, (k - 1) // 2, 1
+    x, wt, xa, wa = _build(shape, k, torch.float32, g, wc, ocg)
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, dilation=d,
+                         groups=g)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    os.environ[KNOB_WFLAT] = "0"
+    try:
+        gw_old = gw_of()
+    finally:
+        del os.environ[KNOB_WFLAT]
+    gw_new = gw_of()
+    n, c, h, w = shape
+    oh, ow = h + 2 * p - k + 1, w + 2 * p - k + 1
+    _, dwr = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, ow)), s, p, d)
+    assert _rel(gw_new.float().numpy(), dwr) < 2e-5
+    assert _rel(gw_new.float().numpy(), gw_old.float().numpy()) < 2e-5

@@ -425,21 +425,29 @@ def _conv2d_weight_grad_unfold(
             )
             return dw.to(dtype).reshape(groups * out_c, weight_c, kh, kw)
     wrow = weight_c * kh * kw
-    # wave192: 3x3 stride-1 pad-1 grouped dW straight from padded planes (no
-    # patch matrix).  17.5 -> 12.7 ms at (8,64,32,32) g16 oc64, 42.2 -> 20.6 at
-    # (4,64,64,64), 6.4 -> 4.1 at (2,64,32,32); the kernel is
-    # dw_flat_taps in the spacemit backend.
+    # wave192: grouped dW straight from padded planes (no patch matrix): 3x3
+    # stride-1 pad-1 first.  wave193 adds 5x5 pad-2, folds four output channels
+    # into one program (so the nine x taps are read once per group instead of
+    # once per output channel) and drops the plane copy's per-lane division.
+    # Same-process A/B against unfold + bmm: 22.6 -> 10.9 ms at
+    # (8,64,32,32) g16 oc64, 51.1 -> 17.4 at (4,64,64,64), 53.5 -> 13.9 at
+    # (8,128,28,28); 5x5 pad-2 51.3 -> 27.7 there.  The memory bound is the two
+    # padded planes this path allocates ((n*c + n*oc) * padded pixels), not the
+    # patch matrix the unfold path would build, so k5 at 64x64 and 28x28 fits.
+    # The kernels are dw_flat_taps in the spacemit backend;
     # FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT=0 restores the unfold + bmm path.
     if (
         out_c > 1
         and groups > 1
-        and kh == 3
-        and kw == 3
+        and kh == kw
+        and kh in (3, 5)
         and stride == (1, 1)
-        and padding == (1, 1)
+        and padding == ((kh - 1) // 2, (kw - 1) // 2)
         and dilation == (1, 1)
         and dtype is torch.float32
-        and n * input.shape[1] * wrow * length * 4 <= (256 << 20)
+        and (n * (input.shape[1] + out_c * groups)
+             * (input.shape[2] + 2 * padding[0])
+             * (input.shape[3] + 2 * padding[1]) * 4) <= (256 << 20)
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT", "1") != "0"
     ):
         try:
