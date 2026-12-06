@@ -53,6 +53,7 @@ KNOB_WBATCH = "FLAGGEMS_SPACEMIT_CONV_WGRAD_BATCH"
 KNOB_DENSEG = "FLAGGEMS_SPACEMIT_CONV_DENSEG"
 KNOB_DXD = "FLAGGEMS_SPACEMIT_CONV_DX_DIRECT"
 KNOB_DXF = "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4"
+KNOB_DXF16 = "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4_16"
 KNOB_WFLAT = "FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT"
 
 
@@ -289,6 +290,41 @@ def test_dx_flat4_knob_off_is_bitwise_out_of_gate():
         del os.environ[KNOB_DXF]
     gx1 = gx_of()
     assert torch.equal(gx1, gx0)
+
+
+@pytest.mark.parametrize("geom", FLAT_GEOM)
+def test_dx_flat4_16bit_plane_matches_block_and_f64(geom):
+    """wave195: a 16-bit dY keeps a 16-bit halo plane on the flat4 route.
+
+    Every tap load widens to f32 in the kernel, so the arm is bitwise equal to
+    the block kernel (which builds the same plane in f32); the oracle only
+    sees the f16 operand rounding.  bf16 takes the same kernel (probe-verified
+    bitwise), but the public bf16 forward aborts in spine-opt at these cells
+    already at HEAD, so it cannot be reached through F.conv2d here.
+    """
+    shape, k, s, p, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, xa, wa = _build(shape, k, torch.float16, g, wc, ocg)
+
+    def gx_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, groups=g)
+            gx, _ = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gx
+
+    os.environ[KNOB_DXF16] = "0"
+    try:
+        gx_block = gx_of()
+    finally:
+        del os.environ[KNOB_DXF16]
+    gx_flat = gx_of()
+    assert torch.equal(gx_flat, gx_block)
+    n, c, h, w = shape
+    oh = h + 2 * p - k + 1
+    dxr, _ = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, oh)), s, p, 1)
+    assert _rel(gx_flat.float().numpy(), dxr) < 4e-3
 
 
 @pytest.mark.parametrize("geom", GEOM)

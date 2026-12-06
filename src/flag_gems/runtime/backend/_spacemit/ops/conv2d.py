@@ -1008,14 +1008,14 @@ def _dx_flat4_kernel(
                 mf = c < IW - (PW - kx)
             mf = mf.to(tl.float32)
             for o in range(OG):
-                dv = tl.load(dbase + o * LS + idx + off)
+                dv = tl.load(dbase + o * LS + idx + off).to(tl.float32)
                 if kx != PW:
                     dv = dv * mf
                 wb = W + ((g * OG + o) * IC) * (KH * KW) + ky * KW + kx
-                a0 += tl.load(wb) * dv
-                a1 += tl.load(wb + KH * KW) * dv
-                a2 += tl.load(wb + 2 * KH * KW) * dv
-                a3 += tl.load(wb + 3 * KH * KW) * dv
+                a0 += tl.load(wb).to(tl.float32) * dv
+                a1 += tl.load(wb + KH * KW).to(tl.float32) * dv
+                a2 += tl.load(wb + 2 * KH * KW).to(tl.float32) * dv
+                a3 += tl.load(wb + 3 * KH * KW).to(tl.float32) * dv
     db = DX + ng * IC * P
     tl.store(db + idx, a0)
     tl.store(db + P + idx, a1)
@@ -1028,20 +1028,30 @@ def dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
     """Grouped same-size conv input gradient as flat 1-D taps (wave191).
 
     Gate (caller checks it): IC == 4, stride 1, dilation 1, OH == IH,
-    OW == IW, IH*IW a power of two in [256, 4096], pad == k // 2, f32.
+    OW == IW, IH*IW a power of two in [256, 4096], pad == k // 2, f32 or a
+    16-bit dtype whose plane is kept 16-bit (wave195).
     """
     og = out_grad.shape[1] // groups
     p = ih * iw
     pt = kh - 1
     ls = (pt + ih + kh) * iw + kw * 2
     dy = out_grad
-    if dy.dtype is not torch.float32:
-        dy = dy.float()
+    # wave195: a half-precision dY keeps its 16-bit halo plane; every tap
+    # load widens to f32 in the kernel.  Wave194 left these cells on the block
+    # kernel because flat4's gate demanded f32, and the f32 plane paid a cast
+    # in plus twice the bytes in the fill and the copy.  The plane stays
+    # bit-exact: f16 -> f32 widening is exact and the accumulate is f32.
+    plane_dtype = (dy.dtype
+                   if (out_dtype in (torch.float16, torch.bfloat16)
+                       and dy.dtype == weight.dtype)
+                   else torch.float32)
+    if dy.dtype is not plane_dtype:
+        dy = _fast_cast(dy, plane_dtype)
     if not dy.is_contiguous():
         dy = dy.contiguous()
     if not weight.is_contiguous():
         weight = weight.contiguous()
-    dyp = torch.empty((in_n * groups, og, ls), dtype=torch.float32,
+    dyp = torch.empty((in_n * groups, og, ls), dtype=plane_dtype,
                       device=out_grad.device)
     with torch_device_fn.device(out_grad.device):
         n_el = dyp.numel()
@@ -1050,7 +1060,12 @@ def dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
         blk = min(p, 2048)
         _flat_copy_kernel[(in_n * groups * og, p // blk)](
             dyp, dy, DN=ls, SN=p, DOFF=pt * iw, BLOCK=blk, num_warps=2)
-    dx = torch.empty((in_n, groups * ic, ih, iw), dtype=out_dtype,
+    # the accumulator stays f32 and the result is cast once: an f16 store from
+    # the tap kernel runs at a third of the f32 rate (wave194)
+    dx_dtype = (torch.float32
+                if out_dtype in (torch.float16, torch.bfloat16)
+                else out_dtype)
+    dx = torch.empty((in_n, groups * ic, ih, iw), dtype=dx_dtype,
                      device=out_grad.device)
     chunk = min(1024, max(128, p // 2))
     with torch_device_fn.device(out_grad.device):
@@ -1058,6 +1073,8 @@ def dx_flat4(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
             dyp, weight, dx,
             G=groups, OG=og, IC=ic, P=p, IW=iw, LS=ls, PT=pt, PH=ph, PW=pw,
             KH=kh, KW=kw, CHUNK=chunk, num_warps=2)
+    if dx_dtype is not out_dtype:
+        return _fast_cast(dx, out_dtype)
     return dx
 
 
@@ -1079,7 +1096,10 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
         and ic == 4
         and dh == 1
         and dw == 1
-        and out_dtype is torch.float32
+        and (out_dtype is torch.float32
+             or (out_dtype in (torch.float16, torch.bfloat16)
+                 and os.environ.get(
+                     "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4_16", "1") != "0"))
         and 256 <= p <= 4096
         and p == triton.next_power_of_2(p)
         and iw >= 8
