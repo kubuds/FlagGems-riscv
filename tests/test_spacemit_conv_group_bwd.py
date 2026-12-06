@@ -53,6 +53,7 @@ KNOB_WBATCH = "FLAGGEMS_SPACEMIT_CONV_WGRAD_BATCH"
 KNOB_DENSEG = "FLAGGEMS_SPACEMIT_CONV_DENSEG"
 KNOB_DXD = "FLAGGEMS_SPACEMIT_CONV_DX_DIRECT"
 KNOB_DXF = "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4"
+KNOB_WFLAT = "FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT"
 
 
 def _taps(oh, ow, h, w, k, s, p, d):
@@ -348,3 +349,61 @@ def test_group_edit_does_not_claim_depthwise(monkeypatch):
         y = F.conv2d(x, wt, None, padding=1, groups=8)
         torch.autograd.grad(y, (x, wt), torch.ones_like(y))
     assert calls
+
+
+@pytest.mark.parametrize("geom", [GEOM[0], GEOM[1], GEOM[6]])
+def test_group_dw_flat_taps_matches_f64_and_fold(geom):
+    """wave192: flat 1-D tap dW agrees with the unfold+bmm path and f64."""
+    shape, k, s, p, d, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, xa, wa = _build(shape, k, torch.float32, g, wc, ocg)
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, dilation=d,
+                         groups=g)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    os.environ[KNOB_WFLAT] = "0"
+    try:
+        gw_old = gw_of()
+    finally:
+        del os.environ[KNOB_WFLAT]
+    gw_new = gw_of()
+    n, c, h, w = shape
+    oh = h + 2 * p - k + 1
+    _, dwr = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, oh)), s, p, d)
+    assert _rel(gw_new.float().numpy(), dwr) < 2e-5
+    assert _rel(gw_new.float().numpy(), gw_old.float().numpy()) < 2e-5
+
+
+def test_group_dw_flat_knob_off_is_bitwise_out_of_gate():
+    """k5 / pad 0 / stride 2 stay on the unfold path, bitwise either way."""
+    cells = [
+        ((2, 8, 8, 8), 5, 1, 2, 1, 2, 2),
+        ((2, 8, 8, 8), 3, 1, 0, 1, 2, 2),
+        ((2, 8, 9, 7), 3, 2, 1, 1, 4, 2),
+    ]
+    for shape, k, s, p, d, g, ocg in cells:
+        wc = shape[1] // g
+        x, wt, _, _ = _build(shape, k, torch.float32, g, wc, ocg)
+
+        def gw_of():
+            xx = x.clone().requires_grad_(True)
+            ww = wt.clone().requires_grad_(True)
+            with flag_gems.use_gems():
+                y = F.conv2d(xx, ww, None, stride=s, padding=p,
+                             dilation=d, groups=g)
+                _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+            return gw
+
+        os.environ[KNOB_WFLAT] = "0"
+        try:
+            a = gw_of()
+        finally:
+            del os.environ[KNOB_WFLAT]
+        b = gw_of()
+        assert torch.equal(a, b), (shape, k, s, p)

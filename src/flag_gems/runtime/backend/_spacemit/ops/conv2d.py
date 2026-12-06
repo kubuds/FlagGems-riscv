@@ -193,6 +193,132 @@ def dw_weight_grad(x, out_grad, kh, kw, stride, padding, dilation, groups):
     return part.sum(dim=0)
 
 
+# dW of a grouped 3x3 same-size conv read straight from padded planes (wave192).
+#
+# The unfold + bmm path writes the whole patch matrix (18.9 MB at
+# (8,64,32,32) g16 oc64) and runs one bmm whose B operand is a transposed
+# view: 11.8 ms for 21 MB (1.7 GB/s), 4.7 ms of unfold on top.  This kernel
+# never materialises the patch matrix.  x and dy are each copied once into a
+# plane padded by whole rows (PH rows above and below, PW columns on each
+# side), so every tap is one constant flat offset:
+#
+#     dW[oc, ci, ky, kx] = sum_{n, q} DY[n, oc, q] * XP[n, ci, q + off(ky,kx)]
+#
+# with off(ky,kx) = (KH-1-PH+ky)*W2 + (kx-PW).  One program per
+# (group, output channel, input channel) holds KK named 1-D accumulators; the
+# sum over the sample axis is a tl.static_range inside the same program, so
+# the whole dW is 16*4*4*9 = 2304 tl.sum calls.  Sample folding is what makes
+# this shape work: p8 measured the per-(sample, group, channel) grid at
+# 18432 sums (8.5 ms of epilogue, tl.sum lowers to a scalar loop here), a
+# nested runtime sample loop trips spine-opt ("scf.for ... cannot avoid RaW
+# conflict") and a flat i0 // LQ loop loses the induction variable's
+# divisibility (66 ms).
+#
+# Measured, same process, min of 6, versus the live path:
+#   (8,64,32,32) g16 oc64 k3p1  17.5 -> 12.7 ms (1.38x)
+#   (4,64,64,64) g16 oc64 k3p1  42.2 -> 20.6 ms (2.05x)
+#   (2,64,32,32) g16 oc64 k3p1   6.4 ->  4.1 ms (1.55x)
+# The 9x tap re-read stays in L1 (a 32x32 plane is 4 KB); DRAM traffic is the
+# two padded planes, 5 MB.  FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT=0 restores the
+# unfold + bmm path.
+@triton.jit
+def _dw_plane_copy_kernel(SRC, DST, IH: tl.constexpr, IW: tl.constexpr,
+                          W2: tl.constexpr, COLP: tl.constexpr,
+                          ROFF: tl.constexpr, DROW: tl.constexpr,
+                          BLOCK: tl.constexpr):
+    p = tl.program_id(0)
+    i = tl.arange(0, BLOCK)
+    m = i < IH * IW
+    v = tl.load(SRC + p * (IH * IW) + i, mask=m, other=0.0)
+    r = i // IW
+    c = i - r * IW
+    tl.store(DST + p * DROW + (r + ROFF) * W2 + c + COLP, v, mask=m)
+
+
+@libentry()
+@triton.jit
+def _dw_flat3_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
+                     IC: tl.constexpr, W2: tl.constexpr, CHUNK: tl.constexpr,
+                     LQ: tl.constexpr, TB: tl.constexpr, LQX: tl.constexpr,
+                     N: tl.constexpr):
+    g = tl.program_id(0)
+    j = tl.program_id(1)
+    oc = j // IC
+    ci = j - oc * IC
+    idx = tl.arange(0, CHUNK)
+    a0 = tl.zeros((CHUNK,), tl.float32)
+    a1 = tl.zeros((CHUNK,), tl.float32)
+    a2 = tl.zeros((CHUNK,), tl.float32)
+    a3 = tl.zeros((CHUNK,), tl.float32)
+    a4 = tl.zeros((CHUNK,), tl.float32)
+    a5 = tl.zeros((CHUNK,), tl.float32)
+    a6 = tl.zeros((CHUNK,), tl.float32)
+    a7 = tl.zeros((CHUNK,), tl.float32)
+    a8 = tl.zeros((CHUNK,), tl.float32)
+    for s in tl.static_range(N):
+        db = DYP + (s * G + g) * OG * LQX + oc * LQX
+        xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
+        for c0 in range(0, LQ, CHUNK):
+            dv = tl.load(db + c0 + idx)
+            a0 += tl.load(xb + c0 + idx - 1) * dv
+            a1 += tl.load(xb + c0 + idx) * dv
+            a2 += tl.load(xb + c0 + idx + 1) * dv
+            a3 += tl.load(xb + c0 + idx + W2 - 1) * dv
+            a4 += tl.load(xb + c0 + idx + W2) * dv
+            a5 += tl.load(xb + c0 + idx + W2 + 1) * dv
+            a6 += tl.load(xb + c0 + idx + 2 * W2 - 1) * dv
+            a7 += tl.load(xb + c0 + idx + 2 * W2) * dv
+            a8 += tl.load(xb + c0 + idx + 2 * W2 + 1) * dv
+    ob = OUT + ((g * OG + oc) * IC + ci) * 9
+    tl.store(ob + 0, tl.sum(a0, 0))
+    tl.store(ob + 1, tl.sum(a1, 0))
+    tl.store(ob + 2, tl.sum(a2, 0))
+    tl.store(ob + 3, tl.sum(a3, 0))
+    tl.store(ob + 4, tl.sum(a4, 0))
+    tl.store(ob + 5, tl.sum(a5, 0))
+    tl.store(ob + 6, tl.sum(a6, 0))
+    tl.store(ob + 7, tl.sum(a7, 0))
+    tl.store(ob + 8, tl.sum(a8, 0))
+
+
+def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
+                 chunk=256):
+    """dW of a 3x3 stride-1 pad-1 grouped conv from padded planes (wave192).
+
+    ``x`` is the f32 conv input, ``out_grad`` the f32 upstream gradient.  Both
+    are copied into planes of width W2 = IW + 2*PW and height IH + 2*PH, the
+    whole plane zeroed first so the taps need no mask.
+    """
+    og = out_grad.shape[1] // groups
+    xc = x if x.is_contiguous() else x.contiguous()
+    dy = out_grad if out_grad.is_contiguous() else out_grad.contiguous()
+    w2 = iw + 2 * pw
+    lq = triton.cdiv((ih + 2 * ph) * w2, chunk) * chunk
+    lqx = lq + kh * w2 + 64
+    gn = in_n * groups
+    xp = torch.empty((gn * ic, lqx), dtype=torch.float32, device=x.device)
+    dyp = torch.empty((gn * og, lqx), dtype=torch.float32, device=dy.device)
+    blk = triton.next_power_of_2(ih * iw)
+    with torch_device_fn.device(x.device):
+        _fill_scalar_kernel[(triton.cdiv(xp.numel(), 8192),)](
+            xp, xp.numel(), 0.0, BLOCK=8192)
+        _fill_scalar_kernel[(triton.cdiv(dyp.numel(), 8192),)](
+            dyp, dyp.numel(), 0.0, BLOCK=8192)
+        _dw_plane_copy_kernel[(gn * ic,)](
+            xc, xp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=kh - 1 + ph,
+            DROW=lqx, BLOCK=blk)
+        _dw_plane_copy_kernel[(gn * og,)](
+            dy, dyp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=ph, DROW=lqx,
+            BLOCK=blk)
+    out = torch.empty((groups * og, ic * 9), dtype=torch.float32,
+                      device=x.device)
+    with torch_device_fn.device(x.device):
+        _dw_flat3_kernel[(groups, og * ic)](
+            dyp, xp, out, G=groups, OG=og, IC=ic, W2=w2, CHUNK=chunk, LQ=lq,
+            TB=(kh - 1 - ph) * w2, LQX=lqx, N=in_n, num_warps=4)
+    return out.reshape(groups * og, ic, 3, 3)
+
+
 # dX of a grouped conv straight from dY, with no patch matrix and no fold
 # (wave188).
 #

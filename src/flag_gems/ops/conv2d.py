@@ -425,6 +425,35 @@ def _conv2d_weight_grad_unfold(
             )
             return dw.to(dtype).reshape(groups * out_c, weight_c, kh, kw)
     wrow = weight_c * kh * kw
+    # wave192: 3x3 stride-1 pad-1 grouped dW straight from padded planes (no
+    # patch matrix).  17.5 -> 12.7 ms at (8,64,32,32) g16 oc64, 42.2 -> 20.6 at
+    # (4,64,64,64), 6.4 -> 4.1 at (2,64,32,32); the kernel is
+    # dw_flat_taps in the spacemit backend.
+    # FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT=0 restores the unfold + bmm path.
+    if (
+        out_c > 1
+        and groups > 1
+        and kh == 3
+        and kw == 3
+        and stride == (1, 1)
+        and padding == (1, 1)
+        and dilation == (1, 1)
+        and dtype is torch.float32
+        and n * input.shape[1] * wrow * length * 4 <= (256 << 20)
+        and os.environ.get("FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT", "1") != "0"
+    ):
+        try:
+            from flag_gems.runtime.backend._spacemit.ops.conv2d import (
+                dw_flat_taps,
+            )
+        except ImportError:
+            dw_flat_taps = None
+        if dw_flat_taps is not None:
+            xd = input if input.is_contiguous() else input.contiguous()
+            return dw_flat_taps(
+                xd, out_grad, n, weight_c, input.shape[2], input.shape[3],
+                kh, kw, padding[0], padding[1], groups,
+            ).reshape(groups * out_c, weight_c, kh, kw)
     if (
         out_c > 1
         and groups > 1
