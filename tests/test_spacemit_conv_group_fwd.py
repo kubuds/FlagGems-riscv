@@ -120,8 +120,16 @@ def test_gate_boundaries():
     assert _gate(8, 32, 8, 32, 32, 2)              # CG 16 / OG 4
     assert not _gate(2, 32, 6, 32, 32, 2)          # CG 16 / OG 3
     # kernel size and stride classes the kernel does not serve
-    assert not _gate(8, 64, 64, 32, 32, 16, k=5)
+    assert not _gate(8, 64, 64, 32, 32, 16, k=5)   # k5 needs pad 2, not 1
     assert not _gate(8, 64, 64, 32, 32, 16, s=2)
+    # wave197: 5x5 / 7x7 same-size groups (measured 4-110x on the flat tap
+    # kernel), OG 2..8 only
+    assert _gate(8, 64, 64, 32, 32, 16, k=5, p=2)
+    assert _gate(2, 96, 96, 64, 64, 12, k=5, p=2)
+    assert _gate(2, 64, 64, 64, 64, 16, k=7, p=3)
+    assert not _gate(8, 64, 256, 32, 32, 16, k=5, p=2)   # OG 16 out of band
+    assert not _gate(8, 64, 64, 32, 32, 16, k=5, p=1)    # pad must be (k-1)/2
+    assert not _gate(8, 64, 64, 32, 32, 16, k=4, p=1)    # even kernels never
 
 
 @pytest.mark.parametrize("shape,oc,groups,p,bias", [
@@ -301,6 +309,35 @@ def test_flatn_forward_matches_oracle(shape, cg, oc, groups, bias):
     ry = _oracle(x, wt, b, 1)
     assert _rel(outs["1"], ry) <= 1e-5
     # the tap order is the wave189 kernel's, so the two arms are bit-identical
+    assert torch.equal(outs["1"], outs["0"])
+
+
+@pytest.mark.parametrize("k,p,shape,cg,oc,groups", [
+    (5, 2, (2, 24, 32, 32), 4, 24, 6),
+    (5, 2, (1, 16, 32, 32), 4, 16, 4),
+    (7, 3, (2, 16, 24, 24), 4, 16, 4),
+])
+def test_flatn_5x5_7x7_matches_oracle(k, p, shape, cg, oc, groups):
+    """wave197: same-size 5x5 / 7x7 groups ride the same flat tap kernel."""
+    gen = torch.Generator().manual_seed(17)
+    x = torch.randn(shape, generator=gen)
+    wt = torch.randn((oc, cg, k, k), generator=gen) * 0.1
+    old = os.environ.get(KNOB_GFN)
+    outs = {}
+    try:
+        with flag_gems.use_gems():
+            for arm in ("0", "1"):
+                os.environ[KNOB_GFN] = arm
+                outs[arm] = F.conv2d(x, wt, None, stride=1, padding=p,
+                                     groups=groups)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB_GFN, None)
+        else:
+            os.environ[KNOB_GFN] = old
+    ry = _oracle(x, wt, None, p)
+    assert _rel(outs["1"], ry) <= 1e-5
+    # the wave189 fallback counts the taps in the same order
     assert torch.equal(outs["1"], outs["0"])
 
 

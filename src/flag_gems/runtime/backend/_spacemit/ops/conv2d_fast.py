@@ -3357,6 +3357,16 @@ def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
     -> 2.2-13.6 ms; 32x32 the same widths 41-43 -> 1.2-6.7 ms.  CG 16 at OG 4
     wins 3.1-3.6x (32x32 12.1 -> 3.9, 64x64 39.3 -> 10.8) but at OG 2 only
     0.99-1.66x, so it is held to OG 4 and >= 1024 px.
+
+    wave197 opened the same-size 5x5 and 7x7 groups the 3x3-only check was
+    rejecting: they ran the dense block-diagonal rewrite at 4-110x the cost,
+    measured through the public entry, ms (public -> tap): k5 (2,32,64,64) g8
+    CG 4 / OG 2 381 -> 3.2, k5 (2,32,32,32) g8 CG 2 / OG 2 95 -> 0.8,
+    (2,64,64,64) g8 CG 4 / OG 6 358 -> 6.1, k5 (4,64,64,64) g16 86 -> 16.3,
+    k7 (2,64,64,64) g8 CG 4 / OG 2 618 -> 5.6, k7 (2,32,32,32) 163 -> 2.6,
+    k7 (2,64,64,64) g16 CG 4 / OG 4 71.9 -> 17.5.  Only OG 2..8 is opened
+    (the flat kernel names at most eight accumulators) and only at
+    pad = (k-1)/2, which is what makes the output plane the input plane.
     """
     if groups <= 1 or groups >= c or groups >= oc:
         return False
@@ -3365,9 +3375,17 @@ def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
     cg, og = c // groups, oc // groups
     if cg not in (2, 3, 4, 6, 8, 16) or not (2 <= og <= 16):
         return False
-    if kh != 3 or kw != 3 or sh != 1 or sw != 1 or dh != 1 or dw != 1:
+    if kh != kw or kh not in (3, 5, 7) or sh != 1 or sw != 1 or dh != 1 or dw != 1:
         return False
-    if ph != pw or ph > 1:
+    if ph != pw:
+        return False
+    # wave197: 5x5 / 7x7 same-size groups measure 4-110x on the flat tap
+    # kernel, but only for OG 2..8 (that kernel names at most eight
+    # accumulators); wider groups keep the 3x3-only envelope.
+    if kh == 3:
+        if ph > 1:
+            return False
+    elif ph != (kh - 1) // 2 or og > 8:
         return False
     if oh * ow < 256:
         return False

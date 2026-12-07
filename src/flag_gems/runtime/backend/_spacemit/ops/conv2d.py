@@ -1544,7 +1544,11 @@ def _fwd_flatn_kernel(
 
 
 def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
-    """wave197: 3x3 group tap as flat 1-D taps, OG 2..8, any plane size."""
+    """wave197: same-size group tap as flat 1-D taps, OG 2..8, any plane.
+
+    k = 3, 5, 7 at pad = (k-1)/2 - the caller's gate guarantees oh == ih and
+    ow == iw, which is what lets one flat index cover the whole output plane.
+    """
     n, c, ih, iw = input.shape
     oc = weight.shape[0]
     cg = c // groups
@@ -1701,8 +1705,8 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     the 34-wide rows, while the fill+copy pair measures 0.9 ms there and
     5.1 ms at 56x56.
 
-    Gate (caller checks it): 3x3 stride 1, dilation 1, CG in {2,4,8},
-    2 <= OG <= 16, f32.
+    Gate (caller checks it): stride 1, dilation 1, k = 3 at pad <= 1 or
+    k = 5/7 at pad = (k-1)/2, CG in {2,3,4,6,8,16}, 2 <= OG <= 16, f32.
     """
     n, c, ih, iw = input.shape
     oc = weight.shape[0]
@@ -1728,16 +1732,18 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     ):
         return fwd_group_flat4(input, weight, bias, pad_h, pad_w, oh, ow,
                                groups)
-    # wave197: flat taps for OG 2..8 on any plane size; everything the wave190
-    # branch does not take still has 3x3 / pad 1 / f32 as its envelope.
+    # wave197: flat taps for OG 2..8 on any plane size, k = 3/5/7 at
+    # pad = (k-1)/2 (same-size); everything this branch does not take still
+    # has 3x3 / pad <= 1 / f32 as its envelope.
+    khw = weight.shape[2]
+    kww = weight.shape[3]
     if (
         2 <= og <= 8
-        and weight.shape[2] == 3
-        and weight.shape[3] == 3
+        and khw == kww
+        and khw in (3, 5, 7)
         and ih >= 8
         and iw >= 8
-        and pad_h == 1
-        and pad_w == 1
+        and pad_h == pad_w == (khw - 1) // 2
         and input.dtype == torch.float32
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN", "1") != "0"
     ):
