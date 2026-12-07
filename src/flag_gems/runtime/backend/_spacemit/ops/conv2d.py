@@ -990,56 +990,79 @@ def _dw_direct_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
         tl.store(o3 + 8, tl.sum(a3_8, 0))
 
 
-# wave199: 5x5 dW read straight from the tensors - _dw_flat5_kernel's 25-tap
-# core with the wave198 trick.  The plane path pays a whole-plane fill plus a
-# (RB,BW) tile copy for x and dY and then walks (IH+4)*W2 lanes; here both
-# planes are one flat memcpy into a guarded buffer and the loop covers IH*IW.
-#
-# Every tap carries a 0/1 value mask built from five column masks (a kx tap
-# that crosses a row boundary would read the neighbouring row) and five row
-# masks (a ky tap that falls off the top/bottom would read the neighbouring
-# plane).  The mask multiplies the x load - never tl.where, a select blocks the
-# fma fusion - so the pointer stays `i + constant` and the load vectorises.
-# The centre row/column needs no mask.
+# wave200: OT output channels share the 25 x taps - one x load feeds OT
+# accumulators, so the load traffic per output channel drops by OT.  OT=1
+# reproduces wave199 bit for bit; OT=2 measures 1.09-1.31x on the core (28x28
+# 1.09, 32x32 1.20-1.25, 56x56 1.31, 64x64 1.29, og 2 at 64x64 1.31) at
+# chunk 64 on an f32 plane, ties at 128 lanes (0.99) and loses on 16-bit
+# (0.92-0.93, chunk 128) - the caller only asks for OT=2 on f32.  The masks,
+# guards and tail handling are unchanged from wave199.
 @libentry()
 @triton.jit
 def _dw_direct5_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
-                       IC: tl.constexpr, P: tl.constexpr, IW: tl.constexpr,
-                       CHUNK: tl.constexpr, N: tl.constexpr,
-                       POW2W: tl.constexpr, TAIL: tl.constexpr):
-    """wave199: one 5x5 group, taps straight from the flat copies."""
+                       IC: tl.constexpr, OT: tl.constexpr, P: tl.constexpr,
+                       IW: tl.constexpr, CHUNK: tl.constexpr,
+                       N: tl.constexpr, POW2W: tl.constexpr,
+                       TAIL: tl.constexpr):
+    """wave199/200: one 5x5 group, OT output channels, taps from memory."""
     g = tl.program_id(0)
     j = tl.program_id(1)
-    oc = j // IC
-    ci = j - oc * IC
+    ob = j // IC
+    ci = j - ob * IC
     base = tl.arange(0, CHUNK)
-    a0 = tl.zeros((CHUNK,), tl.float32)
-    a1 = tl.zeros((CHUNK,), tl.float32)
-    a2 = tl.zeros((CHUNK,), tl.float32)
-    a3 = tl.zeros((CHUNK,), tl.float32)
-    a4 = tl.zeros((CHUNK,), tl.float32)
-    a5 = tl.zeros((CHUNK,), tl.float32)
-    a6 = tl.zeros((CHUNK,), tl.float32)
-    a7 = tl.zeros((CHUNK,), tl.float32)
-    a8 = tl.zeros((CHUNK,), tl.float32)
-    a9 = tl.zeros((CHUNK,), tl.float32)
-    a10 = tl.zeros((CHUNK,), tl.float32)
-    a11 = tl.zeros((CHUNK,), tl.float32)
-    a12 = tl.zeros((CHUNK,), tl.float32)
-    a13 = tl.zeros((CHUNK,), tl.float32)
-    a14 = tl.zeros((CHUNK,), tl.float32)
-    a15 = tl.zeros((CHUNK,), tl.float32)
-    a16 = tl.zeros((CHUNK,), tl.float32)
-    a17 = tl.zeros((CHUNK,), tl.float32)
-    a18 = tl.zeros((CHUNK,), tl.float32)
-    a19 = tl.zeros((CHUNK,), tl.float32)
-    a20 = tl.zeros((CHUNK,), tl.float32)
-    a21 = tl.zeros((CHUNK,), tl.float32)
-    a22 = tl.zeros((CHUNK,), tl.float32)
-    a23 = tl.zeros((CHUNK,), tl.float32)
-    a24 = tl.zeros((CHUNK,), tl.float32)
+    a0_0 = tl.zeros((CHUNK,), tl.float32)
+    a1_0 = tl.zeros((CHUNK,), tl.float32)
+    a2_0 = tl.zeros((CHUNK,), tl.float32)
+    a3_0 = tl.zeros((CHUNK,), tl.float32)
+    a4_0 = tl.zeros((CHUNK,), tl.float32)
+    a5_0 = tl.zeros((CHUNK,), tl.float32)
+    a6_0 = tl.zeros((CHUNK,), tl.float32)
+    a7_0 = tl.zeros((CHUNK,), tl.float32)
+    a8_0 = tl.zeros((CHUNK,), tl.float32)
+    a9_0 = tl.zeros((CHUNK,), tl.float32)
+    a10_0 = tl.zeros((CHUNK,), tl.float32)
+    a11_0 = tl.zeros((CHUNK,), tl.float32)
+    a12_0 = tl.zeros((CHUNK,), tl.float32)
+    a13_0 = tl.zeros((CHUNK,), tl.float32)
+    a14_0 = tl.zeros((CHUNK,), tl.float32)
+    a15_0 = tl.zeros((CHUNK,), tl.float32)
+    a16_0 = tl.zeros((CHUNK,), tl.float32)
+    a17_0 = tl.zeros((CHUNK,), tl.float32)
+    a18_0 = tl.zeros((CHUNK,), tl.float32)
+    a19_0 = tl.zeros((CHUNK,), tl.float32)
+    a20_0 = tl.zeros((CHUNK,), tl.float32)
+    a21_0 = tl.zeros((CHUNK,), tl.float32)
+    a22_0 = tl.zeros((CHUNK,), tl.float32)
+    a23_0 = tl.zeros((CHUNK,), tl.float32)
+    a24_0 = tl.zeros((CHUNK,), tl.float32)
+    if OT > 1:
+        a0_1 = tl.zeros((CHUNK,), tl.float32)
+        a1_1 = tl.zeros((CHUNK,), tl.float32)
+        a2_1 = tl.zeros((CHUNK,), tl.float32)
+        a3_1 = tl.zeros((CHUNK,), tl.float32)
+        a4_1 = tl.zeros((CHUNK,), tl.float32)
+        a5_1 = tl.zeros((CHUNK,), tl.float32)
+        a6_1 = tl.zeros((CHUNK,), tl.float32)
+        a7_1 = tl.zeros((CHUNK,), tl.float32)
+        a8_1 = tl.zeros((CHUNK,), tl.float32)
+        a9_1 = tl.zeros((CHUNK,), tl.float32)
+        a10_1 = tl.zeros((CHUNK,), tl.float32)
+        a11_1 = tl.zeros((CHUNK,), tl.float32)
+        a12_1 = tl.zeros((CHUNK,), tl.float32)
+        a13_1 = tl.zeros((CHUNK,), tl.float32)
+        a14_1 = tl.zeros((CHUNK,), tl.float32)
+        a15_1 = tl.zeros((CHUNK,), tl.float32)
+        a16_1 = tl.zeros((CHUNK,), tl.float32)
+        a17_1 = tl.zeros((CHUNK,), tl.float32)
+        a18_1 = tl.zeros((CHUNK,), tl.float32)
+        a19_1 = tl.zeros((CHUNK,), tl.float32)
+        a20_1 = tl.zeros((CHUNK,), tl.float32)
+        a21_1 = tl.zeros((CHUNK,), tl.float32)
+        a22_1 = tl.zeros((CHUNK,), tl.float32)
+        a23_1 = tl.zeros((CHUNK,), tl.float32)
+        a24_1 = tl.zeros((CHUNK,), tl.float32)
     for s in tl.static_range(N):
-        db = DYP + (s * G + g) * OG * P + oc * P
+        db = DYP + (s * G + g) * OG * P + ob * OT * P
         xb = XP + (s * G + g) * IC * P + ci * P
         for c0 in range(0, P, CHUNK):
             i = c0 + base
@@ -1055,86 +1078,167 @@ def _dw_direct5_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
             r1 = (i >= IW).to(tl.float32)
             r3 = (i < P - IW).to(tl.float32)
             r4 = (i < P - 2 * IW).to(tl.float32)
-            d = _ld32(db + i)
+            d0 = _ld32(db + i)
+            if OT > 1:
+                d1 = _ld32(db + P + i)
             if TAIL:
                 mt = (i < P).to(tl.float32)
-                d = d * mt
+                d0 = d0 * mt
+                if OT > 1:
+                    d1 = d1 * mt
             x0 = _ld32(xb + i - 2 * IW - 2) * (r0 * m0)
-            a0 += x0 * d
+            a0_0 += x0 * d0
+            if OT > 1:
+                a0_1 += x0 * d1
             x1 = _ld32(xb + i - 2 * IW - 1) * (r0 * m1)
-            a1 += x1 * d
+            a1_0 += x1 * d0
+            if OT > 1:
+                a1_1 += x1 * d1
             x2 = _ld32(xb + i - 2 * IW) * r0
-            a2 += x2 * d
+            a2_0 += x2 * d0
+            if OT > 1:
+                a2_1 += x2 * d1
             x3 = _ld32(xb + i - 2 * IW + 1) * (r0 * m3)
-            a3 += x3 * d
+            a3_0 += x3 * d0
+            if OT > 1:
+                a3_1 += x3 * d1
             x4 = _ld32(xb + i - 2 * IW + 2) * (r0 * m4)
-            a4 += x4 * d
-            x5 = _ld32(xb + i - IW - 2) * (r1 * m0)
-            a5 += x5 * d
-            x6 = _ld32(xb + i - IW - 1) * (r1 * m1)
-            a6 += x6 * d
-            x7 = _ld32(xb + i - IW) * r1
-            a7 += x7 * d
-            x8 = _ld32(xb + i - IW + 1) * (r1 * m3)
-            a8 += x8 * d
-            x9 = _ld32(xb + i - IW + 2) * (r1 * m4)
-            a9 += x9 * d
+            a4_0 += x4 * d0
+            if OT > 1:
+                a4_1 += x4 * d1
+            x5 = _ld32(xb + i - 1 * IW - 2) * (r1 * m0)
+            a5_0 += x5 * d0
+            if OT > 1:
+                a5_1 += x5 * d1
+            x6 = _ld32(xb + i - 1 * IW - 1) * (r1 * m1)
+            a6_0 += x6 * d0
+            if OT > 1:
+                a6_1 += x6 * d1
+            x7 = _ld32(xb + i - 1 * IW) * r1
+            a7_0 += x7 * d0
+            if OT > 1:
+                a7_1 += x7 * d1
+            x8 = _ld32(xb + i - 1 * IW + 1) * (r1 * m3)
+            a8_0 += x8 * d0
+            if OT > 1:
+                a8_1 += x8 * d1
+            x9 = _ld32(xb + i - 1 * IW + 2) * (r1 * m4)
+            a9_0 += x9 * d0
+            if OT > 1:
+                a9_1 += x9 * d1
             x10 = _ld32(xb + i - 2) * m0
-            a10 += x10 * d
+            a10_0 += x10 * d0
+            if OT > 1:
+                a10_1 += x10 * d1
             x11 = _ld32(xb + i - 1) * m1
-            a11 += x11 * d
+            a11_0 += x11 * d0
+            if OT > 1:
+                a11_1 += x11 * d1
             x12 = _ld32(xb + i)
-            a12 += x12 * d
+            a12_0 += x12 * d0
+            if OT > 1:
+                a12_1 += x12 * d1
             x13 = _ld32(xb + i + 1) * m3
-            a13 += x13 * d
+            a13_0 += x13 * d0
+            if OT > 1:
+                a13_1 += x13 * d1
             x14 = _ld32(xb + i + 2) * m4
-            a14 += x14 * d
-            x15 = _ld32(xb + i + IW - 2) * (r3 * m0)
-            a15 += x15 * d
-            x16 = _ld32(xb + i + IW - 1) * (r3 * m1)
-            a16 += x16 * d
-            x17 = _ld32(xb + i + IW) * r3
-            a17 += x17 * d
-            x18 = _ld32(xb + i + IW + 1) * (r3 * m3)
-            a18 += x18 * d
-            x19 = _ld32(xb + i + IW + 2) * (r3 * m4)
-            a19 += x19 * d
+            a14_0 += x14 * d0
+            if OT > 1:
+                a14_1 += x14 * d1
+            x15 = _ld32(xb + i + 1 * IW - 2) * (r3 * m0)
+            a15_0 += x15 * d0
+            if OT > 1:
+                a15_1 += x15 * d1
+            x16 = _ld32(xb + i + 1 * IW - 1) * (r3 * m1)
+            a16_0 += x16 * d0
+            if OT > 1:
+                a16_1 += x16 * d1
+            x17 = _ld32(xb + i + 1 * IW) * r3
+            a17_0 += x17 * d0
+            if OT > 1:
+                a17_1 += x17 * d1
+            x18 = _ld32(xb + i + 1 * IW + 1) * (r3 * m3)
+            a18_0 += x18 * d0
+            if OT > 1:
+                a18_1 += x18 * d1
+            x19 = _ld32(xb + i + 1 * IW + 2) * (r3 * m4)
+            a19_0 += x19 * d0
+            if OT > 1:
+                a19_1 += x19 * d1
             x20 = _ld32(xb + i + 2 * IW - 2) * (r4 * m0)
-            a20 += x20 * d
+            a20_0 += x20 * d0
+            if OT > 1:
+                a20_1 += x20 * d1
             x21 = _ld32(xb + i + 2 * IW - 1) * (r4 * m1)
-            a21 += x21 * d
+            a21_0 += x21 * d0
+            if OT > 1:
+                a21_1 += x21 * d1
             x22 = _ld32(xb + i + 2 * IW) * r4
-            a22 += x22 * d
+            a22_0 += x22 * d0
+            if OT > 1:
+                a22_1 += x22 * d1
             x23 = _ld32(xb + i + 2 * IW + 1) * (r4 * m3)
-            a23 += x23 * d
+            a23_0 += x23 * d0
+            if OT > 1:
+                a23_1 += x23 * d1
             x24 = _ld32(xb + i + 2 * IW + 2) * (r4 * m4)
-            a24 += x24 * d
-    o0 = OUT + ((g * OG + oc) * IC + ci) * 25
-    tl.store(o0 + 0, tl.sum(a0, 0))
-    tl.store(o0 + 1, tl.sum(a1, 0))
-    tl.store(o0 + 2, tl.sum(a2, 0))
-    tl.store(o0 + 3, tl.sum(a3, 0))
-    tl.store(o0 + 4, tl.sum(a4, 0))
-    tl.store(o0 + 5, tl.sum(a5, 0))
-    tl.store(o0 + 6, tl.sum(a6, 0))
-    tl.store(o0 + 7, tl.sum(a7, 0))
-    tl.store(o0 + 8, tl.sum(a8, 0))
-    tl.store(o0 + 9, tl.sum(a9, 0))
-    tl.store(o0 + 10, tl.sum(a10, 0))
-    tl.store(o0 + 11, tl.sum(a11, 0))
-    tl.store(o0 + 12, tl.sum(a12, 0))
-    tl.store(o0 + 13, tl.sum(a13, 0))
-    tl.store(o0 + 14, tl.sum(a14, 0))
-    tl.store(o0 + 15, tl.sum(a15, 0))
-    tl.store(o0 + 16, tl.sum(a16, 0))
-    tl.store(o0 + 17, tl.sum(a17, 0))
-    tl.store(o0 + 18, tl.sum(a18, 0))
-    tl.store(o0 + 19, tl.sum(a19, 0))
-    tl.store(o0 + 20, tl.sum(a20, 0))
-    tl.store(o0 + 21, tl.sum(a21, 0))
-    tl.store(o0 + 22, tl.sum(a22, 0))
-    tl.store(o0 + 23, tl.sum(a23, 0))
-    tl.store(o0 + 24, tl.sum(a24, 0))
+            a24_0 += x24 * d0
+            if OT > 1:
+                a24_1 += x24 * d1
+    o0 = OUT + ((g * OG + ob * OT) * IC + ci) * 25
+    tl.store(o0 + 0, tl.sum(a0_0, 0))
+    tl.store(o0 + 1, tl.sum(a1_0, 0))
+    tl.store(o0 + 2, tl.sum(a2_0, 0))
+    tl.store(o0 + 3, tl.sum(a3_0, 0))
+    tl.store(o0 + 4, tl.sum(a4_0, 0))
+    tl.store(o0 + 5, tl.sum(a5_0, 0))
+    tl.store(o0 + 6, tl.sum(a6_0, 0))
+    tl.store(o0 + 7, tl.sum(a7_0, 0))
+    tl.store(o0 + 8, tl.sum(a8_0, 0))
+    tl.store(o0 + 9, tl.sum(a9_0, 0))
+    tl.store(o0 + 10, tl.sum(a10_0, 0))
+    tl.store(o0 + 11, tl.sum(a11_0, 0))
+    tl.store(o0 + 12, tl.sum(a12_0, 0))
+    tl.store(o0 + 13, tl.sum(a13_0, 0))
+    tl.store(o0 + 14, tl.sum(a14_0, 0))
+    tl.store(o0 + 15, tl.sum(a15_0, 0))
+    tl.store(o0 + 16, tl.sum(a16_0, 0))
+    tl.store(o0 + 17, tl.sum(a17_0, 0))
+    tl.store(o0 + 18, tl.sum(a18_0, 0))
+    tl.store(o0 + 19, tl.sum(a19_0, 0))
+    tl.store(o0 + 20, tl.sum(a20_0, 0))
+    tl.store(o0 + 21, tl.sum(a21_0, 0))
+    tl.store(o0 + 22, tl.sum(a22_0, 0))
+    tl.store(o0 + 23, tl.sum(a23_0, 0))
+    tl.store(o0 + 24, tl.sum(a24_0, 0))
+    if OT > 1:
+        o1 = o0 + IC * 25
+        tl.store(o1 + 0, tl.sum(a0_1, 0))
+        tl.store(o1 + 1, tl.sum(a1_1, 0))
+        tl.store(o1 + 2, tl.sum(a2_1, 0))
+        tl.store(o1 + 3, tl.sum(a3_1, 0))
+        tl.store(o1 + 4, tl.sum(a4_1, 0))
+        tl.store(o1 + 5, tl.sum(a5_1, 0))
+        tl.store(o1 + 6, tl.sum(a6_1, 0))
+        tl.store(o1 + 7, tl.sum(a7_1, 0))
+        tl.store(o1 + 8, tl.sum(a8_1, 0))
+        tl.store(o1 + 9, tl.sum(a9_1, 0))
+        tl.store(o1 + 10, tl.sum(a10_1, 0))
+        tl.store(o1 + 11, tl.sum(a11_1, 0))
+        tl.store(o1 + 12, tl.sum(a12_1, 0))
+        tl.store(o1 + 13, tl.sum(a13_1, 0))
+        tl.store(o1 + 14, tl.sum(a14_1, 0))
+        tl.store(o1 + 15, tl.sum(a15_1, 0))
+        tl.store(o1 + 16, tl.sum(a16_1, 0))
+        tl.store(o1 + 17, tl.sum(a17_1, 0))
+        tl.store(o1 + 18, tl.sum(a18_1, 0))
+        tl.store(o1 + 19, tl.sum(a19_1, 0))
+        tl.store(o1 + 20, tl.sum(a20_1, 0))
+        tl.store(o1 + 21, tl.sum(a21_1, 0))
+        tl.store(o1 + 22, tl.sum(a22_1, 0))
+        tl.store(o1 + 23, tl.sum(a23_1, 0))
+        tl.store(o1 + 24, tl.sum(a24_1, 0))
 
 
 def dw_direct5_applies(og, ih, iw, kh, kw, ph, pw, pdt):
@@ -1143,8 +1247,8 @@ def dw_direct5_applies(og, ih, iw, kh, kw, ph, pw, pdt):
     Plane >= 400 px: at 256 px the direct arm loses 5% (0.83 -> 0.87 ms) while
     20x20 is already 1.28x and 24x24 1.53x, so the floor sits between them.
     16-bit planes wait for 1024 px, the same conservative break-even the 3x3
-    direct route took in wave198.  Any og: the core is OT=1, like
-    _dw_flat5_kernel.
+    direct route took in wave198.  Any og: the core runs OT=2 on an f32 plane
+    when og is even (wave200) and OT=1 otherwise.
     """
     p = ih * iw
     return (kh == 5 and kw == 5 and ph == 2 and pw == 2 and p >= 400
@@ -1169,6 +1273,13 @@ def _dw_direct5_launch(xc, dy, pdt, in_n, groups, og, ic, ih, iw):
         "FLAGGEMS_SPACEMIT_CONV_DW5_CHUNK",
         "64" if pdt is torch.float32 else "128"))
     nw = int(os.environ.get("FLAGGEMS_SPACEMIT_CONV_DW5_WARPS", "1"))
+    # wave200: two output channels per program share the 25 x taps, the same
+    # OT trade wave198's 3x3 core made.  f32 only - at 16-bit the OT=2 core
+    # measured 0.92-0.93x (chunk 128, 50 accumulators pressure the register
+    # file), so a 16-bit plane keeps the OT=1 core.  An odd og keeps OT=1.
+    ot = 2 if (og % 2 == 0 and pdt is torch.float32
+               and os.environ.get("FLAGGEMS_SPACEMIT_CONV_DW5_OT", "1") != "0") \
+        else 1
     head = (2 * iw + 2 + 63) // 64 * 64
     tail = (chunk + 2 * iw + 2 + 63) // 64 * 64
     buf = _dw_workspace(head, npx, tail, npy, pdt, xc.device)
@@ -1181,8 +1292,8 @@ def _dw_direct5_launch(xc, dy, pdt, in_n, groups, og, ic, ih, iw):
     with torch_device_fn.device(xc.device):
         out = torch.empty((groups * og, ic * 25), dtype=torch.float32,
                           device=xc.device)
-        _dw_direct5_kernel[(groups, og * ic)](
-            buf[od:], buf[head:], out, G=groups, OG=og, IC=ic, P=p, IW=iw,
+        _dw_direct5_kernel[(groups, (og // ot) * ic)](
+            buf[od:], buf[head:], out, G=groups, OG=og, IC=ic, OT=ot, P=p, IW=iw,
             CHUNK=chunk, N=n, POW2W=(iw & (iw - 1)) == 0,
             TAIL=(p % chunk) != 0, num_warps=nw)
     return out
