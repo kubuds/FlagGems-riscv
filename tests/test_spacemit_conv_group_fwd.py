@@ -242,7 +242,12 @@ def test_flat4_forward_matches_oracle(shape, oc, groups):
 
 
 def test_flat4_declined_shapes_are_bitwise_unchanged():
-    """pad 0 (OH != IH) and 56x56 (not a power of two) stay on wave189."""
+    """The flat4 knob must not touch the shapes flat4 declines.
+
+    pad 0 (OH != IH) stays on wave189 either way; 56x56 is not a power of two
+    so wave190 declines it and wave197's masked flat route takes it - that
+    route is not behind the flat4 knob, so both arms are still identical.
+    """
     gen = torch.Generator().manual_seed(3)
     cases = [((8, 64, 32, 32), 0), ((8, 64, 56, 56), 1)]
     old = os.environ.get(KNOB_GF4)
@@ -262,3 +267,64 @@ def test_flat4_declined_shapes_are_bitwise_unchanged():
             os.environ.pop(KNOB_GF4, None)
         else:
             os.environ[KNOB_GF4] = old
+
+
+KNOB_GFN = "FLAGGEMS_SPACEMIT_CONV_GFN"
+
+
+@pytest.mark.parametrize("shape,cg,oc,groups,bias", [
+    ((8, 64, 28, 28), 4, 64, 16, False),
+    ((8, 128, 28, 28), 8, 128, 16, True),
+    ((4, 64, 56, 56), 4, 64, 16, False),
+    ((2, 32, 32, 32), 4, 16, 8, True),
+    ((2, 64, 64, 64), 8, 16, 8, False),
+])
+def test_flatn_forward_matches_oracle(shape, cg, oc, groups, bias):
+    """wave197: OG 2..8 on any plane size takes the masked flat tap route."""
+    gen = torch.Generator().manual_seed(13)
+    x = torch.randn(shape, generator=gen)
+    wt = torch.randn((oc, cg, 3, 3), generator=gen) * 0.1
+    b = (torch.randn(oc, generator=gen) * 0.1) if bias else None
+    old = os.environ.get(KNOB_GFN)
+    outs = {}
+    try:
+        with flag_gems.use_gems():
+            for arm in ("0", "1"):
+                os.environ[KNOB_GFN] = arm
+                outs[arm] = F.conv2d(x, wt, b, stride=1, padding=1,
+                                     groups=groups)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB_GFN, None)
+        else:
+            os.environ[KNOB_GFN] = old
+    ry = _oracle(x, wt, b, 1)
+    assert _rel(outs["1"], ry) <= 1e-5
+    # the tap order is the wave189 kernel's, so the two arms are bit-identical
+    assert torch.equal(outs["1"], outs["0"])
+
+
+def test_flatn_declines_keep_the_wave189_kernel():
+    """pad 0 and OG 9..16 stay on the wave189 kernel."""
+    gen = torch.Generator().manual_seed(5)
+    x = torch.randn((8, 96, 28, 28), generator=gen)
+    # (weight shape, padding, groups): pad 0 keeps OH != IH; groups 12 / CG 8
+    # gives OG 12, which the tap gate admits and the flat kernel does not.
+    cases = [((96, 4, 3, 3), 0, 16), ((144, 8, 3, 3), 1, 12)]
+    old = os.environ.get(KNOB_GFN)
+    try:
+        with flag_gems.use_gems():
+            for wshape, p, groups in cases:
+                wt = torch.randn(wshape, generator=gen) * 0.1
+                xx = x[:, :wshape[1] * groups]
+                outs = {}
+                for arm in ("0", "1"):
+                    os.environ[KNOB_GFN] = arm
+                    outs[arm] = F.conv2d(xx, wt, None, stride=1, padding=p,
+                                         groups=groups)
+                assert torch.equal(outs["0"], outs["1"]), (wshape, p)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB_GFN, None)
+        else:
+            os.environ[KNOB_GFN] = old

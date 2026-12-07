@@ -1407,6 +1407,203 @@ def _fwd_flat4_border_kernel(
     tl.store(yb + r * IW + IW - 1, acc1)
 
 
+# wave197: the wave190 forward kernel above is OG == 4 only and needs
+# power-of-two planes, which left every 28x28 / 56x56 / 112x112 cell and every
+# OG != 4 cell on the (OGP, RB, BW) broadcast kernel: 63.2 ms at
+# (8,128,28,28) g16 cg8 og8, 39.8 at (8,64,28,28) g8 cg16 og4 and 27.5 at
+# (4,64,56,56) g16 cg4 og4, against 12.9 for the same work on 64x64.  This is
+# the wave196 dX recipe applied to the forward: one program owns OG named 1-D
+# accumulators over a flat chunk of the output plane, every tap is ONE constant
+# flat offset into a plane padded by whole rows only, and each weight is a
+# scalar load.
+#
+# Two differences from the dX side:
+#   * no border kernel.  Without a column guard the kx != PW taps read into the
+#     neighbouring row's edge pixels; instead of rewriting those two columns
+#     afterwards (the wave190 pair costs a second launch and a second read of
+#     the plane), the loaded vector is multiplied by a 0/1 value mask, so the
+#     pointer expression stays `idx + constant`.
+#   * the plane is placed with _flat_copy_kernel (the wave196 clamped
+#     whole-plane copy, 4-6 GB/s) instead of the (RB, BW) halo tile, which
+#     measures 1.3 GB/s: 5.1 ms of the 27.5 at 56x56 was that copy alone.
+#
+# Measured through the public entry, interleaved in one process, min of 3,
+# ms (wave189 broadcast -> flat): (8,128,28,28) g16 cg8 og8 62.8 -> 16.4
+# (3.8x), (8,64,28,28) cg4 og4 17.1 -> 7.2 (2.4x), (8,64,56,56) 55.5 -> 19.6
+# (2.8x), (4,64,56,56) 27.9 -> 9.7, (2,112,112) 51.0 -> 17.6 (2.9x),
+# (2,96,96) 43.5 -> 12.1 (3.6x), (1,224,224) 101.4 -> 31.3 (3.2x),
+# (2,48,48) og4 6.5 -> 2.7, (2,32,32) cg4 og2 4.1 -> 1.4, (4,32,32) og8
+# 8.1 -> 2.1 (3.9x), (8,64,64) og3 30.7 -> 9.3 (3.3x), (2,56,56) og6 13.3 ->
+# 3.7 (3.6x), 16x16 og2 0.86 -> 0.61.  f16 rides the f32 carrier into the same
+# kernel: 2.1-3.5x on the same cells.  Not moved: CG 16 (0.99-1.01x, IC 16 is
+# the load volume), CG 8 / OG 8 at 64x64 (0.99x) and OG 16 (0.96x, and the
+# eight accumulators do not reach it).  Every cell is bit-identical to the
+# wave189 kernel because the tap order is the same.  All three arms were
+# compared this wave: the wave190 flat4 kernel accumulates ic-outer and is NOT
+# bit-identical to wave189 (it agrees with it only through this kernel's
+# route), so the OG == 4 / pow2 cells keep their wave190 branch above.
+@triton.jit
+def _fwd_flatn_kernel(
+    XP, W, BIAS, Y,
+    G: tl.constexpr, OG: tl.constexpr, IC: tl.constexpr,
+    P: tl.constexpr, IW: tl.constexpr, LS: tl.constexpr,
+    PT: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr, CHUNK: tl.constexpr,
+    POW2W: tl.constexpr, HAS_BIAS: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    g = ng % G
+    KK: tl.constexpr = KH * KW
+    base = tl.program_id(1) * CHUNK
+    if P % CHUNK != 0:
+        base = tl.minimum(base, P - CHUNK)
+    idx = base + tl.arange(0, CHUNK)
+    if POW2W:
+        c = idx & (IW - 1)
+    else:
+        c = idx % IW
+    xbase = XP + ng * IC * LS
+    a0 = tl.zeros((CHUNK,), tl.float32)
+    if OG > 1:
+        a1 = tl.zeros((CHUNK,), tl.float32)
+    if OG > 2:
+        a2 = tl.zeros((CHUNK,), tl.float32)
+    if OG > 3:
+        a3 = tl.zeros((CHUNK,), tl.float32)
+    if OG > 4:
+        a4 = tl.zeros((CHUNK,), tl.float32)
+    if OG > 5:
+        a5 = tl.zeros((CHUNK,), tl.float32)
+    if OG > 6:
+        a6 = tl.zeros((CHUNK,), tl.float32)
+    if OG > 7:
+        a7 = tl.zeros((CHUNK,), tl.float32)
+    # tap order (ky, kx, ic) is the wave189 kernel's, so the sum is bit-identical
+    for ky in tl.static_range(KH):
+        for kx in tl.static_range(KW):
+            off = (ky - PH + PT) * IW + (kx - PW)
+            if kx != PW:
+                mf = c >= 0
+                if kx < PW:
+                    mf = c >= (PW - kx)
+                else:
+                    mf = c < IW - (kx - PW)
+                mfv = mf.to(tl.float32)
+            for ic in range(IC):
+                xv = tl.load(xbase + ic * LS + idx + off)
+                if kx != PW:
+                    xv = xv * mfv
+                wb = W + (g * OG * IC + ic) * KK + ky * KW + kx
+                a0 += tl.load(wb) * xv
+                if OG > 1:
+                    a1 += tl.load(wb + IC * KK) * xv
+                if OG > 2:
+                    a2 += tl.load(wb + 2 * IC * KK) * xv
+                if OG > 3:
+                    a3 += tl.load(wb + 3 * IC * KK) * xv
+                if OG > 4:
+                    a4 += tl.load(wb + 4 * IC * KK) * xv
+                if OG > 5:
+                    a5 += tl.load(wb + 5 * IC * KK) * xv
+                if OG > 6:
+                    a6 += tl.load(wb + 6 * IC * KK) * xv
+                if OG > 7:
+                    a7 += tl.load(wb + 7 * IC * KK) * xv
+    if HAS_BIAS:
+        a0 += tl.load(BIAS + g * OG)
+        if OG > 1:
+            a1 += tl.load(BIAS + g * OG + 1)
+        if OG > 2:
+            a2 += tl.load(BIAS + g * OG + 2)
+        if OG > 3:
+            a3 += tl.load(BIAS + g * OG + 3)
+        if OG > 4:
+            a4 += tl.load(BIAS + g * OG + 4)
+        if OG > 5:
+            a5 += tl.load(BIAS + g * OG + 5)
+        if OG > 6:
+            a6 += tl.load(BIAS + g * OG + 6)
+        if OG > 7:
+            a7 += tl.load(BIAS + g * OG + 7)
+    yb = Y + (ng * OG) * P
+    tl.store(yb + idx, a0)
+    if OG > 1:
+        tl.store(yb + P + idx, a1)
+    if OG > 2:
+        tl.store(yb + 2 * P + idx, a2)
+    if OG > 3:
+        tl.store(yb + 3 * P + idx, a3)
+    if OG > 4:
+        tl.store(yb + 4 * P + idx, a4)
+    if OG > 5:
+        tl.store(yb + 5 * P + idx, a5)
+    if OG > 6:
+        tl.store(yb + 6 * P + idx, a6)
+    if OG > 7:
+        tl.store(yb + 7 * P + idx, a7)
+
+
+def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
+    """wave197: 3x3 group tap as flat 1-D taps, OG 2..8, any plane size."""
+    n, c, ih, iw = input.shape
+    oc = weight.shape[0]
+    cg = c // groups
+    og = oc // groups
+    kh, kw = weight.shape[2], weight.shape[3]
+    pt = kh - 1
+    p = ih * iw
+    # whole rows of padding only, plus the KW-1-PW elements the last padding
+    # row's tail taps can reach past the plane
+    ls = (ih + 2 * pt) * iw + kw
+    if not input.is_contiguous():
+        input = input.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    if bias is not None and not bias.is_contiguous():
+        bias = bias.contiguous()
+    xp = torch.empty((n * groups, cg, ls), dtype=torch.float32,
+                     device=input.device)
+    pp = 1 << (p.bit_length() - 1)
+    blk = min(1024, pp)
+    chunk = int(os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN_CHUNK", "0"))
+    if chunk <= 0:
+        # one plane's worth of taps stays in L1 as long as the chunk does; the
+        # 1024-element blocks measure best from 56x56 up, while a 1024-pixel
+        # plane is faster as two 512 blocks than as one (32x32 og2 0.82 vs
+        # 0.93).  Chunks above 2048 lose on every cell tried.
+        chunk = 512 if p <= 1024 else 1024
+    chunk = min(chunk, pp)
+    with torch_device_fn.device(input.device):
+        _fill_scalar_kernel[(triton.cdiv(xp.numel(), 8192),)](
+            xp, xp.numel(), 0.0, BLOCK=8192)
+        _flat_copy_kernel[(n * groups * cg, triton.cdiv(p, blk))](
+            xp, input, DN=ls, SN=p, DOFF=pt * iw, BLOCK=blk, num_warps=2)
+    y = torch.empty((n, oc, oh, ow), dtype=torch.float32, device=input.device)
+    with torch_device_fn.device(input.device):
+        _fwd_flatn_kernel[(n * groups, triton.cdiv(p, chunk))](
+            xp,
+            weight,
+            bias if bias is not None else weight,
+            y,
+            G=groups,
+            OG=og,
+            IC=cg,
+            P=p,
+            IW=iw,
+            LS=ls,
+            PT=pt,
+            PH=pad_h,
+            PW=pad_w,
+            KH=kh,
+            KW=kw,
+            CHUNK=chunk,
+            POW2W=(iw == triton.next_power_of_2(iw)),
+            HAS_BIAS=(bias is not None),
+            num_warps=2,
+        )
+    return y
+
+
 def fwd_group_flat4(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     """wave190: OG == 4, 3x3, pad <= 1, IH/IW powers of two, f32 only."""
     n, c, ih, iw = input.shape
@@ -1512,7 +1709,9 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     cg = c // groups
     og = oc // groups
     # wave190: flat 1-D tap route (see _fwd_flat4_kernel) for OG == 4 on
-    # power-of-two planes; every other geometry keeps the wave189 kernel.
+    # power-of-two planes.  wave197 kept this branch first: the masked flat
+    # kernel below ties it at 64x64 (23.79 against 23.52) and is 4% behind at
+    # 32x32, so there is nothing to gain by taking these cells over.
     if (
         og == 4
         and cg >= 4
@@ -1528,6 +1727,21 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GF4", "1") != "0"
     ):
         return fwd_group_flat4(input, weight, bias, pad_h, pad_w, oh, ow,
+                               groups)
+    # wave197: flat taps for OG 2..8 on any plane size; everything the wave190
+    # branch does not take still has 3x3 / pad 1 / f32 as its envelope.
+    if (
+        2 <= og <= 8
+        and weight.shape[2] == 3
+        and weight.shape[3] == 3
+        and ih >= 8
+        and iw >= 8
+        and pad_h == 1
+        and pad_w == 1
+        and input.dtype == torch.float32
+        and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN", "1") != "0"
+    ):
+        return fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow,
                                groups)
     ogp = triton.next_power_of_2(og)
     w2 = iw + 2 * pad_w
