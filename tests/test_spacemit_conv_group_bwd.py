@@ -781,6 +781,7 @@ WDIRECT5 = [
     ((2, 12, 32, 32), 5, 3, 2, torch.float32, 2e-5),   # three groups, pow2
     ((1, 16, 20, 20), 5, 4, 4, torch.float32, 2e-5),   # 400 px (floor)
     ((3, 6, 29, 27), 5, 2, 4, torch.float32, 2e-5),    # odd rows/cols
+    ((2, 9, 32, 32), 5, 3, 3, torch.float32, 2e-5),    # wave200: odd og, OT=1
     ((2, 8, 32, 32), 5, 2, 4, torch.float16, 4e-3),    # f16 at 1024 px
 ]
 
@@ -832,4 +833,38 @@ def test_group_dw_direct5_gate_edges_stay_plane():
         p = (k - 1) // 2
         assert not cf.dw_direct5_applies(ocg, shape[2], shape[3], k, k,
                                          p, p, dt)
+
+
+# wave200: OT=2 on an f32 plane - the same 25 taps feed two output channels.
+KNOB_WDIR5_OT = "FLAGGEMS_SPACEMIT_CONV_DW5_OT"
+
+
+@pytest.mark.parametrize("shape,g,ocg,dt", [
+    ((2, 16, 32, 32), 4, 4, torch.float32),    # even og: OT=2
+    ((2, 6, 32, 32), 3, 2, torch.float32),     # og 2: one program per ic
+    ((2, 8, 32, 32), 2, 4, torch.float16),     # 16-bit stays OT=1
+])
+def test_group_dw_direct5_ot2_bitwise(shape, g, ocg, dt):
+    """wave200: OT=2 changes which dY planes a program reads, not the order
+    of the per-tap accumulation, so the OT=1 and OT=2 arms must agree bit for
+    bit.  A 16-bit plane stays on OT=1 and is therefore identical by
+    construction."""
+    wc = shape[1] // g
+    x, wt, _, _ = _build(shape, 5, dt, g, wc, ocg)
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=2, groups=g)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    os.environ[KNOB_WDIR5_OT] = "0"
+    try:
+        gw1 = gw_of()
+    finally:
+        del os.environ[KNOB_WDIR5_OT]
+    gw2 = gw_of()
+    assert torch.equal(gw1, gw2)
 
