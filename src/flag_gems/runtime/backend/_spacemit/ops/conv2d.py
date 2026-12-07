@@ -1708,6 +1708,150 @@ def _dx_flatn_kernel(
         tl.store(db + 7 * P + idx, a7)
 
 
+# wave201: the halo plane above costs a zero fill of (PT+IH+KH) rows plus a
+# per-plane copy; at 28x28-64x64 that copy alone is 2.8-3.2 ms of a 6.7-9.4 ms
+# route because it runs as one 2-D-tiled program per (plane, block).  Same
+# taps, read straight off ONE contiguous copy of the whole dY stack that has
+# GUARD zero elements at each end.  A tap offset that leaves its plane lands
+# on the neighbouring plane's real values (in bounds, finite) or on the guard,
+# and every out-of-plane lane is zeroed by a row *value* mask - the same trick
+# the column guard already uses - so no load is masked and every pointer stays
+# `base + idx + constant`.  Bitwise equal to the halo kernel at every cell
+# (CHUNK only splits the output plane, it never reorders a tap sum).
+#
+# Measured (isolated buffers, min of 4): 56x56 5.59 -> 5.00 kernel and
+# 3.66 -> 0.28 copy, 64x64 5.67 -> 4.72 and 3.54 -> 0.31, 28x28 3.39 -> 3.14
+# and 2.91 -> 0.17, 32x32 3.44 -> 3.32 and 0.80 -> 0.19.
+@triton.jit
+def _dx_guard_kernel(
+    DY, W, DX,
+    G: tl.constexpr, OG: tl.constexpr, IC: tl.constexpr,
+    P: tl.constexpr, IW: tl.constexpr, IH: tl.constexpr,
+    PH: tl.constexpr, PW: tl.constexpr, KH: tl.constexpr, KW: tl.constexpr,
+    CHUNK: tl.constexpr, POW2W: tl.constexpr, GUARD: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    g = ng % G
+    KK: tl.constexpr = KH * KW
+    base = tl.program_id(1) * CHUNK
+    if P % CHUNK != 0:
+        base = tl.minimum(base, P - CHUNK)
+    idx = base + tl.arange(0, CHUNK)
+    if POW2W:
+        c = idx & (IW - 1)
+    else:
+        c = idx % IW
+    r = idx // IW
+    dbase = DY + GUARD + ng * OG * P
+    a0 = tl.zeros((CHUNK,), tl.float32)
+    if IC > 1:
+        a1 = tl.zeros((CHUNK,), tl.float32)
+    if IC > 2:
+        a2 = tl.zeros((CHUNK,), tl.float32)
+        a3 = tl.zeros((CHUNK,), tl.float32)
+    if IC > 4:
+        a4 = tl.zeros((CHUNK,), tl.float32)
+        a5 = tl.zeros((CHUNK,), tl.float32)
+        a6 = tl.zeros((CHUNK,), tl.float32)
+        a7 = tl.zeros((CHUNK,), tl.float32)
+    for ky in tl.static_range(KH):
+        rows = r + (PH - ky)
+        rmv = ((rows >= 0) & (rows < IH)).to(tl.float32)
+        for kx in tl.static_range(KW):
+            off = (PH - ky) * IW + (PW - kx)
+            if kx != PW:
+                mf = c >= 0
+                if kx > PW:
+                    mf = c >= (kx - PW)
+                elif kx < PW:
+                    mf = c < IW - (PW - kx)
+                mfv = rmv * mf.to(tl.float32)
+            else:
+                mfv = rmv
+            for o in range(OG):
+                dv = tl.load(dbase + o * P + idx + off).to(tl.float32)
+                dv = dv * mfv
+                wb = W + ((g * OG + o) * IC) * KK + ky * KW + kx
+                a0 += tl.load(wb).to(tl.float32) * dv
+                if IC > 1:
+                    a1 += tl.load(wb + KK).to(tl.float32) * dv
+                if IC > 2:
+                    a2 += tl.load(wb + 2 * KK).to(tl.float32) * dv
+                    a3 += tl.load(wb + 3 * KK).to(tl.float32) * dv
+                if IC > 4:
+                    a4 += tl.load(wb + 4 * KK).to(tl.float32) * dv
+                    a5 += tl.load(wb + 5 * KK).to(tl.float32) * dv
+                    a6 += tl.load(wb + 6 * KK).to(tl.float32) * dv
+                    a7 += tl.load(wb + 7 * KK).to(tl.float32) * dv
+    db = DX + ng * IC * P
+    tl.store(db + idx, a0)
+    if IC > 1:
+        tl.store(db + P + idx, a1)
+    if IC > 2:
+        tl.store(db + 2 * P + idx, a2)
+        tl.store(db + 3 * P + idx, a3)
+    if IC > 4:
+        tl.store(db + 4 * P + idx, a4)
+        tl.store(db + 5 * P + idx, a5)
+        tl.store(db + 6 * P + idx, a6)
+        tl.store(db + 7 * P + idx, a7)
+
+
+def _dx_guard_chunk(p):
+    """CHUNK for the guard kernel (wave201): 512 up to 1024 px of plane,
+    1024 above.
+
+    A 2048 block (four 2048-lane accumulators, 32 KB) is 5-7% faster on the
+    56x56/64x64 cells but is not usable: the first execution of that variant
+    in a process that has already run the autograd pass miscomputes its first
+    block (56x56 rows 0..19 came out +0.97 per channel, rows 20..55 exact;
+    the identical call re-run is exact, and replacing the `tl.minimum` clamp
+    with `tl.where` changes nothing).  1024 never does it - fresh process and
+    first-call-after-autograd were both exact - so it is the cap.
+    """
+    if p <= 1024:
+        return 512
+    return 1024
+
+
+# The guards only have to hold finite values and they never change, so the
+# stack is allocated zeroed once per shape and reused; the per-call cost of
+# the route drops to one memcpy of dY (0.25 ms for the 2 MB at 32x32 against
+# 0.68 for empty + two guard fills + aten copy_ under flag_gems.enable()).
+_DX_GUARD_BUFS = {}
+
+
+def _dx_guard_buffer(device, dtype, numel, guard):
+    key = (str(device), dtype, numel, guard)
+    buf = _DX_GUARD_BUFS.get(key)
+    if buf is None:
+        if len(_DX_GUARD_BUFS) >= 4:
+            _DX_GUARD_BUFS.clear()
+        buf = torch.zeros(2 * guard + numel, dtype=dtype, device=device)
+        _DX_GUARD_BUFS[key] = buf
+    return buf
+
+
+def _dx_guard_copy(src, dst):
+    """One same-dtype copy into the guarded stack.
+
+    Under flag_gems.enable() the backend's 1-D cast kernel moves 2 MB in
+    0.25 ms against 0.34 for aten copy_ (0.46/0.53 for 4 MB), and it needs no
+    dtype change here.
+    """
+    if os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_GUARD_CAST", "1") != "0":
+        try:
+            from flag_gems.runtime.backend._spacemit.ops.lowp_gemm import (
+                cast_dtype,
+            )
+        except ImportError:
+            pass
+        else:
+            cast_dtype(src, dst.dtype, out=dst)
+            return
+    dst.copy_(src.reshape(-1))
+
+
 def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
             out_dtype):
     """Grouped same-size conv input gradient as flat 1-D taps (wave191/196).
@@ -1737,6 +1881,31 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
         dy = dy.contiguous()
     if not weight.is_contiguous():
         weight = weight.contiguous()
+    # the accumulator stays f32 and the result is cast once: an f16 store from
+    # the tap kernel runs at a third of the f32 rate (wave194)
+    dx_dtype = (torch.float32
+                if out_dtype in (torch.float16, torch.bfloat16)
+                else out_dtype)
+    dx = torch.empty((in_n, groups * ic, ih, iw), dtype=dx_dtype,
+                     device=out_grad.device)
+    if os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_GUARD", "1") != "0":
+        # wave201: one contiguous copy of the whole dY stack with GUARD zeros
+        # at each end, taps read at constant offsets off that copy.
+        numel = in_n * groups * og * p
+        guard = ((ph * iw + pw + 63) // 64) * 64
+        buf = _dx_guard_buffer(out_grad.device, plane_dtype, numel, guard)
+        chunk = min(_dx_guard_chunk(p), 1 << (p.bit_length() - 1))
+        with torch_device_fn.device(out_grad.device):
+            _dx_guard_copy(dy, buf[guard:guard + numel])
+            _dx_guard_kernel[(in_n * groups, triton.cdiv(p, chunk))](
+                buf, weight, dx,
+                G=groups, OG=og, IC=ic, P=p, IW=iw, IH=ih, PH=ph, PW=pw,
+                KH=kh, KW=kw, CHUNK=chunk,
+                POW2W=(iw == triton.next_power_of_2(iw)), GUARD=guard,
+                num_warps=2)
+        if dx_dtype is not out_dtype:
+            return _fast_cast(dx, out_dtype)
+        return dx
     dyp = torch.empty((in_n * groups, og, ls), dtype=plane_dtype,
                       device=out_grad.device)
     with torch_device_fn.device(out_grad.device):
@@ -1749,13 +1918,6 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
         blk = min(1024, pp)
         _flat_copy_kernel[(in_n * groups * og, triton.cdiv(p, blk))](
             dyp, dy, DN=ls, SN=p, DOFF=pt * iw, BLOCK=blk, num_warps=2)
-    # the accumulator stays f32 and the result is cast once: an f16 store from
-    # the tap kernel runs at a third of the f32 rate (wave194)
-    dx_dtype = (torch.float32
-                if out_dtype in (torch.float16, torch.bfloat16)
-                else out_dtype)
-    dx = torch.empty((in_n, groups * ic, ih, iw), dtype=dx_dtype,
-                     device=out_grad.device)
     # 2 programs per plane on a pow2 plane (a whole-plane block measures 9.3
     # against 4.6 at 32x32), one block covering a non-pow2 plane
     chunk = min(1024, max(128, p // 2 if pp == p else pp))

@@ -868,3 +868,85 @@ def test_group_dw_direct5_ot2_bitwise(shape, g, ocg, dt):
     gw2 = gw_of()
     assert torch.equal(gw1, gw2)
 
+
+# wave201: dX taps read straight off ONE guarded flat copy of the whole dY
+# stack instead of a per-plane halo.  CHUNK only splits the output plane, it
+# never reorders a tap sum, so the guard route has to be bitwise equal to the
+# halo route at every cell, including the ones where P % CHUNK != 0 and the
+# last block restarts at P-CHUNK.
+KNOB_DXG = "FLAGGEMS_SPACEMIT_CONV_DX_GUARD"
+
+GUARD_GEOM = [
+    # (shape, k, stride, padding, groups, out-per-group, dtype)
+    ((1, 16, 28, 28), 3, 1, 1, 4, 4, torch.float32),   # 784 px, ic 4 og 4
+    ((1, 32, 56, 56), 3, 1, 1, 8, 4, torch.float32),   # 3136 px, non-pow2
+    ((2, 32, 32, 32), 3, 1, 1, 4, 8, torch.float32),   # ic 8, pow2 plane
+    ((1, 32, 28, 28), 5, 1, 2, 4, 8, torch.float32),   # 5x5 taps, 784 px
+    ((1, 16, 32, 32), 7, 1, 3, 4, 4, torch.float32),   # 7x7 taps
+    ((1, 16, 29, 27), 3, 1, 1, 4, 4, torch.float32),   # odd plane, clamp
+    ((1, 16, 28, 28), 3, 1, 1, 4, 4, torch.float16),   # 16-bit plane
+    ((1, 32, 56, 56), 3, 1, 1, 8, 4, torch.float16),   # 16-bit, non-pow2
+]
+
+
+@pytest.mark.parametrize("shape,k,s,p,g,ocg,dt", GUARD_GEOM)
+def test_dx_guard_matches_halo_bitwise(shape, k, s, p, g, ocg, dt):
+    """wave201: the guarded flat copy and the halo plane agree bit for bit."""
+    wc = shape[1] // g
+
+    def gx_of():
+        x, wt, xa, wa = _build(shape, k, dt, g, wc, ocg)
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, stride=s, padding=p, groups=g)
+            gx, _ = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gx, xa, wa
+
+    os.environ[KNOB_DXG] = "0"
+    try:
+        gx_halo, xa, wa = gx_of()
+    finally:
+        del os.environ[KNOB_DXG]
+    gx_guard, _, _ = gx_of()
+    n, c, h, w = shape
+    oh = (h + 2 * p - k) // s + 1
+    ow = (w + 2 * p - k) // s + 1
+    dxr, _ = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, ow)), s, p, 1)
+    tol = 4e-3 if dt is torch.float16 else 2e-5
+    assert torch.equal(gx_halo, gx_guard)
+    assert _rel(gx_guard.float().numpy(), dxr) < tol
+
+
+def test_dx_guard_chunk_cap():
+    """wave201: the route never asks for a 2048-lane block.
+
+    That variant (four 2048-lane accumulators, 32 KB) miscomputes its first
+    block on its first execution in a process that has already run the
+    autograd pass (56x56 rows 0..19 off by a constant per channel, the same
+    call re-run exact); a 1024 block never did it and costs 5-7%.
+    """
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    for px in (256, 576, 784, 900, 1024, 1156, 2025, 2304, 3136, 4096):
+        assert cf._dx_guard_chunk(px) <= 1024
+    assert cf._dx_guard_chunk(1024) == 512
+    assert cf._dx_guard_chunk(1156) == 1024
+    assert cf._dx_guard_chunk(4096) == 1024
+
+
+def test_dx_guard_buffer_reused_and_zero_guarded():
+    """wave201: the stack is cached per shape, with both guards still zero."""
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    cf._DX_GUARD_BUFS.clear()
+    b1 = cf._dx_guard_buffer("cpu", torch.float32, 4096, 64)
+    b2 = cf._dx_guard_buffer("cpu", torch.float32, 4096, 64)
+    assert b1 is b2
+    assert b1.numel() == 2 * 64 + 4096
+    assert float(b1[:64].abs().sum()) == 0.0
+    assert float(b1[-64:].abs().sum()) == 0.0
+    other = cf._dx_guard_buffer("cpu", torch.float16, 4096, 64)
+    assert other is not b1 and other.dtype is torch.float16
+    cf._DX_GUARD_BUFS.clear()
+
