@@ -772,6 +772,311 @@ def _dw_flat5_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
 
 
 
+# wave198: dW of a 3x3 group out of the tensors themselves - no padded planes.
+#
+# wave193's layout pays two plane copies per call (a whole-plane fill plus a
+# (RB,BW) tile) to make every tap a constant offset with no mask.  Measured on
+# the dW entry of the training shapes (wave198 p1, same process, min of 4, ms):
+#
+#   shape                     total   copy   core
+#   (8,28,28) g16 cg8 og8     24.46   4.61  18.99
+#   (8,28,28) g16 cg4 og4      7.61   2.45   4.82
+#   (4,56,56) g16 cg4 og4     13.30   5.35   7.47
+#   (8,32,32) g16 cg4 og4     10.88   4.49   5.84
+#
+# so a fifth to two fifths of the entry is memory movement whose only purpose
+# is the pad.  Two changes make the pad unnecessary:
+#
+#   * column: a kx != PW tap that crosses into the neighbouring row is killed
+#     by a 0/1 value mask, the same trick _dx_flatn_kernel (wave196) and
+#     _fwd_flatn_kernel (wave197) use - a value op, so the pointer stays
+#     `i + constant` and the load still vectorises (tl.where blocks the fma
+#     fusion, the multiply does not);
+#   * row: the same trick with `i >= IW` / `i < P - IW`, so a ky != PH tap
+#     that falls off the top or bottom of the plane contributes zero instead
+#     of reading the neighbouring plane.
+#
+# Both planes then live in one contiguous buffer with a 64-element (256 B)
+# aligned guard at each end, so all nine addresses stay inside the allocation
+# and each copy is ONE flat run (3.8-6 GB/s) instead of a per-plane tile
+# (1.3-1.9 GB/s).  The loop covers P = IH*IW elements instead of the padded
+# (IH+2PH)*W2, which is where the core win comes from: 960 -> 784 at 28x28,
+# 1024 -> 1024 at 32x32, 3528 -> 3136 at 56x56.
+#
+# The tail of a plane that CHUNK does not divide is covered by a 0/1 mask on
+# the OT dY loads (a zero dY kills every tap of that lane), never by a scalar
+# `min` on the index: a select feeding the addptr scalarises the load on this
+# backend.
+#
+# FLAGGEMS_SPACEMIT_CONV_WGRAD_DIRECT=0 keeps the plane path.
+@libentry()
+@triton.jit
+def _dw_direct_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
+                      IC: tl.constexpr, OT: tl.constexpr, P: tl.constexpr,
+                      IW: tl.constexpr, CHUNK: tl.constexpr, N: tl.constexpr,
+                      POW2W: tl.constexpr, TAIL: tl.constexpr):
+    """wave198: OT output channels of one 3x3 group, taps straight from memory.
+
+    One program per (group, output-channel tile, input channel): the nine x
+    taps and the OT dY planes are read once per chunk and shared by the OT*9
+    accumulators, exactly like _dw_flat3_ot4_kernel, but with no plane copy in
+    front of it.
+    """
+    g = tl.program_id(0)
+    j = tl.program_id(1)
+    ob = j // IC
+    ci = j - ob * IC
+    base = tl.arange(0, CHUNK)
+    a0_0 = tl.zeros((CHUNK,), tl.float32)
+    a0_1 = tl.zeros((CHUNK,), tl.float32)
+    a0_2 = tl.zeros((CHUNK,), tl.float32)
+    a0_3 = tl.zeros((CHUNK,), tl.float32)
+    a0_4 = tl.zeros((CHUNK,), tl.float32)
+    a0_5 = tl.zeros((CHUNK,), tl.float32)
+    a0_6 = tl.zeros((CHUNK,), tl.float32)
+    a0_7 = tl.zeros((CHUNK,), tl.float32)
+    a0_8 = tl.zeros((CHUNK,), tl.float32)
+    a1_0 = tl.zeros((CHUNK,), tl.float32)
+    a1_1 = tl.zeros((CHUNK,), tl.float32)
+    a1_2 = tl.zeros((CHUNK,), tl.float32)
+    a1_3 = tl.zeros((CHUNK,), tl.float32)
+    a1_4 = tl.zeros((CHUNK,), tl.float32)
+    a1_5 = tl.zeros((CHUNK,), tl.float32)
+    a1_6 = tl.zeros((CHUNK,), tl.float32)
+    a1_7 = tl.zeros((CHUNK,), tl.float32)
+    a1_8 = tl.zeros((CHUNK,), tl.float32)
+    if OT > 2:
+        a2_0 = tl.zeros((CHUNK,), tl.float32)
+        a2_1 = tl.zeros((CHUNK,), tl.float32)
+        a2_2 = tl.zeros((CHUNK,), tl.float32)
+        a2_3 = tl.zeros((CHUNK,), tl.float32)
+        a2_4 = tl.zeros((CHUNK,), tl.float32)
+        a2_5 = tl.zeros((CHUNK,), tl.float32)
+        a2_6 = tl.zeros((CHUNK,), tl.float32)
+        a2_7 = tl.zeros((CHUNK,), tl.float32)
+        a2_8 = tl.zeros((CHUNK,), tl.float32)
+        a3_0 = tl.zeros((CHUNK,), tl.float32)
+        a3_1 = tl.zeros((CHUNK,), tl.float32)
+        a3_2 = tl.zeros((CHUNK,), tl.float32)
+        a3_3 = tl.zeros((CHUNK,), tl.float32)
+        a3_4 = tl.zeros((CHUNK,), tl.float32)
+        a3_5 = tl.zeros((CHUNK,), tl.float32)
+        a3_6 = tl.zeros((CHUNK,), tl.float32)
+        a3_7 = tl.zeros((CHUNK,), tl.float32)
+        a3_8 = tl.zeros((CHUNK,), tl.float32)
+    for s in tl.static_range(N):
+        db = DYP + (s * G + g) * OG * P + ob * OT * P
+        xb = XP + (s * G + g) * IC * P + ci * P
+        for c0 in range(0, P, CHUNK):
+            i = c0 + base
+            if POW2W:
+                cc = i & (IW - 1)
+            else:
+                cc = i % IW
+            mc0 = (cc >= 1).to(tl.float32)
+            mc2 = (cc < IW - 1).to(tl.float32)
+            mr0 = (i >= IW).to(tl.float32)
+            mr2 = (i < P - IW).to(tl.float32)
+            m00 = mr0 * mc0
+            m02 = mr0 * mc2
+            m20 = mr2 * mc0
+            m22 = mr2 * mc2
+            d0 = _ld32(db + i)
+            d1 = _ld32(db + P + i)
+            if TAIL:
+                mt = (i < P).to(tl.float32)
+                d0 = d0 * mt
+                d1 = d1 * mt
+            if OT > 2:
+                d2 = _ld32(db + 2 * P + i)
+                d3 = _ld32(db + 3 * P + i)
+                if TAIL:
+                    d2 = d2 * mt
+                    d3 = d3 * mt
+            x0 = _ld32(xb + i - IW - 1) * m00
+            a0_0 += x0 * d0
+            a1_0 += x0 * d1
+            if OT > 2:
+                a2_0 += x0 * d2
+                a3_0 += x0 * d3
+            x1 = _ld32(xb + i - IW) * mr0
+            a0_1 += x1 * d0
+            a1_1 += x1 * d1
+            if OT > 2:
+                a2_1 += x1 * d2
+                a3_1 += x1 * d3
+            x2 = _ld32(xb + i - IW + 1) * m02
+            a0_2 += x2 * d0
+            a1_2 += x2 * d1
+            if OT > 2:
+                a2_2 += x2 * d2
+                a3_2 += x2 * d3
+            x3 = _ld32(xb + i - 1) * mc0
+            a0_3 += x3 * d0
+            a1_3 += x3 * d1
+            if OT > 2:
+                a2_3 += x3 * d2
+                a3_3 += x3 * d3
+            x4 = _ld32(xb + i)
+            a0_4 += x4 * d0
+            a1_4 += x4 * d1
+            if OT > 2:
+                a2_4 += x4 * d2
+                a3_4 += x4 * d3
+            x5 = _ld32(xb + i + 1) * mc2
+            a0_5 += x5 * d0
+            a1_5 += x5 * d1
+            if OT > 2:
+                a2_5 += x5 * d2
+                a3_5 += x5 * d3
+            x6 = _ld32(xb + i + IW - 1) * m20
+            a0_6 += x6 * d0
+            a1_6 += x6 * d1
+            if OT > 2:
+                a2_6 += x6 * d2
+                a3_6 += x6 * d3
+            x7 = _ld32(xb + i + IW) * mr2
+            a0_7 += x7 * d0
+            a1_7 += x7 * d1
+            if OT > 2:
+                a2_7 += x7 * d2
+                a3_7 += x7 * d3
+            x8 = _ld32(xb + i + IW + 1) * m22
+            a0_8 += x8 * d0
+            a1_8 += x8 * d1
+            if OT > 2:
+                a2_8 += x8 * d2
+                a3_8 += x8 * d3
+    o0 = OUT + ((g * OG + ob * OT) * IC + ci) * 9
+    tl.store(o0 + 0, tl.sum(a0_0, 0))
+    tl.store(o0 + 1, tl.sum(a0_1, 0))
+    tl.store(o0 + 2, tl.sum(a0_2, 0))
+    tl.store(o0 + 3, tl.sum(a0_3, 0))
+    tl.store(o0 + 4, tl.sum(a0_4, 0))
+    tl.store(o0 + 5, tl.sum(a0_5, 0))
+    tl.store(o0 + 6, tl.sum(a0_6, 0))
+    tl.store(o0 + 7, tl.sum(a0_7, 0))
+    tl.store(o0 + 8, tl.sum(a0_8, 0))
+    o1 = o0 + IC * 9
+    tl.store(o1 + 0, tl.sum(a1_0, 0))
+    tl.store(o1 + 1, tl.sum(a1_1, 0))
+    tl.store(o1 + 2, tl.sum(a1_2, 0))
+    tl.store(o1 + 3, tl.sum(a1_3, 0))
+    tl.store(o1 + 4, tl.sum(a1_4, 0))
+    tl.store(o1 + 5, tl.sum(a1_5, 0))
+    tl.store(o1 + 6, tl.sum(a1_6, 0))
+    tl.store(o1 + 7, tl.sum(a1_7, 0))
+    tl.store(o1 + 8, tl.sum(a1_8, 0))
+    if OT > 2:
+        o2 = o1 + IC * 9
+        tl.store(o2 + 0, tl.sum(a2_0, 0))
+        tl.store(o2 + 1, tl.sum(a2_1, 0))
+        tl.store(o2 + 2, tl.sum(a2_2, 0))
+        tl.store(o2 + 3, tl.sum(a2_3, 0))
+        tl.store(o2 + 4, tl.sum(a2_4, 0))
+        tl.store(o2 + 5, tl.sum(a2_5, 0))
+        tl.store(o2 + 6, tl.sum(a2_6, 0))
+        tl.store(o2 + 7, tl.sum(a2_7, 0))
+        tl.store(o2 + 8, tl.sum(a2_8, 0))
+        o3 = o2 + IC * 9
+        tl.store(o3 + 0, tl.sum(a3_0, 0))
+        tl.store(o3 + 1, tl.sum(a3_1, 0))
+        tl.store(o3 + 2, tl.sum(a3_2, 0))
+        tl.store(o3 + 3, tl.sum(a3_3, 0))
+        tl.store(o3 + 4, tl.sum(a3_4, 0))
+        tl.store(o3 + 5, tl.sum(a3_5, 0))
+        tl.store(o3 + 6, tl.sum(a3_6, 0))
+        tl.store(o3 + 7, tl.sum(a3_7, 0))
+        tl.store(o3 + 8, tl.sum(a3_8, 0))
+
+
+def dw_direct_applies(og, ih, iw, kh, kw, ph, pw, pdt):
+    """wave198: the tensor-direct 3x3 dW covers this call?
+
+    Even og only (the OT=2/OT=4 cores; an odd og would need OT=1, which this
+    route has no kernel for), plane >= 256 px, and for a 16-bit plane at least
+    1024 px: at (8,28,28) cg8 og8 the f16 arm measures a tie with the plane
+    path (15.4 vs 15.5) while every f32 cell and every larger f16 cell wins,
+    so the small f16 planes stay where they are.
+    """
+    p = ih * iw
+    return (kh == 3 and kw == 3 and ph == 1 and pw == 1 and og % 2 == 0
+            and p >= 256 and (pdt is torch.float32 or p >= 1024))
+
+
+_DW_WS = {}
+
+
+def _dw_workspace(head, npx, tail, npy, dtype, device):
+    """Cached dW plane buffer (wave198).
+
+    Keyed by the whole layout, not by size: the guard regions must sit at this
+    shape's offsets, and a buffer reused from a layout with a different head or
+    tail would hand the kernel stale interior values where it expects zeros.
+    The guards are zeroed once at allocation and never written again - the two
+    copies only fill the plane runs - so a hit costs nothing.  Four entries,
+    oldest first.
+    """
+    key = (head, npx, tail, npy, dtype)
+    ws = _DW_WS.get(key)
+    if ws is not None:
+        return ws
+    total = head + npx + tail + npy + tail
+    if total * 4 > (32 << 20):
+        return None            # too big to keep resident; the caller zeroes it
+    if len(_DW_WS) >= 4:
+        _DW_WS.pop(next(iter(_DW_WS)))
+    ws = torch.zeros(total, dtype=dtype, device=device)
+    _DW_WS[key] = ws
+    return ws
+
+
+def _dw_direct_launch(xc, dy, pdt, in_n, groups, og, ic, ih, iw):
+    """Run one wave198 direct dW; returns an f32 (g*og, ic*9), or None.
+
+    The two plane sets are laid out back to back in one buffer:
+
+        [ HEAD ][ x planes: n*g*ic * P ][ TAIL ][ dY planes: n*g*og * P ][ TAIL ]
+
+    HEAD/TAIL are multiples of 64 elements so every plane base and every chunk
+    store is 256-byte aligned, and the tail is long enough for the tail-lane
+    reads (CHUNK - 1) plus the furthest tap (+IW + 1).  The buffer is cached
+    per layout (_dw_workspace), so only the first call pays the zeroing.
+
+    The copies go through aten's same-dtype ``copy_``: it is a memcpy on this
+    stack (0.45 ms for 3.2 MB inside use_gems, 0.18 outside) while the flat
+    Triton copy of the same run measured 0.7 GB/s - its only grid shape for one
+    run is (1, nblocks) and this backend serialises that axis, and its tail
+    clamp feeds a scalar minimum into the addptr, which drops the vector form.
+    """
+    p = ih * iw
+    n = in_n
+    gn = n * groups
+    nx = gn * ic
+    ny = gn * og
+    npx = nx * p
+    npy = ny * p
+    chunk = 64 if pdt is torch.float32 else 128
+    head = (iw + 2 + 63) // 64 * 64
+    tail = (chunk + iw + 2 + 63) // 64 * 64
+    ot = 4 if og % 4 == 0 else 2
+    buf = _dw_workspace(head, npx, tail, npy, pdt, xc.device)
+    if buf is None:
+        buf = torch.zeros(head + npx + tail + npy + tail, dtype=pdt,
+                          device=xc.device)
+    od = head + npx + tail
+    buf[head:head + npx].copy_(xc.reshape(-1))
+    buf[od:od + npy].copy_(dy.reshape(-1))
+    with torch_device_fn.device(xc.device):
+        out = torch.empty((groups * og, ic * 9), dtype=torch.float32,
+                          device=xc.device)
+        _dw_direct_kernel[(groups, (og // ot) * ic)](
+            buf[od:], buf[head:], out, G=groups, OG=og, IC=ic, OT=ot, P=p,
+            IW=iw, CHUNK=chunk, N=n, POW2W=(iw & (iw - 1)) == 0,
+            TAIL=(p % chunk) != 0, num_warps=1)
+    return out
+
+
 def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
     """dW of a stride-1 pad=(k-1)/2 grouped conv straight from padded planes.
 
@@ -827,8 +1132,19 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
     if pdt is torch.float32:
         xc = _fast_cast(xc, torch.float32)
         dy = _fast_cast(dy, torch.float32)
-    w2 = iw + 2 * pw
     kk = kh * kw
+    # wave198: a 3x3 with an even number of output channels per group reads the
+    # two tensors themselves (see _dw_direct_kernel) - no plane fill, no plane
+    # copy, and the loop covers IH*IW elements instead of the padded plane.
+    # Odd og keeps the plane path (its OT=1 core is untested on this route) and
+    # k5 keeps _dw_flat5_kernel.
+    if (dw_direct_applies(og, ih, iw, kh, kw, ph, pw, pdt)
+            and os.environ.get("FLAGGEMS_SPACEMIT_CONV_WGRAD_DIRECT", "1")
+            != "0"):
+        od = _dw_direct_launch(xc, dy, pdt, in_n, groups, og, ic, ih, iw)
+        if od is not None:
+            return od.to(odt).reshape(groups * og, ic, kh, kw)
+    w2 = iw + 2 * pw
     if kk == 25:
         kernel, chunk, ot = _dw_flat5_kernel, 256, 1
     elif og % 4 == 0:
