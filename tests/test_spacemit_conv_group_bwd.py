@@ -665,3 +665,108 @@ def test_f16_carrier_fast_cast_agrees_with_aten():
     assert y["1"].dtype is torch.float16
     ref = y["0"].float()
     assert _rel(y["1"].float().numpy(), ref.numpy()) < 1.5e-3
+
+
+KNOB_WDIR = "FLAGGEMS_SPACEMIT_CONV_WGRAD_DIRECT"
+
+# wave198 shapes: OT=4 and OT=2 cores, power-of-two and non-power-of-two
+# planes, a batch above one, and the 16-bit plane of each core.  tol is the
+# dtype's own agreement bound with the f64 oracle.
+WDIRECT = [
+    ((2, 8, 28, 28), 3, 2, 4, torch.float32, 2e-5),    # OT=4, 28 rows
+    ((2, 12, 32, 32), 3, 3, 2, torch.float32, 2e-5),   # OT=2, three groups
+    ((1, 16, 16, 16), 3, 4, 4, torch.float32, 2e-5),   # OT=4, 256 px (floor)
+    ((3, 6, 29, 27), 3, 2, 4, torch.float32, 2e-5),    # OT=4, odd rows/cols
+    ((2, 8, 32, 32), 3, 2, 4, torch.float16, 4e-3),    # f16 at 1024 px
+    ((2, 8, 56, 56), 3, 2, 2, torch.float16, 4e-3),    # f16 OT=2
+]
+
+
+@pytest.mark.parametrize("shape,k,g,ocg,dt,tol", WDIRECT)
+def test_group_dw_direct_matches_plane_and_f64(shape, k, g, ocg, dt, tol):
+    """wave198: the tensor-direct dW agrees with the plane path and with f64.
+
+    The two arms differ only in summation order and in which lanes the 0/1
+    masks zero, so the bound is the plane path's own distance to the oracle.
+    """
+    wc = shape[1] // g
+    x, wt, xa, wa = _build(shape, k, dt, g, wc, ocg)
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=1, groups=g)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    assert cf.dw_direct_applies(ocg, shape[2], shape[3], k, k, 1, 1, dt)
+    os.environ[KNOB_WDIR] = "0"
+    try:
+        gw_plane = gw_of()
+    finally:
+        del os.environ[KNOB_WDIR]
+    gw_direct = gw_of()
+    _, dwr = _bwd_oracle(xa, wa, np.ones((shape[0], g * ocg, shape[2],
+                                          shape[3])), 1, 1, 1)
+    assert _rel(gw_direct.float().numpy(), dwr) < tol
+    assert _rel(gw_direct.float().numpy(),
+                gw_plane.float().numpy()) < tol
+
+
+def test_group_dw_direct_knob_off_is_bitwise_out_of_gate():
+    """Odd og, 5x5, small planes and a 28x28 f16 plane stay on the plane path."""
+    cells = [
+        ((2, 6, 8, 8), 3, 2, 3, torch.float32, False),   # og 3: no OT=1 core
+        ((2, 4, 8, 8), 5, 2, 2, torch.float32, False),   # 5x5
+        ((2, 4, 8, 8), 3, 2, 2, torch.float32, False),   # 64 px: under the floor
+        ((2, 8, 28, 28), 3, 2, 4, torch.float16, False),  # f16 under 1024 px
+    ]
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    for shape, k, g, ocg, dt, applies in cells:
+        wc = shape[1] // g
+        x, wt, _, _ = _build(shape, k, dt, g, wc, ocg)
+        assert not cf.dw_direct_applies(ocg, shape[2], shape[3], k, k,
+                                        (k - 1) // 2, (k - 1) // 2, dt)
+        assert applies is False
+        os.environ[KNOB_WDIR] = "0"
+        try:
+            with flag_gems.use_gems():
+                xx = x.clone().requires_grad_(True)
+                ww = wt.clone().requires_grad_(True)
+                y = F.conv2d(xx, ww, None, padding=(k - 1) // 2, groups=g)
+                _, a = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        finally:
+            del os.environ[KNOB_WDIR]
+        with flag_gems.use_gems():
+            xx = x.clone().requires_grad_(True)
+            ww = wt.clone().requires_grad_(True)
+            y = F.conv2d(xx, ww, None, padding=(k - 1) // 2, groups=g)
+            _, b = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        assert torch.equal(a[0], b[0]), (shape, k)
+        assert torch.equal(a[1], b[1]), (shape, k)
+
+
+@pytest.mark.parametrize("shape,g,ocg", [
+    ((2, 8, 28, 28), 2, 4),
+    ((2, 12, 32, 32), 3, 2),
+    ((2, 8, 33, 28), 2, 8),     # og 8: two OT=4 tiles, odd rows
+])
+def test_group_dw_direct_reuses_the_workspace(shape, g, ocg):
+    """Two calls in a row give the same gradient: the cached buffer keeps its
+    guard regions zero and rewrites every plane."""
+    wc = shape[1] // g
+    x, wt, _, _ = _build(shape, 3, torch.float32, g, wc, ocg)
+    with flag_gems.use_gems():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        y = F.conv2d(xx, ww, None, padding=1, groups=g)
+        _, a = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        y = F.conv2d(xx, ww, None, padding=1, groups=g)
+        _, b = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+    assert torch.equal(a[1], b[1])
