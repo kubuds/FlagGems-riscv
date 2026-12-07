@@ -770,3 +770,66 @@ def test_group_dw_direct_reuses_the_workspace(shape, g, ocg):
         y = F.conv2d(xx, ww, None, padding=1, groups=g)
         _, b = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
     assert torch.equal(a[1], b[1])
+
+
+# wave199: the 25-tap direct dW.  Same table shape as WDIRECT above, with
+# 5x5 / pad 2 and one odd-plane cell that leaves both dimensions unequal.
+KNOB_WDIR5 = "FLAGGEMS_SPACEMIT_CONV_WGRAD_DIRECT5"
+
+WDIRECT5 = [
+    ((2, 8, 28, 28), 5, 2, 4, torch.float32, 2e-5),    # 784 px, 28 rows
+    ((2, 12, 32, 32), 5, 3, 2, torch.float32, 2e-5),   # three groups, pow2
+    ((1, 16, 20, 20), 5, 4, 4, torch.float32, 2e-5),   # 400 px (floor)
+    ((3, 6, 29, 27), 5, 2, 4, torch.float32, 2e-5),    # odd rows/cols
+    ((2, 8, 32, 32), 5, 2, 4, torch.float16, 4e-3),    # f16 at 1024 px
+]
+
+
+@pytest.mark.parametrize("shape,k,g,ocg,dt,tol", WDIRECT5)
+def test_group_dw_direct5_matches_plane_and_f64(shape, k, g, ocg, dt, tol):
+    """wave199: the 25-tap tensor-direct dW agrees with the plane path and
+    with the f64 oracle; the arms differ only in summation order."""
+    wc = shape[1] // g
+    p = (k - 1) // 2
+    x, wt, xa, wa = _build(shape, k, dt, g, wc, ocg)
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=p, groups=g)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    assert cf.dw_direct5_applies(ocg, shape[2], shape[3], k, k, p, p, dt)
+    os.environ[KNOB_WDIR5] = "0"
+    try:
+        gw_plane = gw_of()
+    finally:
+        del os.environ[KNOB_WDIR5]
+    gw_direct = gw_of()
+    _, dwr = _bwd_oracle(xa, wa, np.ones((shape[0], g * ocg, shape[2],
+                                          shape[3])), 1, p, 1)
+    assert _rel(gw_direct.float().numpy(), dwr) < tol
+    assert _rel(gw_direct.float().numpy(),
+                gw_plane.float().numpy()) < tol
+
+
+def test_group_dw_direct5_gate_edges_stay_plane():
+    """Below the 400 px floor, a 16-bit plane under 1024 px, and any k other
+    than 5 keep the plane path."""
+    cells = [
+        ((2, 4, 16, 16), 5, torch.float32),    # 256 px
+        ((2, 8, 28, 28), 5, torch.float16),    # f16 under 1024 px
+        ((2, 8, 28, 28), 3, torch.float32),    # 3x3 is the other route
+    ]
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    for shape, k, dt in cells:
+        g, ocg = 2, 4
+        p = (k - 1) // 2
+        assert not cf.dw_direct5_applies(ocg, shape[2], shape[3], k, k,
+                                         p, p, dt)
+
