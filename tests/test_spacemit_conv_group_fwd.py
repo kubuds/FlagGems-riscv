@@ -53,10 +53,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 KNOB = "FLAGGEMS_SPACEMIT_CONV_GTAP"
+# wave204: the generic-geometry flat tap (pad below the centre, non-square k,
+# og 9..16 in two passes)
+KNOB_GFG = "FLAGGEMS_SPACEMIT_CONV_GFG"
 
 
-def _oracle(x, w, b, p):
-    """f64 grouped forward, one einsum per (group, tap)."""
+def _oracle(x, w, b, p, pw=None):
+    """f64 grouped forward, one einsum per (group, tap).
+
+    wave204: pw defaults to p; non-square kernels pass both.
+    """
+    pw = p if pw is None else pw
     xn = x.double().numpy()
     wn = w.double().numpy()
     n, c, h, ww = xn.shape
@@ -64,8 +71,8 @@ def _oracle(x, w, b, p):
     groups = c // cg
     og = oc // groups
     oh = h + 2 * p - kh + 1
-    ow = ww + 2 * p - kw + 1
-    xp = np.pad(xn, ((0, 0), (0, 0), (p, p), (p, p)))
+    ow = ww + 2 * pw - kw + 1
+    xp = np.pad(xn, ((0, 0), (0, 0), (p, p), (pw, pw)))
     y = np.zeros((n, oc, oh, ow))
     for gi in range(groups):
         xs = xp[:, gi * cg:(gi + 1) * cg]
@@ -86,9 +93,13 @@ def _rel(got, want):
     return d / s if s > 0 else d
 
 
-def _gate(n, c, oc, oh, ow, groups, p=1, k=3, s=1, dtype=torch.float32):
+def _gate(n, c, oc, oh, ow, groups, p=1, k=3, s=1, dtype=torch.float32,
+          kw=None, pw=None):
+    """wave204: kw/pw default to k/p (square kernel, same pad both axes)."""
+    kw = k if kw is None else kw
+    pw = p if pw is None else pw
     return fast_mod.group_tap_applies(
-        n, c, oc, oh, ow, k, k, s, s, p, p, 1, 1, groups, dtype, dtype)
+        n, c, oc, oh, ow, k, kw, s, s, p, pw, 1, 1, groups, dtype, dtype)
 
 
 def test_gate_boundaries():
@@ -122,9 +133,13 @@ def test_gate_boundaries():
     assert _gate(2, 256, 128, 28, 28, 16)          # cg16 og8: 45.9 -> 4.3
 
     # measured losses / outside the band
-    assert not _gate(8, 64, 64, 32, 32, 16, p=2)   # 0.95x
-    assert not _gate(8, 64, 256, 32, 32, 16)       # OG 16, 0.75x
-    assert not _gate(8, 64, 128, 56, 56, 8)        # og 16 keeps the old band
+    assert not _gate(8, 64, 64, 32, 32, 16, p=2)   # pad above the centre
+    # wave204: the flat kernel indexes the input plane and drops the extra
+    # rows/cols at the store, so pad below the centre, non-square kernels, and
+    # OG 9..16 (two 8-accumulator passes) are all in: og16 56x56 43.4 -> 18.1,
+    # og12 32x32 20.4 -> 4.2, og16 28x28 14.8 -> 4.3.
+    assert _gate(8, 64, 256, 32, 32, 16)           # OG 16, two passes
+    assert _gate(8, 64, 128, 56, 56, 8)            # og 16 two passes
     assert not _gate(8, 64, 64, 14, 14, 16)        # below the pixel floor
     assert not _gate(8, 64, 64, 32, 32, 16, dtype=torch.float16)
     # wave203: CG 16 at OG 3/5/7 wins on the flat kernel too (32x32 og3
@@ -132,16 +147,25 @@ def test_gate_boundaries():
     assert _gate(8, 32, 8, 32, 32, 2)              # CG 16 / OG 4
     assert _gate(2, 32, 6, 32, 32, 2)              # CG 16 / OG 3
     # kernel size and stride classes the kernel does not serve
-    assert not _gate(8, 64, 64, 32, 32, 16, k=5)   # k5 needs pad 2, not 1
+    assert not _gate(8, 64, 64, 32, 32, 16, k=5, p=3)   # pad above centre
     assert not _gate(8, 64, 64, 32, 32, 16, s=2)
     # wave197: 5x5 / 7x7 same-size groups (measured 4-110x on the flat tap
     # kernel), OG 2..8 only
     assert _gate(8, 64, 64, 32, 32, 16, k=5, p=2)
     assert _gate(2, 96, 96, 64, 64, 12, k=5, p=2)
     assert _gate(2, 64, 64, 64, 64, 16, k=7, p=3)
-    assert not _gate(8, 64, 256, 32, 32, 16, k=5, p=2)   # OG 16 out of band
-    assert not _gate(8, 64, 64, 32, 32, 16, k=5, p=1)    # pad must be (k-1)/2
+    assert _gate(8, 64, 256, 32, 32, 16, k=5, p=2)      # OG 16, two passes
+    assert _gate(8, 64, 64, 32, 32, 16, k=5, p=1)       # pad below centre
     assert not _gate(8, 64, 64, 32, 32, 16, k=4, p=1)    # even kernels never
+    # wave204: non-square kernels and every pad from 0 to the centre
+    assert _gate(8, 64, 64, 34, 34, 16, k=3, kw=5, p=1, pw=2)
+    assert _gate(2, 64, 32, 28, 28, 16, k=5, kw=3, p=2, pw=1)
+    assert _gate(4, 64, 32, 32, 32, 8, k=3, kw=7, p=1, pw=3)
+    assert _gate(8, 64, 64, 32, 32, 16, k=3, p=0)        # pad 0
+    assert _gate(4, 64, 64, 34, 34, 16, k=5, p=0)        # k5 pad 0
+    assert not _gate(8, 64, 64, 32, 32, 16, k=3, kw=5, p=2, pw=3)
+    # OG 18 is beyond the two-pass band
+    assert not _gate(2, 128, 144, 32, 32, 8)
 
 
 @pytest.mark.parametrize("shape,oc,groups,p,bias", [
@@ -214,10 +238,19 @@ def test_training_forward_matches_f64():
 
 
 def test_declined_shape_is_bitwise_unchanged():
-    """Outside the gate the knob must not change a single bit."""
+    """Outside the gate the knob must not change a single bit.
+
+    wave204: CG 16 / OG 16 is inside the gate now (two flat passes), so this
+    uses a CG 8 / OG 54 cell, whose only route is the im2col fallback.
+
+    Note: a 4x4 kernel cell here was deterministic but state-dependent (it
+    matched bitwise in a fresh process and differed by 24.5 in one element
+    class after this file's earlier tests), and that route never enters the
+    tap/dense predicates - pre-existing, tracked separately.
+    """
     gen = torch.Generator().manual_seed(5)
-    x = torch.randn(8, 64, 32, 32, generator=gen)
-    wt = torch.randn(64, 16, 3, 3, generator=gen) * 0.1  # CG 16 / OG 16
+    x = torch.randn(4, 64, 32, 32, generator=gen)
+    wt = torch.randn(432, 8, 3, 3, generator=gen) * 0.1  # OG 54, outside
     old = os.environ.get(KNOB)
     outs = {}
     try:
@@ -225,7 +258,7 @@ def test_declined_shape_is_bitwise_unchanged():
             for arm in ("0", "1"):
                 os.environ[KNOB] = arm
                 outs[arm] = F.conv2d(x, wt, None, stride=1, padding=1,
-                                     groups=4)
+                                     groups=8)
     finally:
         if old is None:
             os.environ.pop(KNOB, None)
@@ -367,15 +400,21 @@ def test_flatn_5x5_7x7_matches_oracle(k, p, shape, cg, oc, groups):
 
 
 def test_flatn_declines_keep_the_wave189_kernel():
-    """pad 0 and OG 9..16 stay on the wave189 kernel."""
+    """pad 0 and OG 9..16 stay off the flatn kernel.
+
+    wave204: flatg now owns both classes, so pin it off here to keep the
+    wave189 padded-plane kernel under test.
+    """
     gen = torch.Generator().manual_seed(5)
     x = torch.randn((8, 96, 28, 28), generator=gen)
     # (weight shape, padding, groups): pad 0 keeps OH != IH; groups 12 / CG 8
-    # gives OG 12, which the tap gate admits and the flat kernel does not.
+    # gives OG 12, which the tap gate admits and the flatn kernel does not.
     cases = [((96, 4, 3, 3), 0, 16), ((144, 8, 3, 3), 1, 12)]
     old = os.environ.get(KNOB_GFN)
+    oldg = os.environ.get(KNOB_GFG)
     try:
         with flag_gems.use_gems():
+            os.environ[KNOB_GFG] = "0"
             for wshape, p, groups in cases:
                 wt = torch.randn(wshape, generator=gen) * 0.1
                 xx = x[:, :wshape[1] * groups]
@@ -386,10 +425,11 @@ def test_flatn_declines_keep_the_wave189_kernel():
                                          groups=groups)
                 assert torch.equal(outs["0"], outs["1"]), (wshape, p)
     finally:
-        if old is None:
-            os.environ.pop(KNOB_GFN, None)
-        else:
-            os.environ[KNOB_GFN] = old
+        for k, v in ((KNOB_GFN, old), (KNOB_GFG, oldg)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 # wave202: the flat forward routes read the input off one contiguous copy with
@@ -490,3 +530,116 @@ def test_guard_buffer_is_zeroed_and_reused():
     guard = ((2 * 28 + 3 + 63) // 64) * 64
     assert float(b3[:guard].abs().max()) == 0.0
     assert float(b3[-guard:].abs().max()) == 0.0
+
+
+# wave204: the flat tap covers the whole gate now - any pad up to (k-1)/2
+# (output plane a sub-rectangle of the input plane), non-square 3/5/7 x 3/5/7
+# kernels, and OG 9..16 as two 8-accumulator passes.  Measured through the
+# public entry, ms (old -> new): k3 pad0 34x34 g16 og4 32.9 -> 8.1, 56x56 g8
+# og8 61.0 -> 18.9, 64x64 g8 og8 79.2 -> 19.1, k5 pad0 34x34 20.1 -> 8.9,
+# k(3,5) pad(1,2) 34x34 g16 og4 270 -> 8.7, k(5,3) pad(2,1) 28x28 g16 og2
+# 43.6 -> 2.5, k(3,7) pad(1,3) 32x32 g8 og4 50.6 -> 3.5, og16 56x56 43.3 ->
+# 18.1, og12 32x32 20.4 -> 4.2, og16 28x28 14.8 -> 4.3.
+@pytest.mark.parametrize("shape,oc,groups,kh,kw,ph,pw,bias", [
+    ((2, 64, 34, 34), 64, 16, 3, 3, 0, 0, False),   # pad 0, OH < IH
+    ((2, 64, 34, 34), 64, 16, 3, 3, 0, 0, True),
+    ((2, 64, 64, 64), 64, 8, 3, 3, 0, 0, False),    # pad 0, plane 64
+    ((2, 32, 32, 32), 16, 8, 3, 3, 0, 0, False),    # pad 0, OG 2
+    ((2, 64, 34, 34), 64, 16, 5, 5, 0, 0, False),   # k5 pad 0
+    ((2, 64, 34, 34), 64, 16, 5, 5, 1, 1, False),   # k5 pad 1 (below centre)
+    ((2, 64, 34, 34), 64, 16, 3, 5, 1, 2, False),   # non-square, same size
+    ((2, 64, 28, 28), 32, 16, 5, 3, 2, 1, False),
+    ((2, 64, 32, 32), 32, 8, 3, 7, 1, 3, False),
+    ((2, 64, 30, 26), 32, 8, 3, 5, 0, 1, True),     # non-square, pad 0 row
+    ((2, 64, 56, 56), 64, 4, 3, 3, 1, 1, False),    # OG 16, two passes
+    ((2, 64, 32, 32), 96, 8, 3, 3, 1, 1, False),    # OG 12, two passes
+    ((2, 128, 28, 28), 128, 8, 3, 3, 1, 1, False),  # OG 16, CG 16
+    ((2, 36, 28, 28), 72, 6, 3, 3, 1, 1, True),     # OG 12, CG 6
+])
+def test_flatg_forward_matches_oracle(shape, oc, groups, kh, kw, ph, pw, bias):
+    n, c, h, w = shape
+    gen = torch.Generator().manual_seed(41)
+    x = torch.randn(shape, generator=gen)
+    wt = torch.randn((oc, c // groups, kh, kw), generator=gen) * 0.1
+    b = (torch.randn(oc, generator=gen) * 0.1) if bias else None
+    old = os.environ.get(KNOB_GFG)
+    outs = {}
+    try:
+        with flag_gems.use_gems():
+            for arm in ("0", "1"):
+                os.environ[KNOB_GFG] = arm
+                outs[arm] = F.conv2d(x, wt, b, stride=1, padding=(ph, pw),
+                                     groups=groups)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB_GFG, None)
+        else:
+            os.environ[KNOB_GFG] = old
+    ry = _oracle(x, wt, b, ph, pw)
+    assert outs["1"].shape == ry.shape
+    assert outs["0"].shape == ry.shape
+    assert _rel(outs["1"], ry) <= 1e-5
+    assert _rel(outs["0"], ry) <= 1e-5
+    assert outs["1"].dtype == torch.float32
+
+
+def test_flatg_16bit_carrier_matches_oracle():
+    """f16 rides the f32 carrier into the same flatg kernel."""
+    gen = torch.Generator().manual_seed(43)
+    x = (torch.randn((2, 64, 34, 34), generator=gen) * 0.5).to(torch.float16)
+    wt = (torch.randn((64, 4, 3, 3), generator=gen) * 0.25).to(torch.float16)
+    with flag_gems.use_gems():
+        y = F.conv2d(x, wt, None, stride=1, padding=0, groups=16)
+    ry = _oracle(x, wt, None, 0)
+    assert y.dtype == torch.float16
+    assert _rel(y, ry) <= 5e-3
+
+
+def test_flatg_controls_are_bitwise_unchanged():
+    """Same-size square cells keep flatn: the GFG knob must not touch them."""
+    gen = torch.Generator().manual_seed(47)
+    cases = [((4, 64, 56, 56), (64, 8, 3, 3), 1, 8),
+             ((8, 64, 32, 32), (64, 4, 3, 3), 1, 16),
+             ((2, 64, 32, 32), (64, 4, 7, 7), 3, 16)]
+    old = os.environ.get(KNOB_GFG)
+    try:
+        with flag_gems.use_gems():
+            for shape, wshape, p, groups in cases:
+                x = torch.randn(shape, generator=gen)
+                wt = torch.randn(wshape, generator=gen) * 0.1
+                outs = {}
+                for arm in ("0", "1"):
+                    os.environ[KNOB_GFG] = arm
+                    outs[arm] = F.conv2d(x, wt, None, stride=1, padding=p,
+                                         groups=groups)
+                assert torch.equal(outs["0"], outs["1"]), (shape, wshape)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB_GFG, None)
+        else:
+            os.environ[KNOB_GFG] = old
+
+
+def test_flatg_declines_are_bitwise_unchanged():
+    """Shapes outside the widened gate must not move with the knob."""
+    gen = torch.Generator().manual_seed(53)
+    x = torch.randn((4, 64, 32, 32), generator=gen)
+    cases = [((64, 16, 4, 4), 1, 4),      # k4
+             ((64, 16, 3, 3), 2, 4),      # pad above the centre
+             ((432, 8, 3, 3), 1, 8)]      # OG 54 -> rejected by og <= 16
+    old = os.environ.get(KNOB_GFG)
+    try:
+        with flag_gems.use_gems():
+            for wshape, p, groups in cases:
+                wt = torch.randn(wshape, generator=gen) * 0.1
+                outs = {}
+                for arm in ("0", "1"):
+                    os.environ[KNOB_GFG] = arm
+                    outs[arm] = F.conv2d(x, wt, None, stride=1, padding=p,
+                                         groups=groups)
+                assert torch.equal(outs["0"], outs["1"]), (wshape, p)
+    finally:
+        if old is None:
+            os.environ.pop(KNOB_GFG, None)
+        else:
+            os.environ[KNOB_GFG] = old

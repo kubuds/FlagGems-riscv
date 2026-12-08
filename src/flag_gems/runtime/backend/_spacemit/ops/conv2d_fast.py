@@ -267,6 +267,7 @@ _ROUTE_ENV_KEYS = (
     "FLAGGEMS_SPACEMIT_CONV_1X1S2G", "FLAGGEMS_SPACEMIT_CONV_STEM",
     "FLAGGEMS_SPACEMIT_CONV_IM2COL3", "FLAGGEMS_SPACEMIT_CONV_OG1",
     "FLAGGEMS_SPACEMIT_CONV_GTAP", "FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT",
+    "FLAGGEMS_SPACEMIT_CONV_GFG", "FLAGGEMS_SPACEMIT_CONV_GFG_CHUNK",
 )
 _ROUTE_CACHE = {}
 _ROUTE_CACHE_MAX = 1024
@@ -3375,18 +3376,21 @@ def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
     cg, og = c // groups, oc // groups
     if cg not in (2, 3, 4, 6, 8, 16) or not (2 <= og <= 16):
         return False
-    if kh != kw or kh not in (3, 5, 7) or sh != 1 or sw != 1 or dh != 1 or dw != 1:
+    if kh not in (3, 5, 7) or kw not in (3, 5, 7) or sh != 1 or sw != 1 or dh != 1 or dw != 1:
         return False
-    if ph != pw:
+    # wave204: the flat tap now indexes the input plane and drops the KH-1 /
+    # KW-1 rows and columns past the output rectangle at the store, so the
+    # output plane may be a sub-rectangle of the input plane (any pad up to
+    # the centre) and the kernel need not be square.  Pads above the centre
+    # (output larger than input) stay out.
+    if not (0 <= ph <= (kh - 1) // 2 and 0 <= pw <= (kw - 1) // 2):
         return False
-    # wave197: 5x5 / 7x7 same-size groups measure 4-110x on the flat tap
-    # kernel, but only for OG 2..8 (that kernel names at most eight
-    # accumulators); wider groups keep the 3x3-only envelope.
-    if kh == 3:
-        if ph > 1:
-            return False
-    elif ph != (kh - 1) // 2 or og > 8:
-        return False
+    same_size = ph == (kh - 1) // 2 and pw == (kw - 1) // 2
+    flatn_ok = (same_size and kh == kw and og <= 8
+                and _env_str("FLAGGEMS_SPACEMIT_CONV_GFN", "1") != "0")
+    flatg_ok = (_env_str("FLAGGEMS_SPACEMIT_CONV_GFG", "1") != "0"
+                and _env_str("FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT", "1") != "0")
+    flat_ok = flatn_ok or flatg_ok
     if oh * ow < 256:
         return False
     # wave196: the MAC floor was 1<<20, which left CG 2/3 at 32x32 (288-576k)
@@ -3405,22 +3409,27 @@ def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
     # bands fall back to (dense block-diagonal or the im2col fallback) it
     # measured 3.3-35x on 20 cells - k3 56x56 cg6 og6 72.3 -> 2.1, cg8 og8
     # c64 42.7 -> 7.3, c32 12.1 -> 2.2, cg16 og8 28x28 45.9 -> 4.4, k5 56x56
-    # cg6 og6 155.6 -> 4.9, k7 258.3 -> 10.3.  The bands therefore only
-    # constrain the padded-plane route; og > 8 keeps them everywhere because
-    # the flat kernel names at most eight accumulators.
-    # FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT=0 restores the old bands for A/B.
-    flat_ok = (ph == pw == (kh - 1) // 2 and og <= 8
-               and _env_str("FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT", "1") != "0"
-               and _env_str("FLAGGEMS_SPACEMIT_CONV_GFN", "1") != "0")
-    if cg in (2, 3, 6) and og > 4 and not flat_ok:
-        return False
-    if cg == 4 and og > 8:
-        return False
-    if cg == 16 and (og not in (2, 4) or oh * ow < (2048 if og == 2 else 1024)):
-        if not flat_ok:
+    # cg6 og6 155.6 -> 4.9, k7 258.3 -> 10.3.
+    # wave204: the flat route now covers every geometry the gate admits (pad
+    # up to the centre, non-square k, og up to 16 through two passes), so the
+    # bands below only apply when the flat route is switched off for A/B;
+    # with FLAGGEMS_SPACEMIT_CONV_GFG=0 they reproduce the wave203 gate.
+    # FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT=0 restores the old bands too.
+    if not flat_ok:
+        if kh != kw or og > 8:
             return False
-    if cg == 8 and og > 4 and (c < 96 or oh * ow < 512) and not flat_ok:
-        return False
+        if kh == 3:
+            if ph > 1:
+                return False
+        elif ph != (kh - 1) // 2:
+            return False
+        if cg in (2, 3, 6) and og > 4:
+            return False
+        if cg == 16 and (og not in (2, 4)
+                         or oh * ow < (2048 if og == 2 else 1024)):
+            return False
+        if cg == 8 and og > 4 and (c < 96 or oh * ow < 512):
+            return False
     if _env_str("FLAGGEMS_SPACEMIT_CONV_GTAP", "1") == "0":
         return False
     return True

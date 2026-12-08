@@ -2451,6 +2451,217 @@ def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     return y
 
 
+# wave204: the flat tap route had two hard assumptions hidden in one gate -
+# pad == (k-1)/2 (so the output plane is the input plane) and KH == KW.  A pad
+# below the centre makes the output plane a sub-rectangle of the input plane,
+# and the natural generalisation is to keep the flat index on the INPUT plane:
+# every tap offset stays a constant, the last KH-1 rows / KW-1 columns compute
+# garbage that the store mask drops, and a non-square kernel only changes
+# KH/KW.  The cost is IH*IW/(OH*OW) of extra MACs (1.04x for k3 pad0 at 64,
+# 1.13x at 34, 1.28x for k5 pad0 at 34).
+#
+# Why the compact region is written with a masked store instead of a full
+# plane plus a rectangular copy: under flag_gems.use_gems() a strided
+# ``y.copy_(full[:, :, :oh, :ow])`` is dispatched to the FlagGems pointwise
+# copy kernel and costs 31 ms on (8,64,54,54) against 0.6 ms of aten copy
+# outside the context - the full-plane route measured 46 ms through the public
+# entry.  The masked store loses vectorisation (PtrAnalysis leaves it a plain
+# tt.store) but only costs ~4 ms, so the compact route is 19.6 ms there.
+# Same-size cells (COMPACT=0) keep the unmasked store.
+#
+# Measured through the public entry, old -> new, ms: k3 pad0 34x34 g16 og4
+# 32.9 -> 8, 56x56 g8 og8 60.6 -> 19.6, 64x64 g8 og8 77.0 -> 19.8, 28x28 g16
+# og8 15.6 -> 3.4, k5 pad0 34x34 g16 og4 20.2 -> 13.6 (k5 pays its 1.28x of
+# extra taps), k(3,5) pad(1,2) 34x34 g16 og4 276.6 -> 8.7, k(5,3) pad(2,1)
+# 28x28 g16 og2 44.4 -> 2.8, k(3,7) pad(1,3) 32x32 g8 og4 49.7 -> 3.4.  OG
+# 9..16 runs ceil(og/8) passes of at most 8 accumulators (a 16-accumulator
+# build measured 1.06-1.15x slower): og16 56x56 43.4 -> 17.7, og12 32x32
+# 20.1 -> 4.1, og16 28x28 14.9 -> 4.3.
+@triton.jit
+def _fwd_flatg_kernel(
+    XP, W, BIAS, Y,
+    G: tl.constexpr, OGT: tl.constexpr, OG: tl.constexpr, OGOFF: tl.constexpr,
+    IC: tl.constexpr, P: tl.constexpr, IW: tl.constexpr, IH: tl.constexpr,
+    OH: tl.constexpr, OW: tl.constexpr,
+    PH: tl.constexpr, PW: tl.constexpr,
+    KH: tl.constexpr, KW: tl.constexpr, CHUNK: tl.constexpr,
+    COMPACT: tl.constexpr, HAS_BIAS: tl.constexpr, GUARD: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    g = ng % G
+    KK: tl.constexpr = KH * KW
+    base = tl.program_id(1) * CHUNK
+    if P % CHUNK != 0:
+        base = tl.minimum(base, P - CHUNK)
+    idx = base + tl.arange(0, CHUNK)
+    c = idx % IW
+    rr = idx // IW
+    xbase = XP + GUARD + ng * IC * IH * IW
+    a0 = tl.zeros((CHUNK,), tl.float32)
+    a1 = tl.zeros((CHUNK,), tl.float32)
+    a2 = tl.zeros((CHUNK,), tl.float32)
+    a3 = tl.zeros((CHUNK,), tl.float32)
+    a4 = tl.zeros((CHUNK,), tl.float32)
+    a5 = tl.zeros((CHUNK,), tl.float32)
+    a6 = tl.zeros((CHUNK,), tl.float32)
+    a7 = tl.zeros((CHUNK,), tl.float32)
+    for ky in tl.static_range(KH):
+        rk = rr + ky - PH
+        rmv = ((rk >= 0) & (rk < IH)).to(tl.float32)
+        off = (ky - PH) * IW
+        for kx in tl.static_range(KW):
+            if kx == PW:
+                mfv = rmv
+            else:
+                if kx < PW:
+                    mf = c >= (PW - kx)
+                else:
+                    mf = c < IW - (kx - PW)
+                mfv = rmv * mf.to(tl.float32)
+            offk = off + (kx - PW)
+            for ic in range(IC):
+                xv = tl.load(xbase + ic * IH * IW + idx + offk) * mfv
+                wb = W + ((g * OGT + OGOFF) * IC + ic) * KK + ky * KW + kx
+                a0 += tl.load(wb) * xv
+                if OG > 1:
+                    a1 += tl.load(wb + IC * KK) * xv
+                if OG > 2:
+                    a2 += tl.load(wb + 2 * IC * KK) * xv
+                if OG > 3:
+                    a3 += tl.load(wb + 3 * IC * KK) * xv
+                if OG > 4:
+                    a4 += tl.load(wb + 4 * IC * KK) * xv
+                if OG > 5:
+                    a5 += tl.load(wb + 5 * IC * KK) * xv
+                if OG > 6:
+                    a6 += tl.load(wb + 6 * IC * KK) * xv
+                if OG > 7:
+                    a7 += tl.load(wb + 7 * IC * KK) * xv
+    if HAS_BIAS:
+        bb = BIAS + g * OGT + OGOFF
+        a0 += tl.load(bb)
+        if OG > 1:
+            a1 += tl.load(bb + 1)
+        if OG > 2:
+            a2 += tl.load(bb + 2)
+        if OG > 3:
+            a3 += tl.load(bb + 3)
+        if OG > 4:
+            a4 += tl.load(bb + 4)
+        if OG > 5:
+            a5 += tl.load(bb + 5)
+        if OG > 6:
+            a6 += tl.load(bb + 6)
+        if OG > 7:
+            a7 += tl.load(bb + 7)
+    yb = Y + (ng * OGT + OGOFF) * (OH * OW if COMPACT else P)
+    if COMPACT:
+        # the output plane is a sub-rectangle of the input plane: drop the
+        # KH-1 / KW-1 rows and columns the flat index still computes
+        oidx = rr * OW + c
+        sm = (rr < OH) & (c < OW)
+        tl.store(yb + oidx, a0, mask=sm)
+        if OG > 1:
+            tl.store(yb + OH * OW + oidx, a1, mask=sm)
+        if OG > 2:
+            tl.store(yb + 2 * OH * OW + oidx, a2, mask=sm)
+        if OG > 3:
+            tl.store(yb + 3 * OH * OW + oidx, a3, mask=sm)
+        if OG > 4:
+            tl.store(yb + 4 * OH * OW + oidx, a4, mask=sm)
+        if OG > 5:
+            tl.store(yb + 5 * OH * OW + oidx, a5, mask=sm)
+        if OG > 6:
+            tl.store(yb + 6 * OH * OW + oidx, a6, mask=sm)
+        if OG > 7:
+            tl.store(yb + 7 * OH * OW + oidx, a7, mask=sm)
+    else:
+        tl.store(yb + idx, a0)
+        if OG > 1:
+            tl.store(yb + P + idx, a1)
+        if OG > 2:
+            tl.store(yb + 2 * P + idx, a2)
+        if OG > 3:
+            tl.store(yb + 3 * P + idx, a3)
+        if OG > 4:
+            tl.store(yb + 4 * P + idx, a4)
+        if OG > 5:
+            tl.store(yb + 5 * P + idx, a5)
+        if OG > 6:
+            tl.store(yb + 6 * P + idx, a6)
+        if OG > 7:
+            tl.store(yb + 7 * P + idx, a7)
+
+
+def fwd_group_flatg(input, weight, bias, pad_h, pad_w, oh, ow, groups):
+    """wave204: flat group taps, any pad <= (k-1)/2 and any 3/5/7 x 3/5/7 k.
+
+    Same guarded flat copy and constant tap offsets as fwd_group_flatn; the
+    flat index covers the input plane and the store mask drops the rows and
+    columns outside the output rectangle.  OG 9..16 runs ceil(og/8) passes,
+    each with at most eight accumulators.
+    FLAGGEMS_SPACEMIT_CONV_GFG=0 pins the old route, GFG_CHUNK overrides the
+    block width.
+    """
+    n, c, ih, iw = input.shape
+    oc = weight.shape[0]
+    cg = c // groups
+    og = oc // groups
+    kh, kw = weight.shape[2], weight.shape[3]
+    p = ih * iw
+    # deepest tap excursion past a plane edge: PH rows and PW columns on
+    # either side, plus one 64-element block of alignment
+    guard = (((max(pad_h, kh - 1 - pad_h) * iw + max(pad_w, kw - 1 - pad_w)
+               + 64 + 63) // 64) * 64)
+    if not input.is_contiguous():
+        input = input.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    if bias is not None and not bias.is_contiguous():
+        bias = bias.contiguous()
+    numel = n * groups * cg * p
+    xp = _dx_guard_buffer(input.device, torch.float32, numel, guard)
+    with torch_device_fn.device(input.device):
+        _dx_guard_copy(input, xp[guard:guard + numel])
+    compact = oh != ih or ow != iw
+    y = torch.empty((n, oc, oh, ow), dtype=torch.float32,
+                    device=input.device)
+    pp = 1 << (p.bit_length() - 1)
+    chunk = int(os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFG_CHUNK", "0"))
+    if chunk <= 0:
+        chunk = 512 if p <= 1024 else 1024
+    chunk = min(chunk, pp)
+    for off in range(0, og, 8):
+        cnt = min(8, og - off)
+        with torch_device_fn.device(input.device):
+            _fwd_flatg_kernel[(n * groups, triton.cdiv(p, chunk))](
+                xp,
+                weight,
+                bias if bias is not None else weight,
+                y,
+                G=groups,
+                OGT=og,
+                OG=cnt,
+                OGOFF=off,
+                IC=cg,
+                P=p,
+                IW=iw,
+                IH=ih,
+                OH=oh,
+                OW=ow,
+                PH=pad_h,
+                PW=pad_w,
+                KH=kh,
+                KW=kw,
+                CHUNK=chunk,
+                COMPACT=compact,
+                HAS_BIAS=(bias is not None),
+                GUARD=guard,
+                num_warps=2,
+            )
+    return y
+
+
 def fwd_group_flat4(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     """wave190: OG == 4, 3x3, pad <= 1, IH/IW powers of two, f32 only."""
     n, c, ih, iw = input.shape
@@ -2548,8 +2759,8 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     the 34-wide rows, while the fill+copy pair measures 0.9 ms there and
     5.1 ms at 56x56.
 
-    Gate (caller checks it): stride 1, dilation 1, k = 3 at pad <= 1 or
-    k = 5/7 at pad = (k-1)/2, CG in {2,3,4,6,8,16}, 2 <= OG <= 16, f32.
+    Gate (caller checks it): stride 1, dilation 1, k = kh x kw in 3/5/7 x
+    3/5/7 at pad <= (k-1)/2, CG in {2,3,4,6,8,16}, 2 <= OG <= 16, f32.
     """
     n, c, ih, iw = input.shape
     oc = weight.shape[0]
@@ -2595,6 +2806,26 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN", "1") != "0"
     ):
         return fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow,
+                               groups)
+    # wave204: flat taps for the geometries flatn does not cover - pad below
+    # the centre (the output plane is a sub-rectangle of the input plane),
+    # non-square 3x5 / 5x3 / 3x7 kernels, and OG 9..16 in two 8-accumulator
+    # passes.  Same guarded flat copy; the flat index stays on the input
+    # plane, so every tap offset is still a constant.
+    khg = weight.shape[2]
+    kwg = weight.shape[3]
+    if (
+        2 <= og <= 16
+        and khg in (3, 5, 7)
+        and kwg in (3, 5, 7)
+        and ih >= 8
+        and iw >= 8
+        and 0 <= pad_h <= (khg - 1) // 2
+        and 0 <= pad_w <= (kwg - 1) // 2
+        and input.dtype == torch.float32
+        and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFG", "1") != "0"
+    ):
+        return fwd_group_flatg(input, weight, bias, pad_h, pad_w, oh, ow,
                                groups)
     ogp = triton.next_power_of_2(og)
     w2 = iw + 2 * pad_w
