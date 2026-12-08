@@ -230,18 +230,25 @@ def test_flat4_forward_matches_oracle(shape, oc, groups):
     x = torch.randn(shape, generator=gen)
     wt = torch.randn((oc, shape[1] // groups, 3, 3), generator=gen) * 0.1
     old = os.environ.get(KNOB_GF4)
+    old_g = os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN_GUARD")
     outs = {}
     try:
         with flag_gems.use_gems():
             for arm in ("0", "1"):
                 os.environ[KNOB_GF4] = arm
+                # wave202: the guarded flatn build takes these cells whenever
+                # it is on, so pin it off here to keep the wave190 kernel
+                # itself under test
+                os.environ["FLAGGEMS_SPACEMIT_CONV_GFN_GUARD"] = "0"
                 outs[arm] = F.conv2d(x, wt, None, stride=1, padding=1,
                                      groups=groups)
     finally:
-        if old is None:
-            os.environ.pop(KNOB_GF4, None)
-        else:
-            os.environ[KNOB_GF4] = old
+        for k, v in ((KNOB_GF4, old),
+                     ("FLAGGEMS_SPACEMIT_CONV_GFN_GUARD", old_g)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     ry = _oracle(x, wt, None, 1)
     assert _rel(outs["1"], ry) <= 1e-5
     assert _rel(outs["0"], ry) <= 1e-5
@@ -365,3 +372,103 @@ def test_flatn_declines_keep_the_wave189_kernel():
             os.environ.pop(KNOB_GFN, None)
         else:
             os.environ[KNOB_GFN] = old
+
+
+# wave202: the flat forward routes read the input off one contiguous copy with
+# GUARD zeros at each end instead of filling a padded plane.  The taps keep
+# their wave189 order, so the two builds must agree bit for bit.
+KNOB_GFN_GUARD = "FLAGGEMS_SPACEMIT_CONV_GFN_GUARD"
+
+
+@pytest.mark.parametrize("shape,cg,oc,groups,k,p,bias", [
+    ((8, 64, 32, 32), 4, 64, 16, 3, 1, False),    # pow2, the flat4 cell
+    ((8, 64, 28, 28), 4, 64, 16, 3, 1, False),
+    ((4, 64, 56, 56), 4, 64, 16, 3, 1, True),
+    ((2, 64, 96, 96), 4, 64, 16, 3, 1, False),    # non-pow2 plane
+    ((4, 64, 33, 31), 4, 64, 16, 3, 1, False),    # odd plane
+    ((2, 32, 64, 64), 4, 16, 8, 3, 1, False),     # og 2
+    ((4, 64, 56, 56), 4, 64, 16, 5, 2, False),
+    ((2, 16, 24, 24), 4, 16, 4, 7, 3, False),
+])
+def test_flatn_guard_matches_the_padded_plane(shape, cg, oc, groups, k, p,
+                                              bias):
+    gen = torch.Generator().manual_seed(23)
+    x = torch.randn(shape, generator=gen)
+    wt = torch.randn((oc, cg, k, k), generator=gen) * 0.1
+    b = (torch.randn(oc, generator=gen) * 0.1) if bias else None
+    old = os.environ.get(KNOB_GFN_GUARD)
+    old4 = os.environ.get("FLAGGEMS_SPACEMIT_CONV_GF4")
+    outs = {}
+    try:
+        with flag_gems.use_gems():
+            # wave202: with the guard off the og==4 pow2 cells fall back to the
+            # wave190 flat4 kernel, not to the plane build, so pin flat4 off
+            os.environ["FLAGGEMS_SPACEMIT_CONV_GF4"] = "0"
+            for arm in ("1", "0"):
+                os.environ[KNOB_GFN_GUARD] = arm
+                outs[arm] = F.conv2d(x, wt, b, stride=1, padding=p,
+                                     groups=groups)
+    finally:
+        for k, v in ((KNOB_GFN_GUARD, old),
+                     ("FLAGGEMS_SPACEMIT_CONV_GF4", old4)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    ry = _oracle(x, wt, b, p)
+    assert _rel(outs["1"], ry) <= 1e-5
+    assert torch.equal(outs["1"], outs["0"])
+
+
+def test_guard_supersedes_flat4_on_pow2_og4():
+    """OG 4 / pow2 / k3 / pad 1 goes through the flatn guard kernel, not flat4.
+
+    Same route as the flatn arm behind GF4=0 (bitwise), and a different
+    accumulation order than the wave190 kernel (which the guard knob restores).
+    """
+    gen = torch.Generator().manual_seed(29)
+    x = torch.randn((8, 64, 32, 32), generator=gen)
+    wt = torch.randn((64, 4, 3, 3), generator=gen) * 0.1
+    knobs = ("FLAGGEMS_SPACEMIT_CONV_GF4", KNOB_GFN_GUARD)
+    old = {k: os.environ.get(k) for k in knobs}
+    outs = {}
+    try:
+        with flag_gems.use_gems():
+            for name, gf4, guard in (("guard", "1", "1"),
+                                     ("flatn", "0", "1"),
+                                     ("flat4", "1", "0")):
+                os.environ[knobs[0]] = gf4
+                os.environ[knobs[1]] = guard
+                outs[name] = F.conv2d(x, wt, None, stride=1, padding=1,
+                                      groups=16)
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    assert torch.equal(outs["guard"], outs["flatn"])
+    assert _rel(outs["guard"], outs["flat4"]) <= 1e-5
+
+
+def test_guard_buffer_is_zeroed_and_reused():
+    """The cached guard stack keeps its zero ends and is not reallocated."""
+    conv_ops = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    dev = torch.device("cpu")
+    b1 = conv_ops._dx_guard_buffer(dev, torch.float32, 1024, 128)
+    b2 = conv_ops._dx_guard_buffer(dev, torch.float32, 1024, 128)
+    assert b1 is b2 and b1.numel() == 1280
+    assert float(b1[:128].abs().max()) == 0.0
+    assert float(b1[-128:].abs().max()) == 0.0
+
+    gen = torch.Generator().manual_seed(37)
+    x = torch.randn((2, 16, 28, 28), generator=gen)
+    wt = torch.randn((16, 4, 3, 3), generator=gen) * 0.1
+    with flag_gems.use_gems():
+        F.conv2d(x, wt, None, stride=1, padding=1, groups=4)
+    b3 = conv_ops._dx_guard_buffer(dev, torch.float32, 2 * 4 * 4 * 28 * 28,
+                                   ((2 * 28 + 3 + 63) // 64) * 64)
+    guard = ((2 * 28 + 3 + 63) // 64) * 64
+    assert float(b3[:guard].abs().max()) == 0.0
+    assert float(b3[-guard:].abs().max()) == 0.0

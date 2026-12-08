@@ -1818,6 +1818,8 @@ def _dx_guard_chunk(p):
 # stack is allocated zeroed once per shape and reused; the per-call cost of
 # the route drops to one memcpy of dY (0.25 ms for the 2 MB at 32x32 against
 # 0.68 for empty + two guard fills + aten copy_ under flag_gems.enable()).
+# wave202: the grouped forward shares this cache (same key), so the cap covers
+# two routes x two shapes before it thrashes.
 _DX_GUARD_BUFS = {}
 
 
@@ -1825,7 +1827,7 @@ def _dx_guard_buffer(device, dtype, numel, guard):
     key = (str(device), dtype, numel, guard)
     buf = _DX_GUARD_BUFS.get(key)
     if buf is None:
-        if len(_DX_GUARD_BUFS) >= 4:
+        if len(_DX_GUARD_BUFS) >= 8:
             _DX_GUARD_BUFS.clear()
         buf = torch.zeros(2 * guard + numel, dtype=dtype, device=device)
         _DX_GUARD_BUFS[key] = buf
@@ -2245,6 +2247,7 @@ def _fwd_flatn_kernel(
     PT: tl.constexpr, PH: tl.constexpr, PW: tl.constexpr,
     KH: tl.constexpr, KW: tl.constexpr, CHUNK: tl.constexpr,
     POW2W: tl.constexpr, HAS_BIAS: tl.constexpr,
+    GUARDED: tl.constexpr, IH: tl.constexpr, GUARD: tl.constexpr,
 ):
     ng = tl.program_id(0)
     g = ng % G
@@ -2257,7 +2260,15 @@ def _fwd_flatn_kernel(
         c = idx & (IW - 1)
     else:
         c = idx % IW
-    xbase = XP + ng * IC * LS
+    if GUARDED:
+        # wave202: one contiguous copy of the whole stack with GUARD zeros at
+        # each end.  A tap that leaves the plane lands on the neighbouring
+        # plane's real values or on the guard, so its lane is zeroed by the
+        # row mask below instead of by a padded plane.
+        xbase = XP + GUARD + ng * IC * LS
+        rr = idx // IW
+    else:
+        xbase = XP + ng * IC * LS
     a0 = tl.zeros((CHUNK,), tl.float32)
     if OG > 1:
         a1 = tl.zeros((CHUNK,), tl.float32)
@@ -2275,18 +2286,34 @@ def _fwd_flatn_kernel(
         a7 = tl.zeros((CHUNK,), tl.float32)
     # tap order (ky, kx, ic) is the wave189 kernel's, so the sum is bit-identical
     for ky in tl.static_range(KH):
+        if GUARDED:
+            off = (ky - PH) * IW
+            rk = rr + ky - PH
+            rmv = ((rk >= 0) & (rk < IH)).to(tl.float32)
+        else:
+            off = (ky - PH + PT) * IW
         for kx in tl.static_range(KW):
-            off = (ky - PH + PT) * IW + (kx - PW)
-            if kx != PW:
-                mf = c >= 0
-                if kx < PW:
-                    mf = c >= (PW - kx)
+            offk = off + (kx - PW)
+            if GUARDED:
+                if kx == PW:
+                    mfv = rmv
                 else:
-                    mf = c < IW - (kx - PW)
-                mfv = mf.to(tl.float32)
-            for ic in range(IC):
-                xv = tl.load(xbase + ic * LS + idx + off)
+                    cm = c + (kx - PW) >= 0
+                    cm = cm & (c + (kx - PW) < IW)
+                    # the bool-and-then-cast form of this mask costs 2x on this
+                    # backend (56x56 14.3 against 5.8 ms); rmv * cm is fine
+                    mfv = rmv * cm.to(tl.float32)
+            else:
                 if kx != PW:
+                    mf = c >= 0
+                    if kx < PW:
+                        mf = c >= (PW - kx)
+                    else:
+                        mf = c < IW - (kx - PW)
+                    mfv = mf.to(tl.float32)
+            for ic in range(IC):
+                xv = tl.load(xbase + ic * LS + idx + offk)
+                if GUARDED or kx != PW:
                     xv = xv * mfv
                 wb = W + (g * OG * IC + ic) * KK + ky * KW + kx
                 a0 += tl.load(wb) * xv
@@ -2360,8 +2387,7 @@ def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
         weight = weight.contiguous()
     if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
-    xp = torch.empty((n * groups, cg, ls), dtype=torch.float32,
-                     device=input.device)
+    xp = None
     pp = 1 << (p.bit_length() - 1)
     blk = min(1024, pp)
     chunk = int(os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN_CHUNK", "0"))
@@ -2372,11 +2398,30 @@ def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
         # 0.93).  Chunks above 2048 lose on every cell tried.
         chunk = 512 if p <= 1024 else 1024
     chunk = min(chunk, pp)
-    with torch_device_fn.device(input.device):
-        _fill_scalar_kernel[(triton.cdiv(xp.numel(), 8192),)](
-            xp, xp.numel(), 0.0, BLOCK=8192)
-        _flat_copy_kernel[(n * groups * cg, triton.cdiv(p, blk))](
-            xp, input, DN=ls, SN=p, DOFF=pt * iw, BLOCK=blk, num_warps=2)
+    # wave202: one contiguous copy of the whole stack into a guarded buffer -
+    # the plane fill disappears and the copy runs at 7 GB/s instead of the
+    # 1.1-1.4 GB/s of fill + _flat_copy_kernel.  The taps below then read
+    # constant flat offsets and mask the lanes that leave the plane.
+    # FLAGGEMS_SPACEMIT_CONV_GFN_GUARD=0 restores the padded plane.
+    guarded = os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN_GUARD", "1") != "0"
+    guard = 0
+    ls_k = ls
+    if guarded:
+        # deepest tap excursion is PH*IW + PW elements past either end
+        guard = ((pt * iw + kw + 63) // 64) * 64
+        numel = n * groups * cg * p
+        xp = _dx_guard_buffer(input.device, torch.float32, numel, guard)
+        with torch_device_fn.device(input.device):
+            _dx_guard_copy(input, xp[guard:guard + numel])
+        ls_k = p
+    else:
+        xp = torch.empty((n * groups, cg, ls), dtype=torch.float32,
+                         device=input.device)
+        with torch_device_fn.device(input.device):
+            _fill_scalar_kernel[(triton.cdiv(xp.numel(), 8192),)](
+                xp, xp.numel(), 0.0, BLOCK=8192)
+            _flat_copy_kernel[(n * groups * cg, triton.cdiv(p, blk))](
+                xp, input, DN=ls, SN=p, DOFF=pt * iw, BLOCK=blk, num_warps=2)
     y = torch.empty((n, oc, oh, ow), dtype=torch.float32, device=input.device)
     with torch_device_fn.device(input.device):
         _fwd_flatn_kernel[(n * groups, triton.cdiv(p, chunk))](
@@ -2389,7 +2434,7 @@ def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
             IC=cg,
             P=p,
             IW=iw,
-            LS=ls,
+            LS=ls_k,
             PT=pt,
             PH=pad_h,
             PW=pad_w,
@@ -2398,6 +2443,9 @@ def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
             CHUNK=chunk,
             POW2W=(iw == triton.next_power_of_2(iw)),
             HAS_BIAS=(bias is not None),
+            GUARDED=guarded,
+            IH=ih,
+            GUARD=guard,
             num_warps=2,
         )
     return y
@@ -2511,6 +2559,9 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     # power-of-two planes.  wave197 kept this branch first: the masked flat
     # kernel below ties it at 64x64 (23.79 against 23.52) and is 4% behind at
     # 32x32, so there is nothing to gain by taking these cells over.
+    # wave202: with the guarded build on, the flatn kernel below takes these
+    # cells anyway - flat4's border kernel alone costs 2.8 ms at 32x32 against
+    # a 3.6 ms tap kernel.  FLAGGEMS_SPACEMIT_CONV_GFN_GUARD=0 keeps flat4.
     if (
         og == 4
         and cg >= 4
@@ -2524,6 +2575,7 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
         and pad_w == 1
         and input.dtype == torch.float32
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GF4", "1") != "0"
+        and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN_GUARD", "1") == "0"
     ):
         return fwd_group_flat4(input, weight, bias, pad_h, pad_w, oh, ow,
                                groups)
