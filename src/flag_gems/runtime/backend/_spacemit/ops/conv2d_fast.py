@@ -266,7 +266,7 @@ _ROUTE_ENV_KEYS = (
     "FLAGGEMS_SPACEMIT_CONV_1X1GT", "FLAGGEMS_SPACEMIT_CONV_1X1GT16",
     "FLAGGEMS_SPACEMIT_CONV_1X1S2G", "FLAGGEMS_SPACEMIT_CONV_STEM",
     "FLAGGEMS_SPACEMIT_CONV_IM2COL3", "FLAGGEMS_SPACEMIT_CONV_OG1",
-    "FLAGGEMS_SPACEMIT_CONV_GTAP",
+    "FLAGGEMS_SPACEMIT_CONV_GTAP", "FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT",
 )
 _ROUTE_CACHE = {}
 _ROUTE_CACHE_MAX = 1024
@@ -3399,13 +3399,27 @@ def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
         return False
     if n * groups * cg * (oh + 2 * ph) * (ow + 2 * pw) * 4 > (64 << 20):
         return False
-    if cg in (2, 3, 6) and og > 4:
+    # wave203: every band below was measured against the wave189 padded-plane
+    # tap kernel.  A same-size cell (pad == (k-1)/2, og <= 8) now runs the
+    # wave197 flat kernel with the wave202 guarded build; against what these
+    # bands fall back to (dense block-diagonal or the im2col fallback) it
+    # measured 3.3-35x on 20 cells - k3 56x56 cg6 og6 72.3 -> 2.1, cg8 og8
+    # c64 42.7 -> 7.3, c32 12.1 -> 2.2, cg16 og8 28x28 45.9 -> 4.4, k5 56x56
+    # cg6 og6 155.6 -> 4.9, k7 258.3 -> 10.3.  The bands therefore only
+    # constrain the padded-plane route; og > 8 keeps them everywhere because
+    # the flat kernel names at most eight accumulators.
+    # FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT=0 restores the old bands for A/B.
+    flat_ok = (ph == pw == (kh - 1) // 2 and og <= 8
+               and _env_str("FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT", "1") != "0"
+               and _env_str("FLAGGEMS_SPACEMIT_CONV_GFN", "1") != "0")
+    if cg in (2, 3, 6) and og > 4 and not flat_ok:
         return False
     if cg == 4 and og > 8:
         return False
     if cg == 16 and (og not in (2, 4) or oh * ow < (2048 if og == 2 else 1024)):
-        return False
-    if cg == 8 and og > 4 and (c < 96 or oh * ow < 512):
+        if not flat_ok:
+            return False
+    if cg == 8 and og > 4 and (c < 96 or oh * ow < 512) and not flat_ok:
         return False
     if _env_str("FLAGGEMS_SPACEMIT_CONV_GTAP", "1") == "0":
         return False

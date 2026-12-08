@@ -24,7 +24,10 @@ Measured interleaved A/B, ms (dense -> tap): (8,64,32,32) g16 oc64 34.7 ->
 15.8, (8,64,56,56) 84.9 -> 55.3, (8,128,28,28) g16 oc128 171.5 -> 62.7,
 (8,32,32,32) g16 oc64 25.9 -> 7.2, (8,64,32,32) g8 oc16 91.9 -> 33.1,
 (8,128,32,32) g16 oc128 187.6 -> 66.9.  Regression guard: pad 2, CG 4 / OG
-16, CG 8 / OG 8 at c=64 and 16x16 stay on the old route (0.57-1.00x).
+16 and OG > 8 stay on the old route (0.57-1.00x).  wave203 lifted the cg/og
+bands for same-size cells (pad == (k-1)/2, og <= 8): the flat kernel won
+3.3-35x on every cell tried, so those bands only constrain the padded-plane
+kernel now.
 
 The oracle is a numpy float64 grouped convolution, because this backend has no
 f64 conv2d and its CPU reference path is unusably slow.
@@ -108,17 +111,26 @@ def test_gate_boundaries():
     assert _gate(2, 64, 16, 32, 32, 8)       # CG 8 / OG 2
     assert _gate(1, 16, 8, 16, 16, 4)        # 72k MACs, the new floor: 3.1 -> 0.7
 
+    # wave203: same-size cells skip the wave189 cg/og bands (they now run the
+    # flat kernel, which measured 3.3-35x against what those bands fall back
+    # to); only the padded-plane route keeps them.
+    assert _gate(8, 64, 64, 32, 32, 8)             # cg8 og8 c=64: 35.1 -> 5.0
+    assert _gate(8, 64, 64, 16, 16, 8)             # 16x16: 8.6 -> 2.6
+    assert _gate(2, 36, 36, 56, 56, 6)             # cg6 og6 k3: 73.1 -> 2.4
+    assert _gate(2, 36, 36, 56, 56, 6, k=5, p=2)   # cg6 og6 k5: 146 -> 5.4
+    assert _gate(2, 64, 64, 56, 56, 8, k=7, p=3)   # k7 same band
+    assert _gate(2, 256, 128, 28, 28, 16)          # cg16 og8: 45.9 -> 4.3
+
     # measured losses / outside the band
     assert not _gate(8, 64, 64, 32, 32, 16, p=2)   # 0.95x
     assert not _gate(8, 64, 256, 32, 32, 16)       # OG 16, 0.75x
-    assert not _gate(8, 64, 64, 32, 32, 8)         # CG 8 / OG 8 at c=64
-    assert not _gate(8, 64, 64, 16, 16, 8)         # 0.57x
+    assert not _gate(8, 64, 128, 56, 56, 8)        # og 16 keeps the old band
     assert not _gate(8, 64, 64, 14, 14, 16)        # below the pixel floor
     assert not _gate(8, 64, 64, 32, 32, 16, dtype=torch.float16)
-    # wave196: CG 16 is held to OG 4 (and OG 2 only from 2048 px up); OG 3
-    # measured 0.59x at 32x32 and 0.99x at 64x64
+    # wave203: CG 16 at OG 3/5/7 wins on the flat kernel too (32x32 og3
+    # 6.8 -> 0.8, 64x64 13.5 -> 1.4, og5/og7 11.7/12.0 -> 1.7/1.9)
     assert _gate(8, 32, 8, 32, 32, 2)              # CG 16 / OG 4
-    assert not _gate(2, 32, 6, 32, 32, 2)          # CG 16 / OG 3
+    assert _gate(2, 32, 6, 32, 32, 2)              # CG 16 / OG 3
     # kernel size and stride classes the kernel does not serve
     assert not _gate(8, 64, 64, 32, 32, 16, k=5)   # k5 needs pad 2, not 1
     assert not _gate(8, 64, 64, 32, 32, 16, s=2)
@@ -139,6 +151,12 @@ def test_gate_boundaries():
     ((2, 32, 32, 32), 64, 16, 0, True),
     ((2, 96, 28, 28), 96, 12, 1, False),
     ((4, 64, 16, 16), 32, 8, 1, False),
+    # wave203: the band the cg/og rules used to exclude now runs the flat
+    # kernel; these four cover cg8 og8, cg6 og6, cg16 og3 and cg16 og8.
+    ((4, 64, 32, 32), 64, 8, 1, False),
+    ((2, 36, 56, 56), 36, 6, 1, False),
+    ((2, 32, 32, 32), 6, 2, 1, False),
+    ((2, 256, 28, 28), 128, 16, 1, False),
 ])
 def test_forward_matches_f64(shape, oc, groups, p, bias):
     n, c, h, w = shape
@@ -199,7 +217,7 @@ def test_declined_shape_is_bitwise_unchanged():
     """Outside the gate the knob must not change a single bit."""
     gen = torch.Generator().manual_seed(5)
     x = torch.randn(8, 64, 32, 32, generator=gen)
-    wt = torch.randn(64, 8, 3, 3, generator=gen) * 0.1  # CG 8 / OG 8 at c=64
+    wt = torch.randn(64, 16, 3, 3, generator=gen) * 0.1  # CG 16 / OG 16
     old = os.environ.get(KNOB)
     outs = {}
     try:
@@ -207,7 +225,7 @@ def test_declined_shape_is_bitwise_unchanged():
             for arm in ("0", "1"):
                 os.environ[KNOB] = arm
                 outs[arm] = F.conv2d(x, wt, None, stride=1, padding=1,
-                                     groups=8)
+                                     groups=4)
     finally:
         if old is None:
             os.environ.pop(KNOB, None)
