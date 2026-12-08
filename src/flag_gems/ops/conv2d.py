@@ -429,6 +429,9 @@ def _conv2d_weight_grad_unfold(
     # stride-1 pad-1 first.  wave193 adds 5x5 pad-2, folds four output channels
     # into one program (so the nine x taps are read once per group instead of
     # once per output channel) and drops the plane copy's per-lane division.
+    # wave205: the plane layout already carries the pad (ROFF/TB), so the same
+    # kernels take any pad from 0 to the centre - only the column offsets were
+    # hard-coded to the centred pad and now travel as PW.
     # Same-process A/B against unfold + bmm: 22.6 -> 10.9 ms at
     # (8,64,32,32) g16 oc64, 51.1 -> 17.4 at (4,64,64,64), 53.5 -> 13.9 at
     # (8,128,28,28); 5x5 pad-2 51.3 -> 27.7 there.  The memory bound is the two
@@ -442,26 +445,26 @@ def _conv2d_weight_grad_unfold(
     if (
         out_c > 1
         and groups > 1
-        and kh == kw
-        and kh in (3, 5)
-        and stride == (1, 1)
-        and padding == ((kh - 1) // 2, (kw - 1) // 2)
-        and dilation == (1, 1)
-        and dtype in (torch.float32, torch.float16, torch.bfloat16)
-        and (n * (input.shape[1] + out_c * groups)
-             * (input.shape[2] + 2 * padding[0])
-             * (input.shape[3] + 2 * padding[1])
-             * (2 if dtype in (torch.float16, torch.bfloat16) else 4)
-             ) <= (256 << 20)
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT", "1") != "0"
     ):
         try:
             from flag_gems.runtime.backend._spacemit.ops.conv2d import (
+                dw_flat_applies,
                 dw_flat_taps,
             )
         except ImportError:
+            dw_flat_applies = None
             dw_flat_taps = None
-        if dw_flat_taps is not None:
+        if (
+            dw_flat_applies is not None
+            and dw_flat_applies(
+                kh, kw, stride, padding, dilation, dtype,
+                n * (input.shape[1] + out_c * groups)
+                * (input.shape[2] + 2 * padding[0])
+                * (input.shape[3] + 2 * padding[1])
+                * (2 if dtype in (torch.float16, torch.bfloat16) else 4),
+            )
+        ):
             xd = input if input.is_contiguous() else input.contiguous()
             return dw_flat_taps(
                 xd, out_grad, n, weight_c, input.shape[2], input.shape[3],
@@ -616,13 +619,18 @@ def _conv2d_input_grad_fold(
     # else reads.  The direct gather kernel writes dX (2 MB) once and is
     # 1.1-1.65x faster at every geometry measured (14.9 vs 24.5 ms at
     # (8,64,32,32) g16 oc64); see dx_direct in the spacemit backend.
+    # wave205: pad below the centre (OH < IH or OW < IW) now takes the same
+    # route - the backend embeds dY in the input plane, so the flat tap kernel
+    # covers pad 0 too; the gate asks dx_direct_applies with the real OH/OW.
     # FLAGGEMS_SPACEMIT_CONV_DX_DIRECT=0 restores the fold path.
     if (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_DIRECT", "1") != "0"
         and sh == 1
         and sw == 1
-        and oh == in_h
-        and ow == in_w
+        and oh <= in_h
+        and ow <= in_w
+        and 0 <= ph <= (kh - 1) // 2
+        and 0 <= pw <= (kw - 1) // 2
         and groups > 1
         and out_dtype in (torch.float32, torch.float16, torch.bfloat16)
     ):
@@ -640,7 +648,8 @@ def _conv2d_input_grad_fold(
         # backend instead of repeating a narrower condition here.  in_c is
         # already the per-group channel count in this function.
         if dx_direct is not None and dx_direct_applies(
-            in_c, og, in_h, in_w, kh, kw, ph, pw, out_dtype
+            in_c, og, in_h, in_w, kh, kw, ph, pw, out_dtype,
+            oh, ow, dh, dw
         ):
             return dx_direct(
                 out_grad,

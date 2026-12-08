@@ -272,7 +272,7 @@ def _ld32(ptr):
 def _dw_flat3_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
                      IC: tl.constexpr, W2: tl.constexpr, CHUNK: tl.constexpr,
                      LQ: tl.constexpr, TB: tl.constexpr, LQX: tl.constexpr,
-                     N: tl.constexpr):
+                     N: tl.constexpr, PW: tl.constexpr):
     g = tl.program_id(0)
     j = tl.program_id(1)
     oc = j // IC
@@ -292,15 +292,15 @@ def _dw_flat3_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
         xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
         for c0 in range(0, LQ, CHUNK):
             dv = _ld32(db + c0 + idx)
-            a0 += _ld32(xb + c0 + idx - 1) * dv
-            a1 += _ld32(xb + c0 + idx) * dv
-            a2 += _ld32(xb + c0 + idx + 1) * dv
-            a3 += _ld32(xb + c0 + idx + W2 - 1) * dv
-            a4 += _ld32(xb + c0 + idx + W2) * dv
-            a5 += _ld32(xb + c0 + idx + W2 + 1) * dv
-            a6 += _ld32(xb + c0 + idx + 2 * W2 - 1) * dv
-            a7 += _ld32(xb + c0 + idx + 2 * W2) * dv
-            a8 += _ld32(xb + c0 + idx + 2 * W2 + 1) * dv
+            a0 += _ld32(xb + c0 + idx - PW) * dv
+            a1 += _ld32(xb + c0 + idx + (1 - PW)) * dv
+            a2 += _ld32(xb + c0 + idx + (2 - PW)) * dv
+            a3 += _ld32(xb + c0 + idx + W2 - PW) * dv
+            a4 += _ld32(xb + c0 + idx + W2 + (1 - PW)) * dv
+            a5 += _ld32(xb + c0 + idx + W2 + (2 - PW)) * dv
+            a6 += _ld32(xb + c0 + idx + 2 * W2 - PW) * dv
+            a7 += _ld32(xb + c0 + idx + 2 * W2 + (1 - PW)) * dv
+            a8 += _ld32(xb + c0 + idx + 2 * W2 + (2 - PW)) * dv
     ob = OUT + ((g * OG + oc) * IC + ci) * 9
     tl.store(ob + 0, tl.sum(a0, 0))
     tl.store(ob + 1, tl.sum(a1, 0))
@@ -335,13 +335,35 @@ def _dw_plane_copy2d_kernel(SRC, DST, IH: tl.constexpr, IW: tl.constexpr,
     tl.store(DST + p * DROW + (r[:, None] + ROFF) * W2 + (c[None, :] + COLP),
              v, mask=m)
 
+@triton.jit
+def _dw_plane_copy2d_sub_kernel(SRC, DST, OH: tl.constexpr, OW: tl.constexpr,
+                                W2: tl.constexpr, COLP: tl.constexpr,
+                                ROFF: tl.constexpr, DROW: tl.constexpr,
+                                RB: tl.constexpr, BW: tl.constexpr):
+    """Copy an OH x OW dY plane into the padded dW plane (wave205).
+
+    Same row/column layout as _dw_plane_copy2d_kernel, but the source row
+    stride is OW (the output plane is a sub-rectangle of the input plane when
+    pad is below the centre).  Rows OH.. and columns OW.. of the destination
+    stay zero from the caller's fill.
+    """
+    p = tl.program_id(0)
+    r = tl.program_id(1) * RB + tl.arange(0, RB)
+    c = tl.arange(0, BW)
+    m = (r < OH)[:, None] & (c < OW)[None, :]
+    v = tl.load(SRC + p * (OH * OW) + r[:, None] * OW + c[None, :], mask=m,
+                other=0.0)
+    tl.store(DST + p * DROW + (r[:, None] + ROFF) * W2 + (c[None, :] + COLP),
+             v, mask=m)
+
+
 @libentry()
 @triton.jit
 def _dw_flat3_ot4_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
                         IC: tl.constexpr, W2: tl.constexpr,
                         CHUNK: tl.constexpr, LQ: tl.constexpr,
                         TB: tl.constexpr, LQX: tl.constexpr,
-                        N: tl.constexpr):
+                        N: tl.constexpr, PW: tl.constexpr):
     """wave193: four output channels per program, x taps loaded once.
 
     Same layout as _dw_flat3_kernel, but the og = 4 outputs of a group share
@@ -399,47 +421,47 @@ def _dw_flat3_ot4_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
             d1 = _ld32(db + 1 * LQX + c0 + idx)
             d2 = _ld32(db + 2 * LQX + c0 + idx)
             d3 = _ld32(db + 3 * LQX + c0 + idx)
-            x0 = _ld32(xb + c0 + idx - 1)
+            x0 = _ld32(xb + c0 + idx - PW)
             a0_0 += x0 * d0
             a1_0 += x0 * d1
             a2_0 += x0 * d2
             a3_0 += x0 * d3
-            x1 = _ld32(xb + c0 + idx)
+            x1 = _ld32(xb + c0 + idx + (1 - PW))
             a0_1 += x1 * d0
             a1_1 += x1 * d1
             a2_1 += x1 * d2
             a3_1 += x1 * d3
-            x2 = _ld32(xb + c0 + idx + 1)
+            x2 = _ld32(xb + c0 + idx + (2 - PW))
             a0_2 += x2 * d0
             a1_2 += x2 * d1
             a2_2 += x2 * d2
             a3_2 += x2 * d3
-            x3 = _ld32(xb + c0 + idx + W2 - 1)
+            x3 = _ld32(xb + c0 + idx + W2 - PW)
             a0_3 += x3 * d0
             a1_3 += x3 * d1
             a2_3 += x3 * d2
             a3_3 += x3 * d3
-            x4 = _ld32(xb + c0 + idx + W2)
+            x4 = _ld32(xb + c0 + idx + W2 + (1 - PW))
             a0_4 += x4 * d0
             a1_4 += x4 * d1
             a2_4 += x4 * d2
             a3_4 += x4 * d3
-            x5 = _ld32(xb + c0 + idx + W2 + 1)
+            x5 = _ld32(xb + c0 + idx + W2 + (2 - PW))
             a0_5 += x5 * d0
             a1_5 += x5 * d1
             a2_5 += x5 * d2
             a3_5 += x5 * d3
-            x6 = _ld32(xb + c0 + idx + 2 * W2 - 1)
+            x6 = _ld32(xb + c0 + idx + 2 * W2 - PW)
             a0_6 += x6 * d0
             a1_6 += x6 * d1
             a2_6 += x6 * d2
             a3_6 += x6 * d3
-            x7 = _ld32(xb + c0 + idx + 2 * W2)
+            x7 = _ld32(xb + c0 + idx + 2 * W2 + (1 - PW))
             a0_7 += x7 * d0
             a1_7 += x7 * d1
             a2_7 += x7 * d2
             a3_7 += x7 * d3
-            x8 = _ld32(xb + c0 + idx + 2 * W2 + 1)
+            x8 = _ld32(xb + c0 + idx + 2 * W2 + (2 - PW))
             a0_8 += x8 * d0
             a1_8 += x8 * d1
             a2_8 += x8 * d2
@@ -523,7 +545,7 @@ def _dw_flat3_ot2_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
                         IC: tl.constexpr, W2: tl.constexpr,
                         CHUNK: tl.constexpr, LQ: tl.constexpr,
                         TB: tl.constexpr, LQX: tl.constexpr,
-                        N: tl.constexpr):
+                        N: tl.constexpr, PW: tl.constexpr):
     """wave193: two output channels per program (og even but not a multiple
     of four)."""
     g = tl.program_id(0)
@@ -555,31 +577,31 @@ def _dw_flat3_ot2_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
         for c0 in range(0, LQ, CHUNK):
             d0 = _ld32(db + 0 * LQX + c0 + idx)
             d1 = _ld32(db + 1 * LQX + c0 + idx)
-            x0 = _ld32(xb + c0 + idx - 1)
+            x0 = _ld32(xb + c0 + idx - PW)
             a0_0 += x0 * d0
             a1_0 += x0 * d1
-            x1 = _ld32(xb + c0 + idx)
+            x1 = _ld32(xb + c0 + idx + (1 - PW))
             a0_1 += x1 * d0
             a1_1 += x1 * d1
-            x2 = _ld32(xb + c0 + idx + 1)
+            x2 = _ld32(xb + c0 + idx + (2 - PW))
             a0_2 += x2 * d0
             a1_2 += x2 * d1
-            x3 = _ld32(xb + c0 + idx + W2 - 1)
+            x3 = _ld32(xb + c0 + idx + W2 - PW)
             a0_3 += x3 * d0
             a1_3 += x3 * d1
-            x4 = _ld32(xb + c0 + idx + W2)
+            x4 = _ld32(xb + c0 + idx + W2 + (1 - PW))
             a0_4 += x4 * d0
             a1_4 += x4 * d1
-            x5 = _ld32(xb + c0 + idx + W2 + 1)
+            x5 = _ld32(xb + c0 + idx + W2 + (2 - PW))
             a0_5 += x5 * d0
             a1_5 += x5 * d1
-            x6 = _ld32(xb + c0 + idx + 2 * W2 - 1)
+            x6 = _ld32(xb + c0 + idx + 2 * W2 - PW)
             a0_6 += x6 * d0
             a1_6 += x6 * d1
-            x7 = _ld32(xb + c0 + idx + 2 * W2)
+            x7 = _ld32(xb + c0 + idx + 2 * W2 + (1 - PW))
             a0_7 += x7 * d0
             a1_7 += x7 * d1
-            x8 = _ld32(xb + c0 + idx + 2 * W2 + 1)
+            x8 = _ld32(xb + c0 + idx + 2 * W2 + (2 - PW))
             a0_8 += x8 * d0
             a1_8 += x8 * d1
     tl.store(OUT + ((g * OG + ob * 2 + 0) * IC + ci) * 9 + 0,
@@ -625,7 +647,7 @@ def _dw_flat5_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
                     IC: tl.constexpr, W2: tl.constexpr,
                     CHUNK: tl.constexpr, LQ: tl.constexpr,
                     TB: tl.constexpr, LQX: tl.constexpr,
-                    N: tl.constexpr):
+                    N: tl.constexpr, PW: tl.constexpr):
     """wave193: 5x5 stride-1 pad-2 dW from the same padded planes.
 
     25 named accumulators; the spacemit frontend rejects a Python list of
@@ -669,55 +691,55 @@ def _dw_flat5_kernel(DYP, XP, OUT, G: tl.constexpr, OG: tl.constexpr,
         xb = XP + (s * G + g) * IC * LQX + ci * LQX + TB
         for c0 in range(0, LQ, CHUNK):
             d = _ld32(db + c0 + idx)
-            x0 = _ld32(xb + c0 + idx - 2)
+            x0 = _ld32(xb + c0 + idx - PW)
             a0 += x0 * d
-            x1 = _ld32(xb + c0 + idx - 1)
+            x1 = _ld32(xb + c0 + idx + (1 - PW))
             a1 += x1 * d
-            x2 = _ld32(xb + c0 + idx)
+            x2 = _ld32(xb + c0 + idx + (2 - PW))
             a2 += x2 * d
-            x3 = _ld32(xb + c0 + idx + 1)
+            x3 = _ld32(xb + c0 + idx + (3 - PW))
             a3 += x3 * d
-            x4 = _ld32(xb + c0 + idx + 2)
+            x4 = _ld32(xb + c0 + idx + (4 - PW))
             a4 += x4 * d
-            x5 = _ld32(xb + c0 + idx + W2 - 2)
+            x5 = _ld32(xb + c0 + idx + W2 - PW)
             a5 += x5 * d
-            x6 = _ld32(xb + c0 + idx + W2 - 1)
+            x6 = _ld32(xb + c0 + idx + W2 + (1 - PW))
             a6 += x6 * d
-            x7 = _ld32(xb + c0 + idx + W2)
+            x7 = _ld32(xb + c0 + idx + W2 + (2 - PW))
             a7 += x7 * d
-            x8 = _ld32(xb + c0 + idx + W2 + 1)
+            x8 = _ld32(xb + c0 + idx + W2 + (3 - PW))
             a8 += x8 * d
-            x9 = _ld32(xb + c0 + idx + W2 + 2)
+            x9 = _ld32(xb + c0 + idx + W2 + (4 - PW))
             a9 += x9 * d
-            x10 = _ld32(xb + c0 + idx + 2 * W2 - 2)
+            x10 = _ld32(xb + c0 + idx + 2 * W2 - PW)
             a10 += x10 * d
-            x11 = _ld32(xb + c0 + idx + 2 * W2 - 1)
+            x11 = _ld32(xb + c0 + idx + 2 * W2 + (1 - PW))
             a11 += x11 * d
-            x12 = _ld32(xb + c0 + idx + 2 * W2)
+            x12 = _ld32(xb + c0 + idx + 2 * W2 + (2 - PW))
             a12 += x12 * d
-            x13 = _ld32(xb + c0 + idx + 2 * W2 + 1)
+            x13 = _ld32(xb + c0 + idx + 2 * W2 + (3 - PW))
             a13 += x13 * d
-            x14 = _ld32(xb + c0 + idx + 2 * W2 + 2)
+            x14 = _ld32(xb + c0 + idx + 2 * W2 + (4 - PW))
             a14 += x14 * d
-            x15 = _ld32(xb + c0 + idx + 3 * W2 - 2)
+            x15 = _ld32(xb + c0 + idx + 3 * W2 - PW)
             a15 += x15 * d
-            x16 = _ld32(xb + c0 + idx + 3 * W2 - 1)
+            x16 = _ld32(xb + c0 + idx + 3 * W2 + (1 - PW))
             a16 += x16 * d
-            x17 = _ld32(xb + c0 + idx + 3 * W2)
+            x17 = _ld32(xb + c0 + idx + 3 * W2 + (2 - PW))
             a17 += x17 * d
-            x18 = _ld32(xb + c0 + idx + 3 * W2 + 1)
+            x18 = _ld32(xb + c0 + idx + 3 * W2 + (3 - PW))
             a18 += x18 * d
-            x19 = _ld32(xb + c0 + idx + 3 * W2 + 2)
+            x19 = _ld32(xb + c0 + idx + 3 * W2 + (4 - PW))
             a19 += x19 * d
-            x20 = _ld32(xb + c0 + idx + 4 * W2 - 2)
+            x20 = _ld32(xb + c0 + idx + 4 * W2 - PW)
             a20 += x20 * d
-            x21 = _ld32(xb + c0 + idx + 4 * W2 - 1)
+            x21 = _ld32(xb + c0 + idx + 4 * W2 + (1 - PW))
             a21 += x21 * d
-            x22 = _ld32(xb + c0 + idx + 4 * W2)
+            x22 = _ld32(xb + c0 + idx + 4 * W2 + (2 - PW))
             a22 += x22 * d
-            x23 = _ld32(xb + c0 + idx + 4 * W2 + 1)
+            x23 = _ld32(xb + c0 + idx + 4 * W2 + (3 - PW))
             a23 += x23 * d
-            x24 = _ld32(xb + c0 + idx + 4 * W2 + 2)
+            x24 = _ld32(xb + c0 + idx + 4 * W2 + (4 - PW))
             a24 += x24 * d
     tl.store(OUT + ((g * OG + oc) * IC + ci) * 25 + 0,
              tl.sum(a0, 0))
@@ -1386,14 +1408,37 @@ def _dw_direct_launch(xc, dy, pdt, in_n, groups, og, ic, ih, iw):
     return out
 
 
+def dw_flat_applies(kh, kw, stride, padding, dilation, dtype, nbytes):
+    """Whether the flat-tap dW route covers this call (wave192/205).
+
+    Square 3x3 / 5x5 stride-1 with any pad from 0 to the centre (wave205 used
+    to require the centred pad), any dilation-free geometry, and the two
+    padded planes under the 256 MB bound the unfold path also uses.
+    """
+    return (
+        kh == kw
+        and kh in (3, 5)
+        and stride == (1, 1)
+        and 0 <= padding[0] <= (kh - 1) // 2
+        and 0 <= padding[1] <= (kw - 1) // 2
+        and dilation == (1, 1)
+        and dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and nbytes <= (256 << 20)
+    )
+
+
 def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
-    """dW of a stride-1 pad=(k-1)/2 grouped conv straight from padded planes.
+    """dW of a stride-1 grouped conv straight from padded planes.
 
     wave192 established the layout: x and out_grad are copied once into planes
     of width W2 = IW + 2*PW (whole plane zeroed first), so every tap of the
     weight gradient is one constant flat offset and no load needs a mask.
 
         dW[oc, ci, ky, kx] = sum_{n, q} DY[n, oc, q] * XP[n, ci, q + off]
+
+    wave205: the layout carries the row pad in ROFF/TB and the column pad in
+    the tap offsets (kx - PW), so any pad from 0 to (k-1)//2 runs the same
+    kernels; only the column offsets used to be literals for the centred pad.
 
     wave193 fixes the two places that layout was leaving on the table:
 
@@ -1424,6 +1469,8 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
     19.5 -> 12.2 ms at (8,64,32,32) and 229.2 -> 37.3 for 5x5 at 64x64.
     """
     og = out_grad.shape[1] // groups
+    oh = out_grad.shape[2]
+    ow = out_grad.shape[3]
     xc = x if x.is_contiguous() else x.contiguous()
     dy = out_grad if out_grad.is_contiguous() else out_grad.contiguous()
     # wave194: the planes follow the input dtype.  A 16-bit plane halves the
@@ -1486,15 +1533,22 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
         _dw_plane_copy2d_kernel[(gn * ic, triton.cdiv(ih, rb))](
             xc, xp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=kh - 1 + ph,
             DROW=lqx, RB=rb, BW=bw, num_warps=cpw)
-        _dw_plane_copy2d_kernel[(gn * og, triton.cdiv(ih, rb))](
-            dy, dyp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=ph,
-            DROW=lqx, RB=rb, BW=bw, num_warps=cpw)
+        if oh == ih and ow == iw:
+            _dw_plane_copy2d_kernel[(gn * og, triton.cdiv(ih, rb))](
+                dy, dyp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=ph,
+                DROW=lqx, RB=rb, BW=bw, num_warps=cpw)
+        else:
+            # wave205: dY is a sub-rectangle of the input plane (pad below the
+            # centre), so its source row stride is OW, not IW.
+            _dw_plane_copy2d_sub_kernel[(gn * og, triton.cdiv(oh, rb))](
+                dy, dyp, OH=oh, OW=ow, W2=w2, COLP=pw, ROFF=ph,
+                DROW=lqx, RB=rb, BW=bw, num_warps=cpw)
     out = torch.empty((groups * og, ic * kk), dtype=torch.float32,
                       device=x.device)
     with torch_device_fn.device(x.device):
         kernel[(groups, (og // ot) * ic)](
             dyp, xp, out, G=groups, OG=og, IC=ic, W2=w2, CHUNK=chunk, LQ=lq,
-            TB=(kh - 1 - ph) * w2, LQX=lqx, N=in_n, num_warps=1)
+            TB=(kh - 1 - ph) * w2, LQX=lqx, N=in_n, PW=pw, num_warps=1)
     return out.to(odt).reshape(groups * og, ic, kh, kw)
 
 
@@ -1597,6 +1651,30 @@ def _flat_copy_kernel(
     i = base + tl.arange(0, BLOCK)
     v = tl.load(SRC + p * SN + i)
     tl.store(DST + p * DN + DOFF + i, v)
+
+
+@triton.jit
+def _dx_sub_copy_kernel(
+    DY, DST, DOFF,
+    OH: tl.constexpr, OW: tl.constexpr, IW: tl.constexpr,
+    LS: tl.constexpr, RB: tl.constexpr, BW: tl.constexpr,
+):
+    """Embed each OH x OW dY plane at the top-left of an IH x IW zero plane.
+
+    wave205: with pad below the centre the output plane is a sub-rectangle of
+    the input plane, so the flat dX kernel (which indexes the *input* plane
+    with the input row stride) needs dY laid out on that plane.  The buffer is
+    zeroed once per shape and only the OH x OW corner is rewritten per call, so
+    rows OH..IH-1 and columns OW..IW-1 stay zero and the kernel's row/column
+    masks, which are written against IH/IW, stay exact.
+    """
+    pid = tl.program_id(0)
+    r = tl.program_id(1) * RB + tl.arange(0, RB)
+    c = tl.arange(0, BW)
+    m = (r < OH)[:, None] & (c < OW)[None, :]
+    v = tl.load(DY + pid * (OH * OW) + r[:, None] * OW + c[None, :],
+                mask=m, other=0.0)
+    tl.store(DST + DOFF + pid * LS + r[:, None] * IW + c[None, :], v, mask=m)
 
 
 # wave191: dX as flat 1-D taps with one accumulator per input channel.
@@ -1820,14 +1898,16 @@ def _dx_guard_chunk(p):
 # 0.68 for empty + two guard fills + aten copy_ under flag_gems.enable()).
 # wave202: the grouped forward shares this cache (same key), so the cap covers
 # two routes x two shapes before it thrashes.
+# wave205: the embed variant adds a third key per shape (tag), so the cap grows
+# with it; the planes are a few MB, not the patch matrix.
 _DX_GUARD_BUFS = {}
 
 
-def _dx_guard_buffer(device, dtype, numel, guard):
-    key = (str(device), dtype, numel, guard)
+def _dx_guard_buffer(device, dtype, numel, guard, tag=None):
+    key = (str(device), dtype, numel, guard, tag)
     buf = _DX_GUARD_BUFS.get(key)
     if buf is None:
-        if len(_DX_GUARD_BUFS) >= 8:
+        if len(_DX_GUARD_BUFS) >= 16:
             _DX_GUARD_BUFS.clear()
         buf = torch.zeros(2 * guard + numel, dtype=dtype, device=device)
         _DX_GUARD_BUFS[key] = buf
@@ -1856,14 +1936,22 @@ def _dx_guard_copy(src, dst):
 
 def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
             out_dtype):
-    """Grouped same-size conv input gradient as flat 1-D taps (wave191/196).
+    """Grouped stride-1 conv input gradient as flat 1-D taps (wave191/196/205).
 
     Gate (caller checks it): IC in {1, 2, 4, 8}, stride 1, dilation 1,
-    OH == IH, OW == IW, pad == k // 2, 3 <= k <= 7, IW >= 8,
+    0 <= ph <= kh // 2, 0 <= pw <= kw // 2, 3 <= kh, kw <= 7, IW >= 8,
     256 <= IH*IW <= 4096, f32 or a 16-bit dtype whose plane is kept 16-bit
     (wave195).
+
+    wave205: the output plane may be a sub-rectangle of the input plane (pad
+    below the centre).  The tap kernel is unchanged - it still indexes the
+    input plane and applies its row/column masks against IH/IW - but dY is
+    copied into an IH x IW zero plane instead of a flat contiguous stack, so
+    the rows and columns past OH/OW read as the padding they are.
     """
     og = out_grad.shape[1] // groups
+    oh = out_grad.shape[2]
+    ow = out_grad.shape[3]
     p = ih * iw
     pt = kh - 1
     ls = (pt + ih + kh) * iw + kw * 2
@@ -1893,12 +1981,26 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
     if os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_GUARD", "1") != "0":
         # wave201: one contiguous copy of the whole dY stack with GUARD zeros
         # at each end, taps read at constant offsets off that copy.
-        numel = in_n * groups * og * p
+        # wave205: a pad below the centre makes the output plane a
+        # sub-rectangle, so each plane is embedded in an IH x IW zero plane
+        # (allocated zeroed once per shape; only the corner is rewritten).
+        planes = in_n * groups * og
+        same = (oh == ih and ow == iw)
+        numel = planes * p
         guard = ((ph * iw + pw + 63) // 64) * 64
-        buf = _dx_guard_buffer(out_grad.device, plane_dtype, numel, guard)
+        tag = None if same else ("emb", ih, iw, oh, ow)
+        buf = _dx_guard_buffer(out_grad.device, plane_dtype, numel, guard,
+                               tag)
         chunk = min(_dx_guard_chunk(p), 1 << (p.bit_length() - 1))
         with torch_device_fn.device(out_grad.device):
-            _dx_guard_copy(dy, buf[guard:guard + numel])
+            if same:
+                _dx_guard_copy(dy, buf[guard:guard + numel])
+            else:
+                bw = triton.next_power_of_2(ow)
+                rb = 32 if bw <= 64 else 16
+                _dx_sub_copy_kernel[(planes, triton.cdiv(oh, rb))](
+                    dy, buf, DOFF=guard, OH=oh, OW=ow, IW=iw, LS=p,
+                    RB=rb, BW=bw, num_warps=4)
             _dx_guard_kernel[(in_n * groups, triton.cdiv(p, chunk))](
                 buf, weight, dx,
                 G=groups, OG=og, IC=ic, P=p, IW=iw, IH=ih, PH=ph, PW=pw,
@@ -1934,29 +2036,41 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
     return dx
 
 
-def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype):
-    """Whether dx_direct has a route for this cell (wave196).
+def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype, oh=None, ow=None,
+                      dh=1, dw=1):
+    """Whether dx_direct has a route for this cell (wave196/205).
 
     Kept next to the routes it describes so the generic module's gate cannot
     drift from the backend's: the flat tap route covers IC in {1,2,4,8} and
     OG <= 8 at 256..4096 pixels, the block kernel keeps its measured
     envelope of 1 < OG <= 4 and >= 900 pixels.
+
+    wave205: the flat route takes any pad from 0 to kh // 2 (the output plane
+    may be smaller than the input plane) when it can build the embedded dY
+    plane; the block kernel still reads dY with the input stride and therefore
+    stays on same-size cells.
     """
     if dtype not in (torch.float32, torch.float16, torch.bfloat16):
         return False
     p = ih * iw
+    same = oh is None or (oh == ih and ow == iw)
     flat_ok = (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
         and 1 < og <= 8
         and ic in (1, 2, 4, 8)
         and 256 <= p <= 4096
         and iw >= 8
-        and ph == kh // 2
-        and pw == kw // 2
+        and 0 <= ph <= kh // 2
+        and 0 <= pw <= kw // 2
         and 3 <= kh <= 7
+        and dh == 1
+        and dw == 1
+        and (same or os.environ.get(
+            "FLAGGEMS_SPACEMIT_CONV_DX_GUARD", "1") != "0")
     )
     block_ok = (
-        1 < og <= 4
+        same
+        and 1 < og <= 4
         and p >= 900
         and triton.next_power_of_2(ic) * triton.next_power_of_2(iw) <= 4096
     )
@@ -1965,9 +2079,11 @@ def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype):
 
 def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
               groups, out_dtype):
-    """Input gradient of a same-size grouped conv without cols/fold.
+    """Input gradient of a grouped stride-1 conv without cols/fold.
 
-    Gate (caller checks it): stride 1, OH == IH, OW == IW, OG > 1, sizes fit.
+    Gate (caller checks it): stride 1, groups > 1, sizes fit; the flat branch
+    needs 0 <= ph <= kh // 2, 0 <= pw <= kw // 2 (wave205, the output plane may
+    be smaller than the input plane).
     """
     og = out_grad.shape[1] // groups
     p = ih * iw
@@ -1975,6 +2091,9 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
     # 0.4-0.7 GB/s because `wv[:, None, None] * dv[None, :, :]` is a weight
     # broadcast, while a 1-D accumulator with a scalar weight runs at 5-6 GB/s.
     # FLAGGEMS_SPACEMIT_CONV_DX_FLAT4=0 restores the block kernel.
+    # wave205: pad may sit anywhere from 0 to the centre; the flat kernel
+    # reads the embedded dY plane (see dx_flat) and its tap offsets already
+    # carry PH/PW, so only the gate widened.
     if (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
         and 1 < og <= 8
@@ -1987,8 +2106,8 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
                      "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4_16", "1") != "0"))
         and 256 <= p <= 4096
         and iw >= 8
-        and ph == kh // 2
-        and pw == kw // 2
+        and 0 <= ph <= kh // 2
+        and 0 <= pw <= kw // 2
         and 3 <= kh <= 7
     ):
         return dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw,

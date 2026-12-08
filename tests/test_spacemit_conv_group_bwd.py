@@ -57,68 +57,84 @@ KNOB_DXF16 = "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4_16"
 KNOB_WFLAT = "FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT"
 
 
-def _taps(oh, ow, h, w, k, s, p, d):
-    """(kh, kw, out rows/cols, matching input rows/cols) per tap."""
+def _taps2(oh, ow, h, w, kh, kw, sh, sw, ph, pw, dh, dw):
+    """(ky, kx, out rows/cols, matching input rows/cols) per tap."""
     out = []
-    for kh in range(k):
-        ys = np.arange(oh) * s + kh * d - p
+    for ky in range(kh):
+        ys = np.arange(oh) * sh + ky * dh - ph
         vy = (ys >= 0) & (ys < h)
         oy, iy = np.arange(oh)[vy], ys[vy]
-        for kw in range(k):
-            xs = np.arange(ow) * s + kw * d - p
+        for kx in range(kw):
+            xs = np.arange(ow) * sw + kx * dw - pw
             vx = (xs >= 0) & (xs < w)
             ox, ix = np.arange(ow)[vx], xs[vx]
-            out.append((kh, kw, oy, iy, ox, ix))
+            out.append((ky, kx, oy, iy, ox, ix))
     return out
 
 
-def _fwd_oracle(xn, wn, s, p, d):
+def _taps(oh, ow, h, w, k, s, p, d):
+    return _taps2(oh, ow, h, w, k, k, s, s, p, p, d, d)
+
+
+def _fwd_oracle2(xn, wn, sh, sw, ph, pw, dh, dw):
     n, c, h, w = xn.shape
-    oc, wc = wn.shape[0], wn.shape[1]
+    oc, wc, kh, kw = wn.shape
     g = c // wc
     og = oc // g
-    k = wn.shape[2]
-    oh = (h + 2 * p - d * (k - 1) - 1) // s + 1
-    ow = (w + 2 * p - d * (k - 1) - 1) // s + 1
+    oh = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    ow = (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
     y = np.zeros((n, oc, oh, ow), dtype=np.float64)
     for oc_i in range(oc):
         gi = oc_i // og
-        for kh, kw, oy, iy, ox, ix in _taps(oh, ow, h, w, k, s, p, d):
+        for ky, kx, oy, iy, ox, ix in _taps2(oh, ow, h, w, kh, kw, sh, sw,
+                                             ph, pw, dh, dw):
             slab = xn[:, gi * wc:(gi + 1) * wc][:, :, iy][:, :, :, ix]
             y[:, oc_i, oy[:, None], ox[None, :]] += np.einsum(
-                "ncij,c->nij", slab, wn[oc_i, :, kh, kw])
+                "ncij,c->nij", slab, wn[oc_i, :, ky, kx])
     return y
 
 
-def _bwd_oracle(xn, wn, dyn, s, p, d):
+def _fwd_oracle(xn, wn, s, p, d):
+    return _fwd_oracle2(xn, wn, s, s, p, p, d, d)
+
+
+def _bwd_oracle2(xn, wn, dyn, sh, sw, ph, pw, dh, dw):
     n, c, h, w = xn.shape
-    oc, wc = wn.shape[0], wn.shape[1]
+    oc, wc, kh, kw = wn.shape
     g = c // wc
     og = oc // g
-    k = wn.shape[2]
     oh, ow = dyn.shape[2], dyn.shape[3]
     dx = np.zeros_like(xn)
-    dw = np.zeros_like(wn)
+    dwr = np.zeros_like(wn)
     for oc_i in range(oc):
         gi = oc_i // og
-        for kh, kw, oy, iy, ox, ix in _taps(oh, ow, h, w, k, s, p, d):
+        for ky, kx, oy, iy, ox, ix in _taps2(oh, ow, h, w, kh, kw, sh, sw,
+                                             ph, pw, dh, dw):
             dslab = dyn[:, oc_i][:, oy][:, :, ox]
             xslab = xn[:, gi * wc:(gi + 1) * wc][:, :, iy][:, :, :, ix]
-            dw[oc_i, :, kh, kw] = np.einsum("nij,ncij->c", dslab, xslab)
+            dwr[oc_i, :, ky, kx] = np.einsum("nij,ncij->c", dslab, xslab)
             dx[:, gi * wc:(gi + 1) * wc, iy[:, None], ix[None, :]] += (
                 dslab[:, None, :, :]
-                * wn[oc_i, :, kh, kw][None, :, None, None])
-    return dx, dw
+                * wn[oc_i, :, ky, kx][None, :, None, None])
+    return dx, dwr
 
 
-def _build(shape, k, dtype, groups, wc, ocg, seed=11):
+def _bwd_oracle(xn, wn, dyn, s, p, d):
+    return _bwd_oracle2(xn, wn, dyn, s, s, p, p, d, d)
+
+
+def _build2(shape, kh, kw, dtype, groups, wc, ocg, seed=11):
     rng = np.random.default_rng(seed)
     n, c, h, w = shape
     xa = rng.standard_normal((n, c, h, w), dtype=np.float32)
-    wa = (rng.standard_normal((groups * ocg, wc, k, k), dtype=np.float32)
+    wa = (rng.standard_normal((groups * ocg, wc, kh, kw), dtype=np.float32)
           * 0.25).astype(np.float32)
     return (torch.tensor(xa, dtype=dtype), torch.tensor(wa, dtype=dtype),
             xa.astype(np.float64), wa.astype(np.float64))
+
+
+def _build(shape, k, dtype, groups, wc, ocg, seed=11):
+    return _build2(shape, k, k, dtype, groups, wc, ocg, seed)
 
 
 def _rel(a, ref):
@@ -199,6 +215,72 @@ def test_group_bwd_knobs_are_bitwise(geom):
     assert torch.equal(y1, y0)
     assert torch.equal(gx1, gx0)
     assert torch.equal(gw1, gw0)
+
+
+# wave205: pad below the centre and non-square 3x5 / 5x3 kernels.  Planes are
+# >= 256 px and wc is 4 so the flat dX route is inside its envelope (the route
+# indexes the input plane; dY is embedded at its top-left corner).
+GEOM_PAD0 = [
+    # (shape, kh, kw, ph, pw, groups, out-per-group) - stride 1, dilation 1
+    ((2, 8, 18, 18), 3, 3, 0, 0, 2, 4),   # k3 pad0, og 4 (OT=4 dW core)
+    ((2, 8, 20, 20), 5, 5, 0, 0, 2, 2),   # k5 pad0 (25-tap dW core)
+    ((2, 8, 18, 20), 3, 5, 1, 2, 2, 2),   # non-square k3x5, centred pad
+    ((2, 8, 18, 18), 5, 3, 2, 1, 2, 2),   # non-square k5x3, centred pad
+    ((2, 8, 16, 16), 3, 3, 0, 0, 4, 2),   # og 2, ic 2
+]
+
+
+@pytest.mark.parametrize("geom", GEOM_PAD0)
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5),
+                                       (torch.float16, 4e-3)])
+def test_group_bwd_pad_below_centre_matches_f64(geom, dtype, tol):
+    """wave205: dX and dW take pad below the centre and non-square kernels."""
+    shape, kh, kw, ph, pw, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, xa, wa = _build2(shape, kh, kw, dtype, g, wc, ocg)
+    xx = x.clone().requires_grad_(True)
+    ww = wt.clone().requires_grad_(True)
+    with flag_gems.use_gems():
+        y = F.conv2d(xx, ww, None, padding=(ph, pw), groups=g)
+        gx, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+    dxr, dwr = _bwd_oracle2(xa, wa, np.ones(tuple(y.shape)), 1, 1, ph, pw,
+                            1, 1)
+    assert _rel(gx.float().numpy(), dxr) < tol
+    assert _rel(gw.float().numpy(), dwr) < tol
+
+
+def test_group_bwd_pad_routes_are_in_gate():
+    """The widened gates admit pad below the centre and keep pad > centre out."""
+    from flag_gems.runtime.backend._spacemit.ops.conv2d import (
+        dw_flat_applies,
+        dx_direct_applies,
+    )
+
+    # (ic, og, ih, iw, kh, kw, ph, pw, dtype, oh, ow)
+    assert dx_direct_applies(4, 4, 18, 18, 3, 3, 0, 0, torch.float32, 16, 16)
+    assert dx_direct_applies(4, 2, 18, 20, 3, 5, 1, 2, torch.float32, 18, 18)
+    assert dx_direct_applies(4, 2, 18, 18, 5, 3, 2, 1, torch.float32, 18, 18)
+    assert dx_direct_applies(4, 4, 18, 18, 3, 3, 1, 1, torch.float32, 18, 18)
+    assert not dx_direct_applies(4, 4, 18, 18, 3, 3, 2, 0,
+                                 torch.float32, 20, 16)
+    assert not dx_direct_applies(4, 4, 18, 18, 3, 3, 0, 0,
+                                 torch.float32, 16, 16, dh=2, dw=2)
+    assert not dx_direct_applies(4, 4, 18, 18, 3, 3, 0, 0, torch.float64,
+                                 16, 16)
+    for kh in (3, 5):
+        for pad in range(kh // 2 + 1):
+            assert dw_flat_applies(kh, kh, (1, 1), (pad, pad), (1, 1),
+                                   torch.float32, 1 << 20)
+        assert not dw_flat_applies(kh, kh, (1, 1), (kh // 2 + 1, kh // 2 + 1),
+                                   (1, 1), torch.float32, 1 << 20)
+        assert not dw_flat_applies(kh, kh, (2, 2), (kh // 2, kh // 2),
+                                   (1, 1), torch.float32, 1 << 20)
+    assert not dw_flat_applies(3, 5, (1, 1), (1, 2), (1, 1), torch.float32,
+                               1 << 20)
+    assert not dw_flat_applies(3, 3, (1, 1), (1, 1), (2, 2), torch.float32,
+                               1 << 20)
+    assert not dw_flat_applies(3, 3, (1, 1), (1, 1), (1, 1), torch.float32,
+                               257 << 20)
 
 
 @pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5),
@@ -491,10 +573,14 @@ def test_group_dw_flat_taps_matches_f64_and_fold(geom):
 
 
 def test_group_dw_flat_knob_off_is_bitwise_out_of_gate():
-    """pad 0 / stride 2 / k5 stride 2 stay on the unfold path, bitwise either way."""
+    """Stride 2 / dilation stay on the unfold path, bitwise either way.
+
+    wave205 admits pad 0 through the flat dW gate, so the former pad-0 cell is
+    out of gate only when it also carries a dilation.
+    """
     cells = [
         ((2, 8, 8, 8), 5, 2, 2, 1, 2, 2),
-        ((2, 8, 8, 8), 3, 1, 0, 1, 2, 2),
+        ((2, 8, 8, 8), 3, 1, 0, 2, 2, 2),
         ((2, 8, 9, 7), 3, 2, 1, 1, 4, 2),
     ]
     for shape, k, s, p, d, g, ocg in cells:
