@@ -2158,7 +2158,8 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
 
     Gate (caller checks it): IC in {1, 2, 4, 8} (wave209 adds the 16-accumulator
     kernel for IC == 16 on f32 planes; wave211 extends that cell to f16 and
-    bf16 dY planes), stride 1, dilation 1,
+    bf16 dY planes; wave212 drops its 1024 px floor to 256), stride 1,
+    dilation 1,
     0 <= ph <= kh // 2, 0 <= pw <= kw // 2, 3 <= kh, kw <= 7, IW >= 8,
     256 <= IH*IW <= 4096, f32 or a 16-bit dtype whose plane is kept 16-bit
     (wave195).
@@ -2284,7 +2285,10 @@ def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype, oh=None, ow=None,
     stays on same-size cells.
 
     wave209: a 16-channel group has its own flat kernel (16 accumulators), so
-    ic == 16 joins the flat route for f32 planes at >= 1024 px and og <= 16.
+    ic == 16 joins the flat route for f32 planes and og <= 16; wave212 drops
+    its pixel floor from 1024 to the flat route's own 256 after measuring the
+    kernel at 784/576/256 px (2.46/1.93/1.23x the fold route on f32, the same
+    or better on f16/bf16).
 
     wave211: the 16-accumulator kernel widens a 16-bit dY load exactly like
     the 8-accumulator one did (wave195), so f16 and bf16 join the same cell;
@@ -2300,7 +2304,7 @@ def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype, oh=None, ow=None,
         return False
     p = ih * iw
     same = oh is None or (oh == ih and ow == iw)
-    big16 = (ic == 16 and og <= 16 and p >= 1024
+    big16 = (ic == 16 and og <= 16 and p >= 256
              and dtype in (torch.float32, torch.float16, torch.bfloat16))
     flat_ok = (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
@@ -2347,7 +2351,7 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
              or (ic == 16 and og <= 16
                  and out_dtype in (torch.float32, torch.float16,
                                    torch.bfloat16)
-                 and p >= 1024))
+                 and p >= 256))
         and dh == 1
         and dw == 1
         and (out_dtype is torch.float32

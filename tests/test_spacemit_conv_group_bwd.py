@@ -299,7 +299,9 @@ def test_group_bwd_ic16_dx_routes_are_in_gate():
 
     wave211 extends the same cell to f16/bf16 dY planes (the kernel widens
     the load); the 16-bit dtype still has the DX_FLAT4_16 opt-out in
-    dx_direct itself.
+    dx_direct itself.  wave212 drops the pixel floor to the flat route's own
+    256: 784 px measured 2.46x the fold route on f32 (1.38x on the full step)
+    and 576/256 px still win 1.93/1.23x, so 900 and below are inside now.
     """
     from flag_gems.runtime.backend._spacemit.ops.conv2d import (
         dx_direct_applies,
@@ -311,14 +313,25 @@ def test_group_bwd_ic16_dx_routes_are_in_gate():
                              32, 32)
     assert dx_direct_applies(16, 4, 34, 34, 3, 3, 1, 1, torch.float32,
                              34, 34)
-    assert not dx_direct_applies(16, 16, 30, 30, 3, 3, 1, 1, torch.float32,
-                                 30, 30)
+    assert dx_direct_applies(16, 16, 30, 30, 3, 3, 1, 1, torch.float32,
+                             30, 30)
+    assert dx_direct_applies(16, 16, 28, 28, 3, 3, 1, 1, torch.float32,
+                             28, 28)
+    assert dx_direct_applies(16, 16, 16, 16, 3, 3, 1, 1, torch.float32,
+                             16, 16)
     assert dx_direct_applies(16, 16, 34, 34, 3, 3, 1, 1, torch.float16,
                              34, 34)
     assert dx_direct_applies(16, 16, 34, 34, 3, 3, 1, 1, torch.bfloat16,
                              34, 34)
-    assert not dx_direct_applies(16, 16, 30, 30, 3, 3, 1, 1, torch.float16,
-                                 30, 30)
+    assert dx_direct_applies(16, 16, 30, 30, 3, 3, 1, 1, torch.float16,
+                             30, 30)
+    assert dx_direct_applies(16, 16, 28, 28, 3, 3, 1, 1, torch.bfloat16,
+                             28, 28)
+    # the floor is the flat route's 256 px, not 16 px
+    assert not dx_direct_applies(16, 16, 15, 15, 3, 3, 1, 1, torch.float32,
+                                 15, 15)
+    assert not dx_direct_applies(16, 16, 64, 4, 3, 3, 1, 1, torch.float32,
+                                 64, 4)
     assert not dx_direct_applies(16, 20, 34, 34, 3, 3, 1, 1, torch.float32,
                                  34, 34)
     # wave211: the 8-accumulator kernel takes og up to 16 (it keeps one
@@ -359,9 +372,12 @@ def test_group_bwd_og_up_to_16_matches_f64(shape, g, icg, ocg, dtype, tol):
 @pytest.mark.parametrize("shape,g,ocg", [
     ((2, 32, 34, 34), 2, 16),   # 16 channels per group, 16 outputs per group
     ((2, 32, 32, 36), 2, 16),   # non-square input plane
+    ((2, 32, 28, 28), 2, 16),   # wave212: 784 px, the new floor region
+    ((2, 32, 16, 16), 2, 16),   # wave212: 256 px, CHUNK=256 variant
+    ((2, 32, 28, 20), 2, 16),   # wave212: 560 px, non-square tail block
 ])
 def test_group_bwd_ic16_dx_matches_f64(shape, g, ocg, dtype, tol):
-    """wave209/211: og16/ic16 dX on the flat guard route matches f64."""
+    """wave209/211/212: og16/ic16 dX on the flat guard route matches f64."""
     wc = shape[1] // g
     x, wt, xa, wa = _build(shape, 3, dtype, g, wc, ocg)
     xx = x.clone().requires_grad_(True)
