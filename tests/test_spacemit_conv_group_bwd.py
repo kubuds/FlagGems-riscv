@@ -55,6 +55,7 @@ KNOB_DXD = "FLAGGEMS_SPACEMIT_CONV_DX_DIRECT"
 KNOB_DXF = "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4"
 KNOB_DXF16 = "FLAGGEMS_SPACEMIT_CONV_DX_FLAT4_16"
 KNOB_WFLAT = "FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT"
+KNOB_DWCH = "FLAGGEMS_SPACEMIT_CONV_DW_CHUNK"
 
 
 def _taps2(oh, ow, h, w, kh, kw, sh, sw, ph, pw, dh, dw):
@@ -655,6 +656,51 @@ def test_group_dw_flat_output_channel_tiles(shape, k, g, ocg):
     _, dwr = _bwd_oracle(xa, wa, np.ones((n, g * ocg, oh, ow)), s, p, d)
     assert _rel(gw_new.float().numpy(), dwr) < 2e-5
     assert _rel(gw_new.float().numpy(), gw_old.float().numpy()) < 2e-5
+
+
+# wave209: the flat dW kernels' chunk is a lane count, not part of the plane
+# layout: f32 planes run 64 lanes (the 25-accumulator core spills at 256, the
+# 3x3 cores gain 1-16%), 16-bit planes run 128 (64 loses 2x there).  The knob
+# pins one value so both sides of the choice are checked on the same cell.
+@pytest.mark.parametrize("shape,kh,kw,ph,pw,g,ocg", [
+    ((2, 8, 18, 18), 3, 3, 0, 0, 2, 4),   # pad 0, OT=4 core
+    ((2, 8, 16, 16), 3, 3, 0, 0, 4, 2),   # pad 0, ic 2, og 2
+    ((2, 8, 20, 20), 5, 5, 0, 0, 2, 2),   # pad 0, 25-tap core
+    ((2, 8, 24, 24), 5, 5, 1, 1, 2, 2),   # pad 1, 25-tap core
+])
+def test_group_dw_flat_chunk_ab_matches_f64(shape, kh, kw, ph, pw, g, ocg):
+    """wave209: chunk 64 and 128 both match the f64 oracle.
+
+    The chunk splits the plane loop, so the two settings have different
+    per-tap reduction orders and are compared at the f32 summation
+    tolerance (the oracle bound the rest of the dW tests use), with a
+    tighter bound between the two chunk settings themselves.
+    """
+    wc = shape[1] // g
+    x, wt, xa, wa = _build2(shape, kh, kw, torch.float32, g, wc, ocg)
+    n, c, h, w = shape
+    oh, ow = h + 2 * ph - kh + 1, w + 2 * pw - kw + 1
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=(ph, pw), groups=g)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    res = {}
+    for chunk in ("64", "128"):
+        os.environ[KNOB_DWCH] = chunk
+        try:
+            res[chunk] = gw_of()
+        finally:
+            del os.environ[KNOB_DWCH]
+    _, dwr = _bwd_oracle2(xa, wa, np.ones((n, g * ocg, oh, ow)), 1, 1,
+                          ph, pw, 1, 1)
+    assert _rel(res["64"].float().numpy(), dwr) < 2e-5
+    assert _rel(res["128"].float().numpy(), dwr) < 2e-5
+    assert _rel(res["64"].float().numpy(), res["128"].float().numpy()) < 3e-6
 
 
 # wave194: the flat dW route carries 16-bit planes (f32 multiply and

@@ -1502,8 +1502,9 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
       program shares those loads: per 128-lane block a group goes from
       og*(1+9) = 40 lanes to 4+9 = 13, and the 3x3 core goes 7.3 -> 5.6 ms at
       (8,64,32,32), 14.2 -> 10.2 at (8,128,28,28), 19.0 -> 16.2 at
-      (8,64,56,56).  CHUNK 128 with one warp measured best; 256 leaves two
-      lanes per thread and gives up 5-17%.
+      (8,64,56,56).  CHUNK 128 with one warp measured best in wave193; 256
+      leaves two lanes per thread and gives up 5-17%.  wave209 runs an f32
+      plane at 64 lanes and a 16-bit plane at 128 (numbers in the chunk block).
 
     kk == 25 (5x5, pad 2) takes _dw_flat5_kernel: 52.9 -> 20.8 ms at
     (8,64,32,32) and 224 -> 30.6 at (4,64,64,64) against unfold + bmm.
@@ -1573,14 +1574,28 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
         if od is not None:
             return od.to(odt).reshape(groups * og, ic, kh, kw)
     w2 = iw + 2 * pw
+    # wave209: the chunk is a lane count, not part of the layout - it only
+    # splits the flat plane loop.  Measured core times (same data, min of 9):
+    #   f32: k5 56x56 99.5 -> 48.9 at 64 lanes (25 accumulators spill at 256);
+    #   k5 34x34 18.1 -> 12.5; 3x3 ot4 56x56 21.8 -> 19.3, 40x40 5.95 -> 5.14,
+    #   34x34 4.69 -> 4.34, 32x32 7.64 -> 7.56, 28x28 7.61 -> 7.30, og12 11.8
+    #   -> 10.8, og2 1.08 -> 0.97, og3 1.80 -> 1.67.
+    #   16-bit planes lose badly at 64 (3x3 56x56 12.9 -> 25.2, k5 34x34 11.6
+    #   -> 68.0, og2 0.77 -> 1.54) and keep 128, which also takes the k5 f16
+    #   core 46.1 (256) -> 38.1 at 56x56.  FLAGGEMS_SPACEMIT_CONV_DW_CHUNK
+    #   pins a value for A/B.
+    chunk = 64 if pdt is torch.float32 else 128
+    ck = os.environ.get("FLAGGEMS_SPACEMIT_CONV_DW_CHUNK")
+    if ck:
+        chunk = int(ck)
     if kk == 25:
-        kernel, chunk, ot = _dw_flat5_kernel, 256, 1
+        kernel, ot = _dw_flat5_kernel, 1
     elif og % 4 == 0:
-        kernel, chunk, ot = _dw_flat3_ot4_kernel, 128, 4
+        kernel, ot = _dw_flat3_ot4_kernel, 4
     elif og % 2 == 0:
-        kernel, chunk, ot = _dw_flat3_ot2_kernel, 128, 2
+        kernel, ot = _dw_flat3_ot2_kernel, 2
     else:
-        kernel, chunk, ot = _dw_flat3_kernel, 256, 1
+        kernel, ot = _dw_flat3_kernel, 1
     lq = triton.cdiv((ih + 2 * ph) * w2, chunk) * chunk
     # wave206: round the channel stride to 32 elements.  lq + kh*w2 + 64 is
     # 3694 f32 at k3 pad1 56x56 - 8 mod 16 bytes - so every plane base lands
