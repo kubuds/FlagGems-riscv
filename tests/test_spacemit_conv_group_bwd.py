@@ -1113,3 +1113,92 @@ def test_group_dw_plane_workspace_reused(shape, k, p, ocg):
     assert xp.shape[1] % 32 == 0
     cf._DW_PLANES.clear()
 
+
+# wave207: the tap kernel loads before its mask multiplies the value to zero,
+# so every lane consumes whatever the guard holds (0 * NaN is NaN).  The guard
+# therefore has to span the whole offset range at both ends of the plane
+# stack; pad 0 has the largest head and no tail, which wave205 introduced.
+@pytest.mark.parametrize("kh,kw", [(3, 3), (5, 5), (3, 5), (5, 3), (7, 7)])
+@pytest.mark.parametrize("iw", [8, 20, 56])
+def test_dx_guard_span_covers_both_ends(kh, kw, iw):
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    for ph in range(kh // 2 + 1):
+        for pw in range(kw // 2 + 1):
+            span = cf.dx_guard_span(ph, pw, iw, kh, kw)
+            head = (kh - 1 - ph) * iw + (kw - 1 - pw)
+            tail = ph * iw + pw
+            assert span % 64 == 0
+            assert span >= head and span >= tail
+            assert max(head, tail) == 0 or span - max(head, tail) < 64
+
+
+def test_dx_guard_lanes_consume_the_guard():
+    """A poisoned guard reaches dX, so it must be zero and wide enough.
+
+    Called straight, not through conv2d, so the guard is under the test's
+    control.  The pad-0 k5 cell is the one whose head span (84 elements at
+    IW 20) the wave205 guard of 0 did not cover at all.
+    """
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    from flag_gems.runtime import torch_device_fn
+
+    torch.manual_seed(0)
+    kh = kw = 5
+    ih = iw = 20
+    oh = ow = 16
+    g, og, ic, n = 2, 2, 4, 2
+    p = ih * iw
+    npl = n * g * og
+    span = cf.dx_guard_span(0, 0, iw, kh, kw)
+    assert span == 128
+    w = torch.randn(g * og, ic, kh, kw, dtype=torch.float16) * 0.25
+    dy = torch.randn(npl, oh, ow, dtype=torch.float16)
+
+    def run(guard_fill):
+        buf = torch.zeros(2 * span + npl * p, dtype=torch.float16)
+        for pl in range(npl):
+            off = span + pl * p
+            buf[off:off + oh * iw].view(oh, iw)[:, :ow] = dy[pl]
+        if guard_fill is not None:
+            buf[:span] = guard_fill
+            buf[span + npl * p:] = guard_fill
+        dx = torch.empty((n, g * ic, ih, iw), dtype=torch.float32)
+        chunk = min(cf._dx_guard_chunk(p), 1 << (p.bit_length() - 1))
+        with torch_device_fn.device("cpu"):
+            cf._dx_guard_kernel[(n * g, (p + chunk - 1) // chunk)](
+                buf, w, dx, G=g, OG=og, IC=ic, P=p, IW=iw, IH=ih, PH=0, PW=0,
+                KH=kh, KW=kw, CHUNK=chunk, POW2W=False, GUARD=span,
+                num_warps=2)
+        return dx
+
+    poisoned = run(float("nan"))
+    assert int(torch.isnan(poisoned).sum()) > 0
+    dx = run(0.0)
+    assert int(torch.isnan(dx).sum()) == 0
+    xa = np.zeros((n, g * ic, ih, iw), np.float64)
+    dyn = dy.double().numpy().reshape(n, g * og, oh, ow)
+    dxr, _ = _bwd_oracle2(xa, w.double().numpy(), dyn,
+                          1, 1, 0, 0, 1, 1)
+    assert _rel(dx.numpy(), dxr) < 1e-2
+
+
+@pytest.mark.parametrize("geom", [GEOM_PAD0[1], GEOM_PAD0[4]])
+def test_group_bwd_pad0_f16_repeats_are_bitwise(geom):
+    """wave207: the pad-0 f16 cells were reading outside the guard stack."""
+    shape, kh, kw, ph, pw, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, _, _ = _build2(shape, kh, kw, torch.float16, g, wc, ocg)
+    outs = []
+    for _ in range(4):
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=(ph, pw), groups=g)
+            gx, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        assert int(torch.isnan(gx).sum()) == 0
+        outs.append((gx, gw))
+    for gx, gw in outs[1:]:
+        assert torch.equal(gx, outs[0][0])
+        assert torch.equal(gw, outs[0][1])

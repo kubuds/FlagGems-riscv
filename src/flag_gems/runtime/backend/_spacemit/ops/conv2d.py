@@ -1949,6 +1949,22 @@ def _dx_guard_kernel(
         tl.store(db + 7 * P + idx, a7)
 
 
+def dx_guard_span(ph, pw, iw, kh, kw):
+    """Elements of zero guard needed at each end of the dY plane stack.
+
+    The tap offsets run from ``(PH - (KH-1)) * IW + (PW - (KW-1))`` up to
+    ``PH * IW + PW``, and every lane loads before its mask multiplies the
+    value to zero (a value op, so the pointer stays a flat offset), so both
+    ends need the full span: a pad below the centre makes the head span the
+    larger one, and pad 0 needs no tail at all.  wave207: the pad-0 cells of
+    wave205 were reading up to (KH-1)*IW + KW-1 elements before the buffer,
+    which is what the intermittent NaN in the f16 cells was.
+    """
+    head = (kh - 1 - ph) * iw + (kw - 1 - pw)
+    tail = ph * iw + pw
+    return ((max(head, tail) + 63) // 64) * 64
+
+
 def _dx_guard_chunk(p):
     """CHUNK for the guard kernel (wave201): 512 up to 1024 px of plane,
     1024 above.
@@ -2054,14 +2070,15 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
                      device=out_grad.device)
     if os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_GUARD", "1") != "0":
         # wave201: one contiguous copy of the whole dY stack with GUARD zeros
-        # at each end, taps read at constant offsets off that copy.
+        # at each end, taps read at constant offsets off that copy; wave207
+        # sizes both ends from dx_guard_span (pad 0 needs the head only).
         # wave205: a pad below the centre makes the output plane a
         # sub-rectangle, so each plane is embedded in an IH x IW zero plane
         # (allocated zeroed once per shape; only the corner is rewritten).
         planes = in_n * groups * og
         same = (oh == ih and ow == iw)
         numel = planes * p
-        guard = ((ph * iw + pw + 63) // 64) * 64
+        guard = dx_guard_span(ph, pw, iw, kh, kw)
         tag = None if same else ("emb", ih, iw, oh, ow)
         buf = _dx_guard_buffer(out_grad.device, plane_dtype, numel, guard,
                                tag)
