@@ -439,6 +439,10 @@ def _conv2d_weight_grad_unfold(
     # patch matrix the unfold path would build, so k5 at 64x64 and 28x28 fits.
     # The kernels are dw_flat_taps in the spacemit backend;
     # FLAGGEMS_SPACEMIT_CONV_WGRAD_FLAT=0 restores the unfold + bmm path.
+    # wave208: 3x5 and 5x3 take the same kernels on a padded geometry (a 3x5
+    # is a 5x5 with one zero row each side and the pad one larger), which
+    # measures 2.0-2.2x the unfold path on the 34x34 cells and 1.05x on the
+    # 18x20 ones where the plane copies dominate.
     # wave194: f16/bf16 take the same route.  The planes follow the input
     # dtype (half the copy and half the tap re-read), the multiply and the
     # accumulators stay f32, and the result is cast back once at the end.

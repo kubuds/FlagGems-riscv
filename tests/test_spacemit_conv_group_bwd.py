@@ -275,7 +275,17 @@ def test_group_bwd_pad_routes_are_in_gate():
                                    (1, 1), torch.float32, 1 << 20)
         assert not dw_flat_applies(kh, kh, (2, 2), (kh // 2, kh // 2),
                                    (1, 1), torch.float32, 1 << 20)
-    assert not dw_flat_applies(3, 5, (1, 1), (1, 2), (1, 1), torch.float32,
+    # wave208: 3x5 and 5x3 run the 5x5 kernels on a padded geometry, so they
+    # are in the gate now; a pad past the centre of the real kernel is not
+    assert dw_flat_applies(3, 5, (1, 1), (1, 2), (1, 1), torch.float32,
+                           1 << 20)
+    assert dw_flat_applies(5, 3, (1, 1), (2, 1), (1, 1), torch.float32,
+                           1 << 20)
+    assert dw_flat_applies(3, 5, (1, 1), (0, 0), (1, 1), torch.float32,
+                           1 << 20)
+    assert not dw_flat_applies(3, 5, (1, 1), (2, 2), (1, 1), torch.float32,
+                               1 << 20)
+    assert not dw_flat_applies(3, 7, (1, 1), (1, 3), (1, 1), torch.float32,
                                1 << 20)
     assert not dw_flat_applies(3, 3, (1, 1), (1, 1), (2, 2), torch.float32,
                                1 << 20)
@@ -1202,3 +1212,58 @@ def test_group_bwd_pad0_f16_repeats_are_bitwise(geom):
     for gx, gw in outs[1:]:
         assert torch.equal(gx, outs[0][0])
         assert torch.equal(gw, outs[0][1])
+
+
+# wave208: the non-square cells still on the unfold path.  A 3x5 is a 5x5 with
+# one zero row above and below and the row pad one larger, so the square
+# kernels run on the padded geometry and the real 15 taps slice back out.
+GEOM_NS = [
+    ((2, 8, 18, 20), 3, 5, 1, 2, 2, 2),
+    ((2, 8, 20, 18), 5, 3, 2, 1, 2, 2),
+    ((2, 8, 18, 20), 3, 5, 0, 0, 2, 2),     # pad 0 in both axes
+    ((2, 8, 20, 18), 5, 3, 2, 0, 2, 2),     # one axis centred, one at 0
+    ((2, 8, 18, 18), 3, 5, 0, 2, 2, 4),     # og 4, uneven pads
+]
+
+
+@pytest.mark.parametrize("geom", GEOM_NS)
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 3e-5),
+                                       (torch.float16, 5e-3)])
+def test_group_bwd_nonsquare_dw_matches_f64(geom, dtype, tol):
+    """wave208: dX and dW of a 3x5 / 5x3 kernel against the f64 oracle."""
+    shape, kh, kw, ph, pw, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, xa, wa = _build2(shape, kh, kw, dtype, g, wc, ocg)
+    xx = x.clone().requires_grad_(True)
+    ww = wt.clone().requires_grad_(True)
+    with flag_gems.use_gems():
+        y = F.conv2d(xx, ww, None, padding=(ph, pw), groups=g)
+        gx, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+    dxr, dwr = _bwd_oracle2(xa, wa, np.ones(tuple(y.shape)), 1, 1, ph, pw,
+                            1, 1)
+    assert int(torch.isnan(gw).sum()) == 0
+    assert _rel(gx.float().numpy(), dxr) < tol
+    assert _rel(gw.float().numpy(), dwr) < tol
+
+
+@pytest.mark.parametrize("geom", GEOM_NS[:4])
+def test_group_bwd_nonsquare_dw_routes_agree(geom):
+    """The padded-square route and the unfold path differ only by tap order."""
+    shape, kh, kw, ph, pw, g, ocg = geom
+    wc = shape[1] // g
+    x, wt, _, _ = _build2(shape, kh, kw, torch.float32, g, wc, ocg)
+
+    def gw(flat):
+        os.environ[KNOB_WFLAT] = "1" if flat else "0"
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=(ph, pw), groups=g)
+            _, g_ = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        del os.environ[KNOB_WFLAT]
+        return g_
+
+    a = gw(True)
+    b = gw(False)
+    scale = b.abs().max().item() or 1.0
+    assert (a - b).abs().max().item() / scale < 1e-6

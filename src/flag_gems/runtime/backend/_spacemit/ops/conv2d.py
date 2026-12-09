@@ -1457,15 +1457,17 @@ def _dw_planes(nx, ny, lqx, w2, ih, iw, kh, ph, pw, pdt, device):
 
 
 def dw_flat_applies(kh, kw, stride, padding, dilation, dtype, nbytes):
-    """Whether the flat-tap dW route covers this call (wave192/205).
+    """Whether the flat-tap dW route covers this call (wave192/205/208).
 
     Square 3x3 / 5x5 stride-1 with any pad from 0 to the centre (wave205 used
     to require the centred pad), any dilation-free geometry, and the two
-    padded planes under the 256 MB bound the unfold path also uses.
+    padded planes under the 256 MB bound the unfold path also uses.  wave208:
+    3x5 and 5x3 are admitted too - they run the 5x5 kernels on a padded
+    geometry (see dw_flat_taps), which is still twice the unfold path.
     """
     return (
-        kh == kw
-        and kh in (3, 5)
+        kh in (3, 5)
+        and kw in (3, 5)
         and stride == (1, 1)
         and 0 <= padding[0] <= (kh - 1) // 2
         and 0 <= padding[1] <= (kw - 1) // 2
@@ -1516,6 +1518,20 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
     same wheel limitation wave65 recorded), and the f32 plane still measures
     19.5 -> 12.2 ms at (8,64,32,32) and 229.2 -> 37.3 for 5x5 at 64x64.
     """
+    if kh != kw:
+        # wave208: a 3x5 is a 5x5 with one zero row above and below and the
+        # row pad one larger (the same for the columns of a 5x3).  The layout
+        # depends only on (k, pad), so the square kernels run unchanged on the
+        # padded geometry and the real 15 taps slice back out; the two extra
+        # taps read the plane's zero head and are dropped here.
+        kh2 = kw2 = 5
+        ph2 = ph + (1 if kh == 3 else 0)
+        pw2 = pw + (1 if kw == 3 else 0)
+        out = dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh2, kw2, ph2, pw2,
+                           groups)
+        out = out.reshape(-1, ic, 5, 5)
+        out = out[:, :, 1:4, :] if kh == 3 else out[:, :, :, 1:4]
+        return out.reshape(-1, ic * kh * kw)
     og = out_grad.shape[1] // groups
     oh = out_grad.shape[2]
     ow = out_grad.shape[3]
