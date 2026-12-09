@@ -295,7 +295,12 @@ def test_group_bwd_pad_routes_are_in_gate():
 
 
 def test_group_bwd_ic16_dx_routes_are_in_gate():
-    """wave209: the 16-accumulator dX route takes ic 16 f32 at >= 1024 px."""
+    """wave209: the 16-accumulator dX route takes ic 16 f32 at >= 1024 px.
+
+    wave211 extends the same cell to f16/bf16 dY planes (the kernel widens
+    the load); the 16-bit dtype still has the DX_FLAT4_16 opt-out in
+    dx_direct itself.
+    """
     from flag_gems.runtime.backend._spacemit.ops.conv2d import (
         dx_direct_applies,
     )
@@ -308,20 +313,27 @@ def test_group_bwd_ic16_dx_routes_are_in_gate():
                              34, 34)
     assert not dx_direct_applies(16, 16, 30, 30, 3, 3, 1, 1, torch.float32,
                                  30, 30)
-    assert not dx_direct_applies(16, 16, 34, 34, 3, 3, 1, 1, torch.float16,
-                                 34, 34)
+    assert dx_direct_applies(16, 16, 34, 34, 3, 3, 1, 1, torch.float16,
+                             34, 34)
+    assert dx_direct_applies(16, 16, 34, 34, 3, 3, 1, 1, torch.bfloat16,
+                             34, 34)
+    assert not dx_direct_applies(16, 16, 30, 30, 3, 3, 1, 1, torch.float16,
+                                 30, 30)
     assert not dx_direct_applies(16, 20, 34, 34, 3, 3, 1, 1, torch.float32,
                                  34, 34)
 
 
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5),
+                                       (torch.float16, 4e-3),
+                                       (torch.bfloat16, 4e-3)])
 @pytest.mark.parametrize("shape,g,ocg", [
     ((2, 32, 34, 34), 2, 16),   # 16 channels per group, 16 outputs per group
     ((2, 32, 32, 36), 2, 16),   # non-square input plane
 ])
-def test_group_bwd_ic16_dx_matches_f64(shape, g, ocg):
-    """wave209: og16/ic16 dX on the flat guard route matches the f64 oracle."""
+def test_group_bwd_ic16_dx_matches_f64(shape, g, ocg, dtype, tol):
+    """wave209/211: og16/ic16 dX on the flat guard route matches f64."""
     wc = shape[1] // g
-    x, wt, xa, wa = _build(shape, 3, torch.float32, g, wc, ocg)
+    x, wt, xa, wa = _build(shape, 3, dtype, g, wc, ocg)
     xx = x.clone().requires_grad_(True)
     ww = wt.clone().requires_grad_(True)
     with flag_gems.use_gems():
@@ -331,8 +343,8 @@ def test_group_bwd_ic16_dx_matches_f64(shape, g, ocg):
     oh, ow = h, w
     dxr, dwr = _bwd_oracle2(xa, wa, np.ones((n, g * ocg, oh, ow)), 1, 1,
                             1, 1, 1, 1)
-    assert _rel(gx.float().numpy(), dxr) < 2e-5
-    assert _rel(gw.float().numpy(), dwr) < 2e-5
+    assert _rel(gx.float().numpy(), dxr) < tol
+    assert _rel(gw.float().numpy(), dwr) < tol
 
 
 @pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5),
