@@ -1980,6 +1980,103 @@ def _dx_guard_kernel(
         tl.store(db + 7 * P + idx, a7)
 
 
+# wave209: the ic=16 cells (og16 56x56 g4, and any 16-channel group) had no
+# flat route at all: the guard kernel stops at eight accumulators, the block
+# kernel at og 4, so their dX ran the cols+fold path (45.6 ms at og16 56x56
+# g4).  This variant is the same kernel with sixteen accumulators; one dv load
+# feeds all sixteen, so the tap traffic does not grow with IC.  Measured dX
+# alone at og16 56x56 g4 f32: fold 45.6 ms against 12.4 ms here (chunk 512;
+# 128 -> 20.0, 256 -> 14.7), rel 5.6e-07 against the fold result.
+@triton.jit
+def _dx_guard16_kernel(
+    DY, W, DX,
+    G: tl.constexpr, OG: tl.constexpr,
+    P: tl.constexpr, IW: tl.constexpr, IH: tl.constexpr,
+    PH: tl.constexpr, PW: tl.constexpr, KH: tl.constexpr, KW: tl.constexpr,
+    CHUNK: tl.constexpr, POW2W: tl.constexpr, GUARD: tl.constexpr,
+):
+    ng = tl.program_id(0)
+    g = ng % G
+    KK: tl.constexpr = KH * KW
+    base = tl.program_id(1) * CHUNK
+    if P % CHUNK != 0:
+        base = tl.minimum(base, P - CHUNK)
+    idx = base + tl.arange(0, CHUNK)
+    if POW2W:
+        c = idx & (IW - 1)
+    else:
+        c = idx % IW
+    r = idx // IW
+    dbase = DY + GUARD + ng * OG * P
+    a0 = tl.zeros((CHUNK,), tl.float32)
+    a1 = tl.zeros((CHUNK,), tl.float32)
+    a2 = tl.zeros((CHUNK,), tl.float32)
+    a3 = tl.zeros((CHUNK,), tl.float32)
+    a4 = tl.zeros((CHUNK,), tl.float32)
+    a5 = tl.zeros((CHUNK,), tl.float32)
+    a6 = tl.zeros((CHUNK,), tl.float32)
+    a7 = tl.zeros((CHUNK,), tl.float32)
+    a8 = tl.zeros((CHUNK,), tl.float32)
+    a9 = tl.zeros((CHUNK,), tl.float32)
+    a10 = tl.zeros((CHUNK,), tl.float32)
+    a11 = tl.zeros((CHUNK,), tl.float32)
+    a12 = tl.zeros((CHUNK,), tl.float32)
+    a13 = tl.zeros((CHUNK,), tl.float32)
+    a14 = tl.zeros((CHUNK,), tl.float32)
+    a15 = tl.zeros((CHUNK,), tl.float32)
+    for ky in tl.static_range(KH):
+        rows = r + (PH - ky)
+        rmv = ((rows >= 0) & (rows < IH)).to(tl.float32)
+        for kx in tl.static_range(KW):
+            off = (PH - ky) * IW + (PW - kx)
+            if kx != PW:
+                mf = c >= 0
+                if kx > PW:
+                    mf = c >= (kx - PW)
+                elif kx < PW:
+                    mf = c < IW - (PW - kx)
+                mfv = rmv * mf.to(tl.float32)
+            else:
+                mfv = rmv
+            for o in range(OG):
+                dv = tl.load(dbase + o * P + idx + off).to(tl.float32)
+                dv = dv * mfv
+                wb = W + ((g * OG + o) * 16) * KK + ky * KW + kx
+                a0 += tl.load(wb).to(tl.float32) * dv
+                a1 += tl.load(wb + KK).to(tl.float32) * dv
+                a2 += tl.load(wb + 2 * KK).to(tl.float32) * dv
+                a3 += tl.load(wb + 3 * KK).to(tl.float32) * dv
+                a4 += tl.load(wb + 4 * KK).to(tl.float32) * dv
+                a5 += tl.load(wb + 5 * KK).to(tl.float32) * dv
+                a6 += tl.load(wb + 6 * KK).to(tl.float32) * dv
+                a7 += tl.load(wb + 7 * KK).to(tl.float32) * dv
+                a8 += tl.load(wb + 8 * KK).to(tl.float32) * dv
+                a9 += tl.load(wb + 9 * KK).to(tl.float32) * dv
+                a10 += tl.load(wb + 10 * KK).to(tl.float32) * dv
+                a11 += tl.load(wb + 11 * KK).to(tl.float32) * dv
+                a12 += tl.load(wb + 12 * KK).to(tl.float32) * dv
+                a13 += tl.load(wb + 13 * KK).to(tl.float32) * dv
+                a14 += tl.load(wb + 14 * KK).to(tl.float32) * dv
+                a15 += tl.load(wb + 15 * KK).to(tl.float32) * dv
+    db = DX + ng * 16 * P
+    tl.store(db + idx, a0)
+    tl.store(db + P + idx, a1)
+    tl.store(db + 2 * P + idx, a2)
+    tl.store(db + 3 * P + idx, a3)
+    tl.store(db + 4 * P + idx, a4)
+    tl.store(db + 5 * P + idx, a5)
+    tl.store(db + 6 * P + idx, a6)
+    tl.store(db + 7 * P + idx, a7)
+    tl.store(db + 8 * P + idx, a8)
+    tl.store(db + 9 * P + idx, a9)
+    tl.store(db + 10 * P + idx, a10)
+    tl.store(db + 11 * P + idx, a11)
+    tl.store(db + 12 * P + idx, a12)
+    tl.store(db + 13 * P + idx, a13)
+    tl.store(db + 14 * P + idx, a14)
+    tl.store(db + 15 * P + idx, a15)
+
+
 def dx_guard_span(ph, pw, iw, kh, kw):
     """Elements of zero guard needed at each end of the dY plane stack.
 
@@ -2059,7 +2156,8 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
             out_dtype):
     """Grouped stride-1 conv input gradient as flat 1-D taps (wave191/196/205).
 
-    Gate (caller checks it): IC in {1, 2, 4, 8}, stride 1, dilation 1,
+    Gate (caller checks it): IC in {1, 2, 4, 8} (wave209 adds the 16-accumulator
+    kernel for IC == 16 on f32 planes), stride 1, dilation 1,
     0 <= ph <= kh // 2, 0 <= pw <= kw // 2, 3 <= kh, kw <= 7, IW >= 8,
     256 <= IH*IW <= 4096, f32 or a 16-bit dtype whose plane is kept 16-bit
     (wave195).
@@ -2123,12 +2221,24 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
                 _dx_sub_copy_kernel[(planes, triton.cdiv(oh, rb))](
                     dy, buf, DOFF=guard, OH=oh, OW=ow, IW=iw, LS=p,
                     RB=rb, BW=bw, num_warps=4)
-            _dx_guard_kernel[(in_n * groups, triton.cdiv(p, chunk))](
-                buf, weight, dx,
-                G=groups, OG=og, IC=ic, P=p, IW=iw, IH=ih, PH=ph, PW=pw,
-                KH=kh, KW=kw, CHUNK=chunk,
-                POW2W=(iw == triton.next_power_of_2(iw)), GUARD=guard,
-                num_warps=2)
+            if ic == 16:
+                # wave209: sixteen accumulators cannot take the 1024-lane block
+                # (64 KB of accumulators); 512 measured best, 12.4 ms at
+                # og16 56x56 g4 against 45.6 for the fold path.
+                chunk = min(chunk, 512)
+                _dx_guard16_kernel[(in_n * groups, triton.cdiv(p, chunk))](
+                    buf, weight, dx,
+                    G=groups, OG=og, P=p, IW=iw, IH=ih, PH=ph, PW=pw,
+                    KH=kh, KW=kw, CHUNK=chunk,
+                    POW2W=(iw == triton.next_power_of_2(iw)), GUARD=guard,
+                    num_warps=2)
+            else:
+                _dx_guard_kernel[(in_n * groups, triton.cdiv(p, chunk))](
+                    buf, weight, dx,
+                    G=groups, OG=og, IC=ic, P=p, IW=iw, IH=ih, PH=ph, PW=pw,
+                    KH=kh, KW=kw, CHUNK=chunk,
+                    POW2W=(iw == triton.next_power_of_2(iw)), GUARD=guard,
+                    num_warps=2)
         if dx_dtype is not out_dtype:
             return _fast_cast(dx, out_dtype)
         return dx
@@ -2160,7 +2270,7 @@ def dx_flat(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, groups,
 
 def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype, oh=None, ow=None,
                       dh=1, dw=1):
-    """Whether dx_direct has a route for this cell (wave196/205).
+    """Whether dx_direct has a route for this cell (wave196/205/209).
 
     Kept next to the routes it describes so the generic module's gate cannot
     drift from the backend's: the flat tap route covers IC in {1,2,4,8} and
@@ -2171,15 +2281,19 @@ def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype, oh=None, ow=None,
     may be smaller than the input plane) when it can build the embedded dY
     plane; the block kernel still reads dY with the input stride and therefore
     stays on same-size cells.
+
+    wave209: a 16-channel group has its own flat kernel (16 accumulators), so
+    ic == 16 joins the flat route for f32 planes at >= 1024 px and og <= 16.
     """
     if dtype not in (torch.float32, torch.float16, torch.bfloat16):
         return False
     p = ih * iw
     same = oh is None or (oh == ih and ow == iw)
+    big16 = (ic == 16 and og <= 16 and p >= 1024
+             and dtype is torch.float32)
     flat_ok = (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
-        and 1 < og <= 8
-        and ic in (1, 2, 4, 8)
+        and ((1 < og <= 8 and ic in (1, 2, 4, 8)) or big16)
         and 256 <= p <= 4096
         and iw >= 8
         and 0 <= ph <= kh // 2
@@ -2218,8 +2332,9 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
     # carry PH/PW, so only the gate widened.
     if (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
-        and 1 < og <= 8
-        and ic in (1, 2, 4, 8)
+        and ((1 < og <= 8 and ic in (1, 2, 4, 8))
+             or (ic == 16 and og <= 16 and out_dtype is torch.float32
+                 and p >= 1024))
         and dh == 1
         and dw == 1
         and (out_dtype is torch.float32
