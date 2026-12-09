@@ -321,6 +321,36 @@ def test_group_bwd_ic16_dx_routes_are_in_gate():
                                  30, 30)
     assert not dx_direct_applies(16, 20, 34, 34, 3, 3, 1, 1, torch.float32,
                                  34, 34)
+    # wave211: the 8-accumulator kernel takes og up to 16 (it keeps one
+    # accumulator per input channel, so the output count does not pressure
+    # the registers); og 9..16 measured 1.26-1.70x the fold path.
+    assert dx_direct_applies(8, 12, 34, 34, 3, 3, 1, 1, torch.float32,
+                             34, 34)
+    assert dx_direct_applies(8, 16, 64, 64, 3, 3, 1, 1, torch.float16,
+                             64, 64)
+    assert not dx_direct_applies(8, 20, 34, 34, 3, 3, 1, 1, torch.float32,
+                                 34, 34)
+
+
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5),
+                                       (torch.float16, 4e-3)])
+@pytest.mark.parametrize("shape,g,icg,ocg", [
+    ((2, 16, 34, 34), 2, 8, 12),   # og 12 on the 8-accumulator route
+    ((2, 16, 34, 34), 2, 8, 16),   # og 16 at the new cap
+])
+def test_group_bwd_og_up_to_16_matches_f64(shape, g, icg, ocg, dtype, tol):
+    """wave211: og 9..16 with ic <= 8 on the flat guard route matches f64."""
+    x, wt, xa, wa = _build(shape, 3, dtype, g, icg, ocg)
+    xx = x.clone().requires_grad_(True)
+    ww = wt.clone().requires_grad_(True)
+    with flag_gems.use_gems():
+        y = F.conv2d(xx, ww, None, padding=1, groups=g)
+        gx, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+    n, c, h, w = shape
+    dxr, dwr = _bwd_oracle2(xa, wa, np.ones((n, g * ocg, h, w)), 1, 1,
+                            1, 1, 1, 1)
+    assert _rel(gx.float().numpy(), dxr) < tol
+    assert _rel(gw.float().numpy(), dwr) < tol
 
 
 @pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5),

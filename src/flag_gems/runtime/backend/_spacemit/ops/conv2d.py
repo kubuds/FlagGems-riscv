@@ -2290,7 +2290,11 @@ def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype, oh=None, ow=None,
     the 8-accumulator one did (wave195), so f16 and bf16 join the same cell;
     the plane stays 16-bit and the result is bit-identical to cols+fold
     (measured on og16 34x34 g2 and og16 56x56 g4).  The 16-bit knob below
-    (DX_FLAT4_16) still opts out.
+    (DX_FLAT4_16) still opts out.  The 8-accumulator kernel keeps one
+    accumulator per input channel, so OG does not pressure its registers: the
+    og <= 8 cap was never measured past 8, and og 9..16 measures 1.26-1.70x
+    the fold path on nine geometries (og12 32x32 g8 1.61x, og9 34x34 g8 1.70x,
+    og16 64x64 g8 1.59x), so the cap moves to 16.
     """
     if dtype not in (torch.float32, torch.float16, torch.bfloat16):
         return False
@@ -2300,7 +2304,7 @@ def dx_direct_applies(ic, og, ih, iw, kh, kw, ph, pw, dtype, oh=None, ow=None,
              and dtype in (torch.float32, torch.float16, torch.bfloat16))
     flat_ok = (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
-        and ((1 < og <= 8 and ic in (1, 2, 4, 8)) or big16)
+        and ((1 < og <= 16 and ic in (1, 2, 4, 8)) or big16)
         and 256 <= p <= 4096
         and iw >= 8
         and 0 <= ph <= kh // 2
@@ -2339,7 +2343,7 @@ def dx_direct(out_grad, weight, in_n, ic, ih, iw, kh, kw, ph, pw, dh, dw,
     # carry PH/PW, so only the gate widened.
     if (
         os.environ.get("FLAGGEMS_SPACEMIT_CONV_DX_FLAT4", "1") != "0"
-        and ((1 < og <= 8 and ic in (1, 2, 4, 8))
+        and ((1 < og <= 16 and ic in (1, 2, 4, 8))
              or (ic == 16 and og <= 16
                  and out_dtype in (torch.float32, torch.float16,
                                    torch.bfloat16)
