@@ -256,6 +256,25 @@ def _dw_plane_copy_kernel(SRC, DST, IH: tl.constexpr, IW: tl.constexpr,
 
 
 @triton.jit
+def _plane_flat_copy_kernel(SRC, DST, NOFF: tl.constexpr, DROW: tl.constexpr,
+                            N: tl.constexpr, BLOCK: tl.constexpr):
+    """wave206: one contiguous run per plane, SRC[p*N : p*N+N] to
+    DST[p*DROW+NOFF : ...].
+
+    The 2-D tile copy exists to move an IW-wide row into a W2-wide plane.  When
+    W2 == IW (pad 0) there is no shift at all and the tile's masked store is
+    pure loss: the x stack at 56x56 g8 ic8 copies in 0.57 ms here (single
+    run) against 2.9 ms for the RB=64 tile; per plane with a 4096-lane block
+    the whole copy measures 0.6 ms.
+    """
+    p = tl.program_id(0)
+    idx = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = idx < N
+    tl.store(DST + p * DROW + NOFF + idx, tl.load(SRC + p * N + idx, mask=m),
+             mask=m)
+
+
+@triton.jit
 def _ld32(ptr):
     """Load a plane element and widen it to f32 (a no-op for f32 planes).
 
@@ -1408,6 +1427,35 @@ def _dw_direct_launch(xc, dy, pdt, in_n, groups, og, ic, ih, iw):
     return out
 
 
+_DW_PLANES = {}
+
+
+def _dw_planes(nx, ny, lqx, w2, ih, iw, kh, ph, pw, pdt, device):
+    """wave206: the two dW planes, zeroed once per layout and then reused.
+
+    The copies rewrite every plane's interior; the row/column guards and the
+    slack after the last chunk are written by nobody, so they only have to be
+    zero the first time.  Keyed on the whole layout - a buffer whose strides
+    match but whose row width does not would hand the kernel stale values
+    where it expects zeros (the same reason _dw_workspace keys on the layout).
+    Returns (xp, dyp, fresh); fresh asks the caller to fill both.
+    """
+    key = (nx, ny, lqx, w2, ih, iw, kh, ph, pw, pdt, str(device))
+    ws = _DW_PLANES.get(key)
+    if ws is not None:
+        return ws[0], ws[1], False
+    total = (nx + ny) * lqx
+    if total * (2 if pdt is not torch.float32 else 4) > (32 << 20):
+        return (torch.empty((nx, lqx), dtype=pdt, device=device),
+                torch.empty((ny, lqx), dtype=pdt, device=device), True)
+    if len(_DW_PLANES) >= 4:
+        _DW_PLANES.pop(next(iter(_DW_PLANES)))
+    xp = torch.zeros((nx, lqx), dtype=pdt, device=device)
+    dyp = torch.zeros((ny, lqx), dtype=pdt, device=device)
+    _DW_PLANES[key] = (xp, dyp)
+    return xp, dyp, True
+
+
 def dw_flat_applies(kh, kw, stride, padding, dilation, dtype, nbytes):
     """Whether the flat-tap dW route covers this call (wave192/205).
 
@@ -1518,21 +1566,47 @@ def dw_flat_taps(x, out_grad, in_n, ic, ih, iw, kh, kw, ph, pw, groups):
     else:
         kernel, chunk, ot = _dw_flat3_kernel, 256, 1
     lq = triton.cdiv((ih + 2 * ph) * w2, chunk) * chunk
-    lqx = lq + kh * w2 + 64
+    # wave206: round the channel stride to 32 elements.  lq + kh*w2 + 64 is
+    # 3694 f32 at k3 pad1 56x56 - 8 mod 16 bytes - so every plane base lands
+    # off a 16-byte boundary and the 9-tap core loses its f32 vector form:
+    # 32.0 -> 26.3 ms.  Pad 0 lands on 0 mod 16 already, so the rounding is
+    # free there; it only ever adds up to 31 lanes per plane of slack.
+    # FLAGGEMS_SPACEMIT_CONV_DW_PLANE=0 restores the wave205 copy plumbing.
+    new_planes = os.environ.get(
+        "FLAGGEMS_SPACEMIT_CONV_DW_PLANE", "1") != "0"
+    lqx = (lq + kh * w2 + 64 + 31) // 32 * 32 if new_planes \
+        else lq + kh * w2 + 64
     gn = in_n * groups
-    xp = torch.empty((gn * ic, lqx), dtype=pdt, device=x.device)
-    dyp = torch.empty((gn * og, lqx), dtype=pdt, device=dy.device)
     bw = triton.next_power_of_2(iw)
-    rb = 32 if bw <= 64 else 16
+    if new_planes:
+        xp, dyp, fresh = _dw_planes(gn * ic, gn * og, lqx, w2, ih, iw, kh,
+                                    ph, pw, pdt, x.device)
+        # one row-block of 64 per plane: the tile store is masked in the
+        # columns, so its cost is per-program overhead, not bandwidth - the
+        # two copies at 56x56 go 4.4/4.5 (RB=32) -> 2.9/2.7 ms (RB=64).
+        rb = 64
+    else:
+        xp = torch.empty((gn * ic, lqx), dtype=pdt, device=x.device)
+        dyp = torch.empty((gn * og, lqx), dtype=pdt, device=x.device)
+        fresh = True
+        rb = 32 if bw <= 64 else 16
     cpw = 8 if bw <= 32 else 4
     with torch_device_fn.device(x.device):
-        _fill_scalar_kernel[(triton.cdiv(xp.numel(), 8192),)](
-            xp, xp.numel(), 0.0, BLOCK=8192)
-        _fill_scalar_kernel[(triton.cdiv(dyp.numel(), 8192),)](
-            dyp, dyp.numel(), 0.0, BLOCK=8192)
-        _dw_plane_copy2d_kernel[(gn * ic, triton.cdiv(ih, rb))](
-            xc, xp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=kh - 1 + ph,
-            DROW=lqx, RB=rb, BW=bw, num_warps=cpw)
+        if fresh:
+            _fill_scalar_kernel[(triton.cdiv(xp.numel(), 8192),)](
+                xp, xp.numel(), 0.0, BLOCK=8192)
+            _fill_scalar_kernel[(triton.cdiv(dyp.numel(), 8192),)](
+                dyp, dyp.numel(), 0.0, BLOCK=8192)
+        if w2 == iw and new_planes:
+            # wave206: pad 0 keeps the input row width, so the plane copy is
+            # one contiguous run of P per plane instead of a 2-D tile.
+            _plane_flat_copy_kernel[(gn * ic, triton.cdiv(ih * iw, 4096))](
+                xc, xp, NOFF=(kh - 1 + ph) * w2, DROW=lqx, N=ih * iw,
+                BLOCK=4096)
+        else:
+            _dw_plane_copy2d_kernel[(gn * ic, triton.cdiv(ih, rb))](
+                xc, xp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=kh - 1 + ph,
+                DROW=lqx, RB=rb, BW=bw, num_warps=cpw)
         if oh == ih and ow == iw:
             _dw_plane_copy2d_kernel[(gn * og, triton.cdiv(ih, rb))](
                 dy, dyp, IH=ih, IW=iw, W2=w2, COLP=pw, ROFF=ph,

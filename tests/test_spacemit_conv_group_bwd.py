@@ -1036,3 +1036,80 @@ def test_dx_guard_buffer_reused_and_zero_guarded():
     assert other is not b1 and other.dtype is torch.float16
     cf._DX_GUARD_BUFS.clear()
 
+
+KNOB_DWP = "FLAGGEMS_SPACEMIT_CONV_DW_PLANE"
+
+# pad 0 exercises the flat per-plane copy, an odd og keeps pad 1 off the direct
+# route so the 2-D tile copy and the rounded stride are what runs there.
+PLANE_GEOM = [
+    ((2, 8, 18, 18), 3, 0, 2),
+    ((2, 8, 18, 18), 3, 1, 3),
+    ((2, 8, 16, 16), 5, 0, 2),
+    ((2, 8, 16, 16), 5, 2, 2),
+    ((2, 8, 12, 12), 3, 0, 4),
+]
+
+
+@pytest.mark.parametrize("shape,k,p,ocg", PLANE_GEOM)
+@pytest.mark.parametrize("dt", [torch.float32, torch.float16])
+def test_group_dw_plane_plumbing_is_bitwise(shape, k, p, ocg, dt):
+    """wave206: the copy plumbing is layout preserving, so it is bitwise.
+
+    The channel stride rounding, the 64-row copy tiles, the flat pad-0 copy
+    and the cached planes all keep the same numbers on every tap, so dW must
+    equal the wave205 route exactly, not just within a tolerance.
+    """
+    wc = shape[1] // 2
+    x, wt, _, _ = _build(shape, k, dt, 2, wc, ocg)
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=p, groups=2)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    os.environ[KNOB_DWP] = "0"
+    try:
+        gw_old = gw_of()
+    finally:
+        del os.environ[KNOB_DWP]
+    gw_new = gw_of()
+    assert torch.equal(gw_new, gw_old), (shape, k, p, dt)
+
+
+@pytest.mark.parametrize("shape,k,p,ocg", PLANE_GEOM)
+def test_group_dw_plane_workspace_reused(shape, k, p, ocg):
+    """wave206: one cached plane pair per layout, guards still zero, same dW."""
+    cf = importlib.import_module(
+        "flag_gems.runtime.backend._spacemit.ops.conv2d")
+    wc = shape[1] // 2
+    x, wt, _, _ = _build(shape, k, torch.float32, 2, wc, ocg)
+
+    def gw_of():
+        xx = x.clone().requires_grad_(True)
+        ww = wt.clone().requires_grad_(True)
+        with flag_gems.use_gems():
+            y = F.conv2d(xx, ww, None, padding=p, groups=2)
+            _, gw = torch.autograd.grad(y, (xx, ww), torch.ones_like(y))
+        return gw
+
+    cf._DW_PLANES.clear()
+    gw1 = gw_of()
+    assert len(cf._DW_PLANES) == 1
+    xp, dyp = next(iter(cf._DW_PLANES.values()))
+    gw2 = gw_of()
+    assert len(cf._DW_PLANES) == 1
+    xp2, dyp2 = next(iter(cf._DW_PLANES.values()))
+    assert xp is xp2 and dyp is dyp2
+    assert torch.equal(gw1, gw2)
+    # the row guard above the input and the slack after the last chunk are
+    # never written, so they must still be zero after two calls
+    w2 = shape[3] + 2 * p
+    assert float(xp[:, :(k - 1 + p) * w2].abs().sum()) == 0.0
+    assert float(xp[:, -32:].abs().sum()) == 0.0
+    assert float(dyp[:, -32:].abs().sum()) == 0.0
+    assert xp.shape[1] % 32 == 0
+    cf._DW_PLANES.clear()
+
