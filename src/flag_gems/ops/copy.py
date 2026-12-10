@@ -17,7 +17,10 @@ from typing import Optional
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -33,6 +36,46 @@ _FLOAT8_E8M0FNU = getattr(torch, "float8_e8m0fnu", None)
 @triton.jit
 def _copy_kernel(src):
     return src
+
+
+# wave214: aten.copy_ from a source that broadcasts one value over the whole
+# destination (every source stride is zero).  sum/mean backward materialises
+# exactly this: ones_like(grad).expand(sizes) -> new_empty_strided -> copy_.
+# The pointwise copy loses its vector form on the zero-stride source and runs
+# at 0.1 GB/s (16.1 ms for the 802816-element f16 grad of a 56x56 conv step,
+# against 0.8 ms of fill), while the value is the same for every lane.
+_BCAST1_BLOCK = 8192
+_BCAST1_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+)
+
+
+@libentry()
+@triton.jit
+def _bcast1_copy_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    v = tl.load(src_ptr).to(dst_ptr.dtype.element_ty)
+    tl.store(dst_ptr + offs, v, mask=offs < n)
+
+
+def _bcast1_ok(dst: torch.Tensor, src: torch.Tensor) -> bool:
+    if dst.layout != torch.strided or src.layout != torch.strided:
+        return False
+    if dst.device != src.device:
+        return False
+    if dst.dtype not in _BCAST1_DTYPES or src.dtype not in _BCAST1_DTYPES:
+        return False
+    if dst.is_quantized or src.is_quantized:
+        return False
+    if not dst.is_contiguous():
+        return False
+    if src.numel() != 1 and not all(s == 0 for s in src.stride()):
+        return False
+    return 1 < dst.numel() <= 2**31 - 1
 
 
 def _can_use_triton(dst: torch.Tensor, src: torch.Tensor) -> bool:
@@ -122,6 +165,16 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         return torch.ops.aten.copy_.default.redispatch(
             _FALLBACK_KEYSET, dst, src, non_blocking
         )
+
+    # wave214: single-value broadcast (see _bcast1_ok).  Aliasing is left to the
+    # generic path, which owns the overlapping-write semantics.
+    if _bcast1_ok(dst, src) and not torch._C._is_alias_of(dst, src):
+        n = dst.numel()
+        with torch_device_fn.device(dst.device):
+            _bcast1_copy_kernel[(triton.cdiv(n, _BCAST1_BLOCK),)](
+                src, dst, n, BLOCK=_BCAST1_BLOCK
+            )
+        return dst
 
     logger.debug("GEMS COPY_")
 
