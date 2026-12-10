@@ -12,23 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for the SpacemiT true-broadcast mul row kernel (wave216).
+"""Regression tests for the SpacemiT true-broadcast mul row kernels.
 
 A true broadcast -- neither operand has the output shape, e.g.
 ``(64,1) x (1,12544)`` -- used to take the common ND kernel, which derives
 every element's address with a runtime int64 div/mod that PtrAnalysis
 refuses to vectorize: 8.1 ms for 802816 f16 against 0.36 for a same-shape
 multiply, 40.5 ms for (1024,4096) f16 and 85.2 ms for (65536,1)x(1,128).
-``mul_bcast_row_kernel`` puts one output row in each program, so every
-address addend is either a scalar or the contiguous column vector.
+wave216 gave every output row its own program; wave217 gives each program a
+group of rows (two groups per slab), walks them with a runtime loop and hoists
+an operand that is broadcast along the row dimension, which is the per-head
+attention-mask case: (2,32,1024,128)x(2,32,1,128) f16 77.6 -> 2.1 ms.
 
-The tests pin three things:
+The tests pin four things:
 
-* the routing gates (``_bcast_layout``) accept what the kernel covers and
-  reject what it does not: fewer than 64 columns, a strided or negative
+* the routing gates (``_bcast_layout``) accept what the kernels cover and
+  reject what they do not: fewer than 64 columns, a strided or negative
   last-dim stride, mixed dtypes, same shapes, tiny outputs;
+* the plan (``_bcast_plan``) splits rows into two groups and keeps a whole
+  row per block, including the one-row and non-divisible cases;
 * the bits match aten for every shape x dtype that does route, including
-  NaN / inf / -0.0 payloads and int32;
+  NaN / inf / -0.0 payloads, int32, uneven row groups, strided rows and a
+  last dim that is not a power of two;
 * the paths that stay on the common implementation -- ``out=``, in-place
   ``mul_`` -- keep aten's results and error behaviour.
 
@@ -335,3 +340,74 @@ def test_bcast_shape_matches_torch():
     with pytest.raises(RuntimeError):
         with _spacemit().use_gems():
             torch.empty(2, 3) * torch.empty(2, 4)
+
+
+def test_bcast_plan_row_groups():
+    """Two row groups per slab, whole row per block, one row cannot be split."""
+    mod = _backend_module()
+    assert mod._bcast_plan((65536, 128), 2, 65536 * 128) == (32768, 128)
+    assert mod._bcast_plan((1024, 4096), 2, 1024 * 4096) == (512, 4096)
+    assert mod._bcast_plan((64, 12544), 2, 64 * 12544) == (32, 16384)
+    assert mod._bcast_plan((2, 32, 1024, 128), 2, 2 * 32 * 1024 * 128) == (512, 128)
+    # a single row cannot be split, and its row grid cannot fill the cores, so
+    # the block chooser keeps shrinking it to its 1024-lane floor
+    assert mod._bcast_plan((1, 4096), 2, 4096) == (1, 1024)
+    # an odd row count still yields two groups, the second one shorter
+    rpp, _ = mod._bcast_plan((5, 7, 333, 64), 2, 5 * 7 * 333 * 64)
+    assert rpp == 167 and 2 * rpp - 333 == 1
+
+
+# (a shape, b shape) per-head rows: the second-to-last dim broadcasts, which is
+# what the kernel hoists, and the row count is not always even.
+PER_HEAD = [
+    ((2, 4, 256, 64), (2, 4, 1, 64)),
+    ((2, 4, 256, 64), (1, 4, 256, 1)),
+    ((5, 7, 333, 64), (5, 7, 1, 64)),
+    ((2, 3, 129, 128), (2, 3, 1, 128)),
+    ((3, 5, 1000, 96), (3, 5, 1, 96)),
+    ((2, 3, 512, 128), (1, 1, 512, 128)),
+]
+
+
+@pytest.mark.parametrize("shape_pair", PER_HEAD)
+@pytest.mark.parametrize("dt", ["float32", "float16"])
+def test_per_head_row_broadcast(shape_pair, dt):
+    import torch
+
+    flag_gems = _spacemit()
+    dtype = getattr(torch, dt)
+    shape_a, shape_b = shape_pair
+    a = _np_tensor(shape_a, dtype, 21)
+    b = _np_tensor(shape_b, dtype, 22)
+    ref = torch.mul(a, b)
+    with flag_gems.use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)
+
+
+def test_bcast_rows_strided_row_step():
+    """A row step that is not the row length still routes and stays exact."""
+    import torch
+
+    flag_gems = _spacemit()
+    x = torch.randn(2, 4, 512, 64, dtype=torch.float16)
+    a = x[:, :, ::2, :]
+    b = torch.randn(2, 4, 1, 64, dtype=torch.float16)
+    assert a.shape == (2, 4, 256, 64) and a.stride() == (131072, 32768, 128, 1)
+    ref = torch.mul(a, b)
+    with flag_gems.use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)
+
+
+def test_bcast_rows_single_row_slab():
+    """A one-row output routes, with a single group and no second program."""
+    import torch
+
+    flag_gems = _spacemit()
+    a = torch.randn(1, 4096, dtype=torch.float32)
+    b = torch.randn(1, 1, dtype=torch.float32)
+    ref = torch.mul(a, b)
+    with flag_gems.use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)

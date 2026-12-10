@@ -36,6 +36,21 @@ mul_bcast_row_kernel: one output row per program, so the row index is a
 program id and every address addend is either a scalar or the contiguous
 column vector.  802816 f16 8.0 -> 0.40 ms end to end (0.35 in the kernel),
 the same as a same-shape multiply of that size.
+
+wave217: one program per row still pays the CPU driver's per-program cost on
+every row (0.3-0.4 us), which is what made narrow rows -- per-head attention
+masks, (B,H,S,D) against (B,H,1,D) with D=64/128 -- crawl at 3-4 GB/s.
+mul_bcast_rows_kernel gives each program a group of rows (two groups per
+output slab, the flat spot of the grid sweep) and walks it with a runtime
+loop -- unrolling the loop compiles 4-8x slower for no run-time gain -- and
+hoists the operand that is broadcast along the row dimension.  Same-process
+A/B against the generic path: (2,32,1024,128)x(2,32,1,128) f16 77.6 -> 2.1 ms
+(40.7 for the wave216 kernel), (65536,1)x(1,128) f16 85.5 -> 1.1 (19.6),
+(4,32,512,64)x(4,32,512,1) f16 41.3 -> 3.7 (35.3), (1024,4096)x(1,4096)
+40.9 -> 1.3 (2.5), (64,1)x(1,12544) 8.1 -> 0.34 (0.36).  Rows of 64 elements
+stay at ~4-6 ms per 4M elements: the backend does not vectorize 128-byte rows
+(a plain copy of them is 6.4 GB/s), which is a compiler property, not the
+loop's.
 """
 
 import os
@@ -276,9 +291,10 @@ _BCAST_DTYPES = (
     torch.int64,
     torch.uint8,
 )
-# Below 64 columns the row kernel's program count (one per output row) costs
-# more than the generic kernel's div/mod: (65536,1)x(1,16) f16 is 15.1 ms
-# against 11.0, (65536,1)x(1,8) 28.8 against 8.5.  64 and up wins or ties.
+# Below 64 columns the row kernel loses either way -- with one program per row
+# the program count costs more than the generic kernel's div/mod ((65536,1)x
+# (1,16) f16 15.1 ms against 11.0), and the wave217 row loop cannot vectorize
+# a 64-element row anyway.  64 and up wins or ties.
 _BCAST_MIN_LAST = 64
 _BCAST_MIN_NUMEL = 4096
 # A small output with narrow rows does not pay for the per-row launch either:
@@ -287,6 +303,13 @@ _BCAST_MIN_NUMEL = 4096
 # at the size floor ((2,4096)x(1,4096) f16 0.39 -> 0.27).
 _BCAST_SMALL_NUMEL = 1 << 15
 _BCAST_SMALL_LAST = 1024
+# wave217: each program walks a group of rows.  Two groups per output slab was
+# the flat spot of the grid sweep on every shape tried -- 2 streams of ~4
+# threads fill the eight cores and each stream is long and contiguous, which
+# this core's prefetcher likes; 64 programs of 1024 rows is 1.7x slower and
+# 8+ groups lose on every shape ((65536,1)x(1,128): 1.05 ms at 2 groups against
+# 1.78 at 64, (4,32,512,64)x(4,32,512,1): 3.77 against 35.0).
+_BCAST_ROW_GROUPS = 2
 
 
 def _bcast_strides(shape, stride, out_shape):
@@ -376,60 +399,116 @@ def _bcast_block(last, itemsize, outer):
 
 
 @triton.jit
-def mul_bcast_row_kernel(
+def mul_bcast_rows_kernel(
     a_ptr,
     b_ptr,
     o_ptr,
+    NROWS,
     SHAPE: tl.constexpr,
     A_STRIDE: tl.constexpr,
     B_STRIDE: tl.constexpr,
     NDIM: tl.constexpr,
     A_SL: tl.constexpr,
     B_SL: tl.constexpr,
+    A_STEP: tl.constexpr,
+    B_STEP: tl.constexpr,
+    RPP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    blk = tl.program_id(1)
+    """One program owns RPP consecutive rows of one output slab.
+
+    grid = (outer slabs, row groups, column blocks).  The leading dims are
+    decomposed with scalar div/mod on the program id (constexpr sizes, so they
+    fold to shifts for the power-of-two shapes this is for); the row loop is a
+    runtime loop -- unrolling it (tl.static_range) is 4-8x slower to compile
+    and measured the same at run time.  Per row every address addend is either
+    a scalar (A_STEP/B_STEP == 0, or a stride-0 last dim) or the contiguous
+    column vector, which is what PtrAnalysis needs to vectorize.
+
+    NROWS is the row count as a runtime argument: with it constexpr the
+    compiler folds the loop bound for RPP >= NROWS, fully unrolls the loop and
+    the kernel gets 3x slower ((4,32,512,64)x(4,32,512,1): 14.2 ms against
+    4.9).
+    """
+    oidx = tl.program_id(0)
+    grp = tl.program_id(1)
+    blk = tl.program_id(2)
     last = SHAPE[NDIM - 1]
     cols = blk * BLOCK + tl.arange(0, BLOCK)
     m = cols < last
-    rem = row
+    rem = oidx
     a_base = 0
     b_base = 0
-    for d in tl.static_range(NDIM - 2, -1, -1):
+    for d in tl.static_range(NDIM - 3, -1, -1):
         idx = rem % SHAPE[d]
         rem = rem // SHAPE[d]
         a_base += idx * A_STRIDE[d]
         b_base += idx * B_STRIDE[d]
-    if A_SL == 1:
-        a = tl.load(a_ptr + a_base + cols, mask=m)
-    else:
-        a = tl.load(a_ptr + a_base)
-    if B_SL == 1:
-        b = tl.load(b_ptr + b_base + cols, mask=m)
-    else:
-        b = tl.load(b_ptr + b_base)
-    # tl.where also lifts the both-operands-broadcast case to (BLOCK,)
-    c = tl.where(m, a * b, a * b)
-    tl.store(o_ptr + row * last + cols, c, mask=m)
+    # An operand broadcast along the row dim loads its one row vector once:
+    # this is the per-head attention mask case, and it is what takes
+    # (2,32,1024,128)x(2,32,1,128) f16 from 40.7 to 1.8 ms.
+    if A_SL == 1 and A_STEP == 0:
+        av = tl.load(a_ptr + a_base + cols, mask=m)
+    if B_SL == 1 and B_STEP == 0:
+        bv = tl.load(b_ptr + b_base + cols, mask=m)
+    r0 = grp * RPP
+    obase = oidx * (SHAPE[NDIM - 2] * last) + r0 * last
+    n = tl.minimum(NROWS - r0, RPP)
+    for i in range(0, n):
+        r = r0 + i
+        if A_SL == 1:
+            if A_STEP == 0:
+                a = av
+            else:
+                a = tl.load(a_ptr + a_base + r * A_STEP + cols, mask=m)
+        else:
+            a = tl.load(a_ptr + a_base + r * A_STEP)
+        if B_SL == 1:
+            if B_STEP == 0:
+                b = bv
+            else:
+                b = tl.load(b_ptr + b_base + r * B_STEP + cols, mask=m)
+        else:
+            b = tl.load(b_ptr + b_base + r * B_STEP)
+        tl.store(o_ptr + obase + i * last + cols, a * b, mask=m)
+
+
+def _bcast_plan(out_shape, itemsize, numel):
+    """(RPP, BLOCK) for one launch.
+
+    BLOCK is a whole row where that fits (_bcast_block keeps its old choice);
+    RPP splits the rows into _BCAST_ROW_GROUPS groups, one program each.
+    """
+    last = out_shape[-1]
+    rows = out_shape[-2]
+    outer = numel // (rows * last)
+    blk = _bcast_block(last, itemsize, rows * outer)
+    groups = min(_BCAST_ROW_GROUPS, rows)
+    return max(1, -(-rows // groups)), blk
 
 
 def _mul_bcast_launch(a, b, out, out_shape, a_stride, b_stride) -> None:
     last = out_shape[-1]
-    outer = out.numel() // last
-    blk = _bcast_block(last, out.element_size(), outer)
-    grid = (outer, triton.cdiv(last, blk))
-    mul_bcast_row_kernel[grid](
+    rows = out_shape[-2]
+    outer = out.numel() // (rows * last)
+    rpp, blk = _bcast_plan(out_shape, out.element_size(), out.numel())
+    grid = (outer, triton.cdiv(rows, rpp), triton.cdiv(last, blk))
+    mul_bcast_rows_kernel[grid](
         a,
         b,
         out,
+        rows,
         SHAPE=out_shape,
         A_STRIDE=a_stride,
         B_STRIDE=b_stride,
         NDIM=len(out_shape),
         A_SL=a_stride[-1],
         B_SL=b_stride[-1],
+        A_STEP=a_stride[-2],
+        B_STEP=b_stride[-2],
+        RPP=rpp,
         BLOCK=blk,
+        num_warps=1,
     )
 
 
