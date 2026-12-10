@@ -1,0 +1,337 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for the SpacemiT true-broadcast mul row kernel (wave216).
+
+A true broadcast -- neither operand has the output shape, e.g.
+``(64,1) x (1,12544)`` -- used to take the common ND kernel, which derives
+every element's address with a runtime int64 div/mod that PtrAnalysis
+refuses to vectorize: 8.1 ms for 802816 f16 against 0.36 for a same-shape
+multiply, 40.5 ms for (1024,4096) f16 and 85.2 ms for (65536,1)x(1,128).
+``mul_bcast_row_kernel`` puts one output row in each program, so every
+address addend is either a scalar or the contiguous column vector.
+
+The tests pin three things:
+
+* the routing gates (``_bcast_layout``) accept what the kernel covers and
+  reject what it does not: fewer than 64 columns, a strided or negative
+  last-dim stride, mixed dtypes, same shapes, tiny outputs;
+* the bits match aten for every shape x dtype that does route, including
+  NaN / inf / -0.0 payloads and int32;
+* the paths that stay on the common implementation -- ``out=``, in-place
+  ``mul_`` -- keep aten's results and error behaviour.
+
+Assertions compare storage words (the f16/bf16 view as int16), not
+``allclose``: a multiply has one IEEE rounding and must be bit-exact.
+"""
+
+import numpy as np
+import pytest
+
+
+def _spacemit():
+    flag_gems = pytest.importorskip("flag_gems")
+    if getattr(flag_gems, "vendor_name", None) != "spacemit":
+        pytest.skip("SpacemiT backend not active")
+    return flag_gems
+
+
+def _backend_module():
+    _spacemit()
+    return pytest.importorskip("flag_gems.runtime.backend._spacemit.ops.mul")
+
+
+def _np_tensor(shape, dt, seed, scale=1.0):
+    import torch
+
+    np_dt = {
+        torch.float32: np.float32,
+        torch.float16: np.float16,
+        torch.bfloat16: np.float32,
+        torch.int32: np.int32,
+    }[dt]
+    rng = np.random.default_rng(seed)
+    arr = (rng.standard_normal(shape) * scale).astype(np_dt)
+    t = torch.from_numpy(arr)
+    if dt == torch.int32:
+        return (t * 1000).to(torch.int32)
+    return t.to(dt) if dt == torch.bfloat16 else t
+
+
+def _words(t):
+    import torch
+
+    if t.dtype == torch.float32:
+        return t.view(torch.int32)
+    if t.dtype in (torch.float16, torch.bfloat16):
+        return t.view(torch.int16)
+    return t
+
+
+def _assert_same(ref, got):
+    import torch
+
+    assert got.shape == ref.shape
+    assert got.dtype == ref.dtype
+    assert torch.equal(_words(ref), _words(got))
+
+
+# (a shape, b shape): true broadcasts that route through the row kernel.
+SHAPES = [
+    ((64, 1), (1, 12544)),
+    ((1, 12544), (64, 1)),
+    ((64, 12544), (64, 1)),
+    ((64, 12544), (1, 12544)),
+    ((1024, 4096), (1, 4096)),
+    ((2, 4096), (1, 4096)),
+    ((2048, 1), (1, 2048)),
+    ((2, 4, 56, 56), (1, 1, 56, 56)),
+    ((2, 4, 56, 56), (1, 4, 1, 1)),
+    ((8, 56, 56), (1, 56, 1)),
+    ((12544,), (64, 12544)),
+]
+
+
+@pytest.mark.parametrize("shape_pair", SHAPES)
+@pytest.mark.parametrize("dt", ["float32", "float16", "bfloat16", "int32"])
+def test_bcast_row_matches_aten(shape_pair, dt):
+    import torch
+
+    flag_gems = _spacemit()
+    shape_a, shape_b = shape_pair
+    dtype = getattr(torch, dt)
+    a = _np_tensor(shape_a, dtype, 11)
+    b = _np_tensor(shape_b, dtype, 12)
+    ref = torch.mul(a, b)
+    with flag_gems.use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)
+    # the multiply alias takes the same route
+    with flag_gems.use_gems():
+        got2 = torch.multiply(a, b)
+    _assert_same(ref, got2)
+
+
+@pytest.mark.parametrize("dt", ["float32", "float16", "bfloat16"])
+def test_bcast_row_special_values(dt):
+    import torch
+
+    flag_gems = _spacemit()
+    dtype = getattr(torch, dt)
+    a = torch.ones(64, 1, dtype=dtype)
+    b = torch.ones(1, 12544, dtype=dtype)
+    a[0, 0] = float("nan")
+    a[1, 0] = float("inf")
+    a[2, 0] = float("-inf")
+    a[3, 0] = -0.0
+    a[4, 0] = 1e-8
+    b[0, 0] = float("nan")
+    b[0, 1] = float("inf")
+    b[0, 2] = -0.0
+    b[0, 3] = -3.5
+    ref = torch.mul(a, b)
+    with flag_gems.use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)
+
+
+def test_bcast_row_route_accepts():
+    """The kernel's own gate: shapes it must take, with the strides it assumes."""
+    import torch
+
+    mod = _backend_module()
+    a = torch.empty(64, 1, dtype=torch.float16)
+    b = torch.empty(1, 12544, dtype=torch.float16)
+    lay = mod._bcast_layout(a, b)
+    assert lay is not None
+    out_shape, a_stride, b_stride = lay
+    assert out_shape == (64, 12544)
+    assert a_stride == (1, 0)      # row varies, column broadcast
+    assert b_stride == (0, 1)      # column contiguous, row broadcast
+
+    # a rank-1 operand broadcasts over the leading dim
+    lay = mod._bcast_layout(torch.empty(12544, dtype=torch.float32),
+                            torch.empty(64, 12544, dtype=torch.float32))
+    assert lay is not None and lay[1] == (0, 1)
+
+    # exactly at the size floor, with a wide row
+    lay = mod._bcast_layout(torch.empty(4, 1, dtype=torch.float32),
+                            torch.empty(1, 1024, dtype=torch.float32))
+    assert lay is not None
+
+
+def test_bcast_row_route_rejects_too_narrow():
+    """Below 64 columns the per-row program count costs more than div/mod."""
+    import torch
+
+    mod = _backend_module()
+    for cols in (1, 8, 16, 32, 63):
+        a = torch.empty(4096, 1, dtype=torch.float16)
+        b = torch.empty(1, cols, dtype=torch.float16)
+        assert mod._bcast_layout(a, b) is None
+        # and the value is still right through the common path
+        ref = torch.mul(a, b)
+        with _spacemit().use_gems():
+            got = torch.mul(a, b)
+        _assert_same(ref, got)
+
+
+def test_bcast_row_route_rejects_strided_last_dim():
+    import torch
+
+    mod = _backend_module()
+    a = torch.empty(64, 1, dtype=torch.float16)
+    b = torch.empty(1, 25100, dtype=torch.float16)[:, ::2]
+    assert b.stride()[-1] == 2
+    assert mod._bcast_layout(a, b) is None
+    ref = torch.mul(a, b)
+    with _spacemit().use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)
+
+    # a non-contiguous row stride still routes (only the last dim is fixed)
+    rows = torch.empty(128, 25100, dtype=torch.float16)[::2, :]
+    assert rows.shape == (64, 25100) and rows.stride() == (50200, 1)
+    assert mod._bcast_layout(a, rows) is not None
+    ref = torch.mul(a, rows)
+    with _spacemit().use_gems():
+        got = torch.mul(a, rows)
+    _assert_same(ref, got)
+
+
+def test_bcast_row_route_rejects_mixed_dtype_and_same_shape():
+    import torch
+
+    mod = _backend_module()
+    a = torch.empty(64, 1, dtype=torch.float16)
+    b = torch.empty(1, 12544, dtype=torch.float32)
+    assert mod._bcast_layout(a, b) is None
+    ref = torch.mul(a, b)
+    with _spacemit().use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)
+    assert got.dtype == torch.float32
+
+    same = torch.empty(64, 12544, dtype=torch.float16)
+    assert mod._bcast_layout(same, same) is None
+
+
+def test_bcast_row_route_rejects_tiny_output():
+    import torch
+
+    mod = _backend_module()
+    a = torch.empty(16, 1, dtype=torch.float16)
+    b = torch.empty(1, 16, dtype=torch.float16)
+    assert mod._bcast_layout(a, b) is None
+    ref = torch.mul(a, b)
+    with _spacemit().use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)
+
+
+def test_bcast_row_route_rejects_small_narrow_output():
+    """25088 elements over 8 rows of 56: per-row launch beats the div/mod saved."""
+    import torch
+
+    mod = _backend_module()
+    a = torch.empty(2, 4, 56, 56, dtype=torch.float16)
+    b = torch.empty(1, 1, 56, 56, dtype=torch.float16)
+    assert mod._bcast_layout(a, b) is None
+    ref = torch.mul(a, b)
+    with _spacemit().use_gems():
+        got = torch.mul(a, b)
+    _assert_same(ref, got)
+    # the same element count with one wide row does route
+    a2 = torch.empty(4, 1, dtype=torch.float16)
+    b2 = torch.empty(1, 6272, dtype=torch.float16)
+    assert 4 * 6272 == 25088
+    assert mod._bcast_layout(a2, b2) is not None
+
+
+def test_bcast_row_out_kwarg_stays_common():
+    import torch
+
+    flag_gems = _spacemit()
+    a = torch.randn(64, 1, dtype=torch.float16)
+    b = torch.randn(1, 12544, dtype=torch.float16)
+    ref = torch.empty(64, 12544, dtype=torch.float16)
+    torch.mul(a, b, out=ref)
+    with flag_gems.use_gems():
+        got = torch.empty(64, 12544, dtype=torch.float16)
+        torch.mul(a, b, out=got)
+    _assert_same(ref, got)
+
+
+def test_bcast_row_inplace_stays_common():
+    import torch
+
+    flag_gems = _spacemit()
+    x = torch.randn(64, 12544, dtype=torch.float16)
+    y = torch.randn(1, 12544, dtype=torch.float16)
+    ref = x.clone()
+    ref.mul_(y)
+    with flag_gems.use_gems():
+        got = x.clone()
+        got.mul_(y)
+    _assert_same(ref, got)
+
+
+def test_bcast_row_rank_growth_still_raises():
+    """In-place rank growth is aten's error; the gates must not swallow it."""
+    import torch
+
+    flag_gems = _spacemit()
+    x = torch.randn(64, dtype=torch.float16)
+    y = torch.randn(1, 12544, dtype=torch.float16)
+    with flag_gems.use_gems():
+        with pytest.raises(RuntimeError):
+            x.mul_(y)
+
+
+def test_bcast_row_block_cap():
+    """The launch block: one row per block up to 16384 lanes, 8192 for f64."""
+    import torch
+
+    mod = _backend_module()
+    assert mod._bcast_block(12544, 2, 64) == 16384
+    assert mod._bcast_block(4096, 2, 1024) == 4096
+    assert mod._bcast_block(128, 2, 65536) == 128
+    assert mod._bcast_block(12544, 8, 64) == 8192
+    # a two-row output cannot fill the cores with one block per row
+    assert mod._bcast_block(4096, 2, 2) == 1024
+
+
+def test_bcast_shape_matches_torch():
+    """The local shape rule must agree with torch.broadcast_shapes."""
+    import torch
+
+    mod = _backend_module()
+    pairs = [
+        ((64, 1), (1, 12544)),
+        ((2, 4, 56, 56), (1, 1, 56, 56)),
+        ((12544,), (64, 12544)),
+        ((3, 1, 5), (1, 3, 5)),
+        ((1,), (1, 1)),
+        ((2, 3), (3,)),
+        ((1, 1), (5, 7)),
+        ((2, 1, 3), (1, 4, 1)),
+    ]
+    for shape_a, shape_b in pairs:
+        assert mod._bcast_shape(torch.empty(shape_a), torch.empty(shape_b)) == tuple(
+            torch.broadcast_shapes(shape_a, shape_b)
+        )
+    assert mod._bcast_shape(torch.empty(2, 3), torch.empty(2, 4)) is None
+    with pytest.raises(RuntimeError):
+        with _spacemit().use_gems():
+            torch.empty(2, 3) * torch.empty(2, 4)

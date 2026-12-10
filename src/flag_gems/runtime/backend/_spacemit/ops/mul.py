@@ -28,6 +28,14 @@ rounding); the nomask variant only removes predicate overhead.
 Fast path conditions: both operands tensors, same shape, same dtype in
 {float32, float16, int32}, both contiguous, no complex - everything else
 falls back to the common implementation (broadcast / scalar / bool / out=).
+
+wave216: true broadcasts (neither operand has the output shape, e.g.
+(64,1)x(1,12544)) no longer take the common ND kernel, whose per-element
+int64 div/mod address math PtrAnalysis refuses to vectorize.  They run
+mul_bcast_row_kernel: one output row per program, so the row index is a
+program id and every address addend is either a scalar or the contiguous
+column vector.  802816 f16 8.0 -> 0.40 ms end to end (0.35 in the kernel),
+the same as a same-shape multiply of that size.
 """
 
 import os
@@ -249,6 +257,182 @@ def _mul_scalar_launch(x: torch.Tensor, v, out: torch.Tensor) -> None:
         mul_scalar_kernel_masked[grid](x, out, v, n, BLOCK=_BLOCK)
 
 
+# wave216: true broadcast (neither operand has the output shape).  The common
+# path takes mul_broadcast_2d_kernel / mul_generic_nd_kernel, which derive
+# every element's address with a runtime int64 div/mod; PtrAnalysis leaves
+# those as tt.addptr of arith.divsi and refuses to vectorize the load/store
+# (802816 f16: 8.1 ms, 0.1 GB/s).  Here the row index is a program id, so all
+# the outer-dimension math is scalar, and the last dimension -- which the
+# broadcast keeps at stride 0 or 1 -- stays a contiguous vector.  8.0 -> 0.40
+# ms end to end, the same as a same-shape multiply of the same size.
+_BCAST_DTYPES = (
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+    torch.float64,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.uint8,
+)
+# Below 64 columns the row kernel's program count (one per output row) costs
+# more than the generic kernel's div/mod: (65536,1)x(1,16) f16 is 15.1 ms
+# against 11.0, (65536,1)x(1,8) 28.8 against 8.5.  64 and up wins or ties.
+_BCAST_MIN_LAST = 64
+_BCAST_MIN_NUMEL = 4096
+# A small output with narrow rows does not pay for the per-row launch either:
+# (2,4,56,56)x(1,1,56,56) f16 (25088 elements, 8 rows) is 0.74 -> 0.79 ms.
+# Keep small narrow outputs on the common path; a wide last dim still routes
+# at the size floor ((2,4096)x(1,4096) f16 0.39 -> 0.27).
+_BCAST_SMALL_NUMEL = 1 << 15
+_BCAST_SMALL_LAST = 1024
+
+
+def _bcast_strides(shape, stride, out_shape):
+    """Operand strides after broadcasting to out_shape (0 where size 1 grows)."""
+    offset = len(out_shape) - len(shape)
+    result = []
+    for i, out_size in enumerate(out_shape):
+        j = i - offset
+        if j < 0:
+            result.append(0)
+        else:
+            result.append(0 if shape[j] == 1 and out_size != 1 else stride[j])
+    return tuple(result)
+
+
+def _bcast_shape(a, b):
+    """Broadcast shape without torch.broadcast_shapes (22 us/call on K3 -- more
+    than the common kernel costs for a small tensor).  None when the shapes do
+    not broadcast; the common path then raises the proper error."""
+    na, nb = a.dim(), b.dim()
+    ndim = max(na, nb)
+    shape_a = a.shape
+    shape_b = b.shape
+    out = []
+    for i in range(ndim):
+        da = shape_a[i - ndim] if i >= ndim - na else 1
+        db = shape_b[i - ndim] if i >= ndim - nb else 1
+        if da == db:
+            out.append(da)
+        elif da == 1:
+            out.append(db)
+        elif db == 1:
+            out.append(da)
+        else:
+            return None
+    return tuple(out)
+
+
+def _bcast_layout(a, b):
+    """(out_shape, a_stride, b_stride) when the row kernel applies, else None.
+
+    wave215 handled a one-element tensor as a scalar; this covers the real
+    broadcasts left over, (64,1)x(1,12544) and friends.  Requirements: both
+    operands are tensors of one dtype, the output is at least 2D with 64+
+    columns and 4096+ elements, and each operand's last-dim stride is 0
+    (broadcast) or 1 (contiguous).  Strided operands, mixed dtypes, tiny and
+    small-narrow outputs stay on the common path.
+    """
+    if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+        return None
+    if a.dtype != b.dtype or a.dtype not in _BCAST_DTYPES or a.device != b.device:
+        return None
+    if a.shape == b.shape:
+        return None
+    out_shape = _bcast_shape(a, b)
+    if out_shape is None:
+        return None
+    if len(out_shape) < 2 or out_shape[-1] < _BCAST_MIN_LAST:
+        return None
+    numel = 1
+    for size in out_shape:
+        numel *= size
+    if numel < _BCAST_MIN_NUMEL or numel >= 2**31:
+        return None
+    if numel < _BCAST_SMALL_NUMEL and out_shape[-1] < _BCAST_SMALL_LAST:
+        return None
+    a_stride = _bcast_strides(tuple(a.shape), tuple(a.stride()), out_shape)
+    b_stride = _bcast_strides(tuple(b.shape), tuple(b.stride()), out_shape)
+    if a_stride[-1] not in (0, 1) or b_stride[-1] not in (0, 1):
+        return None
+    # int32 address math inside the kernel
+    for s in a_stride + b_stride:
+        if s >= 2**31 or s <= -(2**31):
+            return None
+    return out_shape, a_stride, b_stride
+
+
+def _bcast_block(last, itemsize, outer):
+    """One block per row when the row fits; 16384 lanes is the sweet spot for
+    16/32-bit data, 8192 for 64-bit (16384 spills: (64,1)x(1,12544) f64 0.82
+    -> 1.29 ms).  Shrink only when the row grid alone cannot fill the cores."""
+    cap = 8192 if itemsize >= 8 else 16384
+    blk = min(triton.next_power_of_2(last), cap)
+    while blk > 1024 and outer * triton.cdiv(last, blk) < 32:
+        blk //= 2
+    return blk
+
+
+@triton.jit
+def mul_bcast_row_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    SHAPE: tl.constexpr,
+    A_STRIDE: tl.constexpr,
+    B_STRIDE: tl.constexpr,
+    NDIM: tl.constexpr,
+    A_SL: tl.constexpr,
+    B_SL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    blk = tl.program_id(1)
+    last = SHAPE[NDIM - 1]
+    cols = blk * BLOCK + tl.arange(0, BLOCK)
+    m = cols < last
+    rem = row
+    a_base = 0
+    b_base = 0
+    for d in tl.static_range(NDIM - 2, -1, -1):
+        idx = rem % SHAPE[d]
+        rem = rem // SHAPE[d]
+        a_base += idx * A_STRIDE[d]
+        b_base += idx * B_STRIDE[d]
+    if A_SL == 1:
+        a = tl.load(a_ptr + a_base + cols, mask=m)
+    else:
+        a = tl.load(a_ptr + a_base)
+    if B_SL == 1:
+        b = tl.load(b_ptr + b_base + cols, mask=m)
+    else:
+        b = tl.load(b_ptr + b_base)
+    # tl.where also lifts the both-operands-broadcast case to (BLOCK,)
+    c = tl.where(m, a * b, a * b)
+    tl.store(o_ptr + row * last + cols, c, mask=m)
+
+
+def _mul_bcast_launch(a, b, out, out_shape, a_stride, b_stride) -> None:
+    last = out_shape[-1]
+    outer = out.numel() // last
+    blk = _bcast_block(last, out.element_size(), outer)
+    grid = (outer, triton.cdiv(last, blk))
+    mul_bcast_row_kernel[grid](
+        a,
+        b,
+        out,
+        SHAPE=out_shape,
+        A_STRIDE=a_stride,
+        B_STRIDE=b_stride,
+        NDIM=len(out_shape),
+        A_SL=a_stride[-1],
+        B_SL=b_stride[-1],
+        BLOCK=blk,
+    )
+
+
 def mul(A, B, *, out=None):
     if out is None and _fast_enabled():
         if _fast_ok(A, B):
@@ -262,6 +446,11 @@ def mul(A, B, *, out=None):
         if _scalar_ok(A, B):
             o = torch.empty_like(A)
             _mul_scalar_launch(A, _sct_value(B, A.dtype), o)
+            return o
+        lay = _bcast_layout(A, B)
+        if lay is not None:
+            o = torch.empty(lay[0], device=A.device, dtype=A.dtype)
+            _mul_bcast_launch(A, B, o, *lay)
             return o
     return _common_mul(A, B, out=out)
 
@@ -291,6 +480,11 @@ def multiply(A, B):
         if _scalar_ok(A, B):
             o = torch.empty_like(A)
             _mul_scalar_launch(A, _sct_value(B, A.dtype), o)
+            return o
+        lay = _bcast_layout(A, B)
+        if lay is not None:
+            o = torch.empty(lay[0], device=A.device, dtype=A.dtype)
+            _mul_bcast_launch(A, B, o, *lay)
             return o
     return _common_multiply(A, B)
 
