@@ -284,3 +284,134 @@ def test_maxmin_tie_broadcast_scalar0(n, op, dt):
     with flag_gems.use_gems():
         got = fn(a, s)
     _assert_same(ref, got)
+
+
+# -- wave215: one-element tensors as the scalar operand ----------------------
+#
+# A tensor of shape (1,)/(1,1,..) broadcasts like a scalar but is *not* a
+# wrapped number: torch promotes it normally, so the product has to stay in
+# the tensor operand's dtype.  Before wave215 the mul family forwarded it to
+# the common ND kernel: 802816 f16 elements 7.5 ms flat and 14.5 ms as
+# 4x64x56x56, against 0.38 through the scalar kernel.
+
+_ONE_ELEM_BSHAPES = [(1,), (1, 1), (1, 1, 1, 1)]
+
+
+@pytest.mark.parametrize("bshape", [(1,)])
+@pytest.mark.parametrize("dt", ["float32", "float16", "bfloat16"])
+def test_mul_one_elem_operand(bshape, dt):
+    import torch
+
+    flag_gems = _spacemit()
+    torch_dt = getattr(torch, dt)
+    n = 1 << 18
+    a = _np_tensor((n,), torch_dt, 61)
+    b = _np_tensor(bshape, torch_dt, 62, scale=3.0)
+    ref = torch.mul(a, b)
+    refm = torch.multiply(a, b)
+    refi = a.clone()
+    refi.mul_(b)
+    refmi = a.clone()
+    refmi.multiply_(b)
+    with flag_gems.use_gems():
+        _assert_same(ref, torch.mul(a, b))
+        _assert_same(refm, torch.multiply(a, b))
+        goti = a.clone()
+        goti.mul_(b)
+        _assert_same(refi, goti)
+        gotmi = a.clone()
+        gotmi.multiply_(b)
+        _assert_same(refmi, gotmi)
+
+
+@pytest.mark.parametrize("bshape", _ONE_ELEM_BSHAPES)
+@pytest.mark.parametrize("dt", ["float32", "float16", "bfloat16"])
+def test_mul_one_elem_operand_4d(bshape, dt):
+    import torch
+
+    flag_gems = _spacemit()
+    torch_dt = getattr(torch, dt)
+    a = _np_tensor((4, 64, 56, 56), torch_dt, 63, scale=0.5)
+    b = _np_tensor(bshape, torch_dt, 64, scale=1.5)
+    ref = torch.mul(a, b)
+    refi = a.clone()
+    refi.mul_(b)
+    with flag_gems.use_gems():
+        _assert_same(ref, torch.mul(a, b))
+        goti = a.clone()
+        goti.mul_(b)
+        _assert_same(refi, goti)
+
+
+def test_mul_one_elem_specials():
+    """The scalar value is consumed at f32 precision; nan/inf/-0.0 must keep
+    aten's words."""
+    import torch
+
+    flag_gems = _spacemit()
+    a = _fill_special(_np_tensor((1 << 18,), torch.float16, 65))
+    for v in (float("nan"), float("inf"), -0.0, 1e-8):
+        b = torch.full((1,), v, dtype=torch.float16)
+        ref = torch.mul(a, b)
+        with flag_gems.use_gems():
+            _assert_same(ref, torch.mul(a, b))
+
+
+def test_mul_one_elem_int32():
+    import torch
+
+    flag_gems = _spacemit()
+    a = _np_tensor((1 << 18,), torch.int32, 66, scale=1000.0)
+    b = torch.tensor([-3], dtype=torch.int32)
+    ref = torch.mul(a, b)
+    with flag_gems.use_gems():
+        _assert_same(ref, torch.mul(a, b))
+
+
+def test_mul_one_elem_int32_float_scalar_falls_back():
+    """int32 tensor x float scalar is int under wrapped-number promotion, and
+    int32 x f16 tensor promotes to f16: both keep the generic path."""
+    import torch
+
+    flag_gems = _spacemit()
+    a = _np_tensor((1 << 18,), torch.int32, 67, scale=1000.0)
+    b = torch.tensor([0.5], dtype=torch.float16)
+    ref = torch.mul(a, b)
+    assert ref.dtype == torch.float16
+    with flag_gems.use_gems():
+        _assert_same(ref, torch.mul(a, b))
+
+
+@pytest.mark.parametrize("adt,bdt", [("float16", "float32"), ("bfloat16", "float32")])
+def test_mul_one_elem_promotion_falls_back(adt, bdt):
+    """A one-element f32 operand promotes a 16-bit tensor to f32; the scalar
+    kernel's empty_like output cannot carry that, so the gate must refuse."""
+    import torch
+
+    flag_gems = _spacemit()
+    a = _np_tensor((1 << 18,), getattr(torch, adt), 68, scale=0.5)
+    b = _np_tensor((1,), getattr(torch, bdt), 69, scale=2.0)
+    ref = torch.mul(a, b)
+    assert ref.dtype == torch.float32
+    with flag_gems.use_gems():
+        _assert_same(ref, torch.mul(a, b))
+
+
+def test_mul_one_elem_rank_growth_falls_back():
+    """(n,) x (1,1) broadcasts to (1,n): out of place keeps that shape, and
+    in place must raise exactly like aten instead of writing through."""
+    import torch
+
+    flag_gems = _spacemit()
+    a = _np_tensor((1 << 18,), torch.float16, 70)
+    b = _np_tensor((1, 1), torch.float16, 71, scale=2.0)
+    ref = torch.mul(a, b)
+    assert tuple(ref.shape) == (1, 1 << 18)
+    with flag_gems.use_gems():
+        _assert_same(ref, torch.mul(a, b))
+    with pytest.raises(RuntimeError):
+        a.clone().mul_(b)
+    with flag_gems.use_gems():
+        with pytest.raises(RuntimeError):
+            a.clone().mul_(b)
+

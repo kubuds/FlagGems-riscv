@@ -136,6 +136,18 @@ def _py_scalar(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _one_elem_tensor(v) -> bool:
+    """A rank>=1 tensor with one element, e.g. shape (1,) or (1,1,1,1).
+
+    0-dim tensors are wrapped numbers for torch's promotion rules and are
+    handled by the gates below.  A rank>=1 one-element tensor broadcasts the
+    same way but is *not* a wrapped number: it takes part in promotion
+    normally, so the product has to stay in the tensor operand's dtype (the
+    caller checks that with torch.result_type).
+    """
+    return isinstance(v, torch.Tensor) and v.dim() > 0 and v.numel() == 1
+
+
 def _scalar_ok(a, b) -> bool:
     if not (
         isinstance(a, torch.Tensor)
@@ -149,13 +161,19 @@ def _scalar_ok(a, b) -> bool:
     ):
         return False
     if isinstance(b, torch.Tensor):
-        return (
-            b.dim() == 0
-            and b.dtype in _SCT_DTYPES
-            # int tensor x float 0-dim stays int under wrapped-number promotion;
-            # keep the dtype change (if any) on the generic path
-            and (a.dtype != torch.int32 or b.dtype == torch.int32)
-        )
+        if b.numel() != 1 or b.dtype not in _SCT_DTYPES:
+            return False
+        # int tensor x float 0-dim stays int under wrapped-number promotion;
+        # keep the dtype change (if any) on the generic path
+        if a.dtype == torch.int32 and b.dtype != torch.int32:
+            return False
+        # wave215: a (1,)/(1,1,..) operand broadcasts like a scalar but is
+        # not a wrapped number -- the product must stay in a.dtype, and the
+        # broadcast must not grow past a's rank (in-place mul_ raises there).
+        if _one_elem_tensor(b):
+            if b.dim() > a.dim() or torch.result_type(a, b) != a.dtype:
+                return False
+        return True
     # wave162: a Python scalar went to the common mul path at 33.0 ms/16.8M f32
     # (6.7 through this kernel); only float tensors, since int32 x float promotes
     # to a float result the kernel's empty_like output would not carry.
@@ -191,23 +209,33 @@ def _sct_value(b, dtype, first=False):
 
 
 def _scalar_first_ok(a, b) -> bool:
-    """A is a 0-dim tensor or Python number, B is a float tensor on the direct
-    kernel path.
+    """A is a scalar (Python number, 0-dim tensor, or a one-element tensor of
+    any rank), B is a float tensor on the direct kernel path.
 
     mul 16.8M f32 with the 0-dim first ran the broadcast pointwise path at
     154.9 ms against 6.7 for the direct kernel (probe w162/3); multiplication
     is commutative, so the tensor-side kernel applies as-is.
+
+    wave215: a (1,)/(1,1,..) first operand hit the same broadcast path
+    (mul 802816 f16 14-23 ms against 0.4 for a 0-dim scalar).  It is not a
+    wrapped number, so promotion must land on B's dtype.
     """
-    return (
-        (
-            _py_scalar(a)
-            or (isinstance(a, torch.Tensor) and a.dim() == 0 and a.dtype in _SCT_DTYPES)
-        )
-        and isinstance(b, torch.Tensor)
-        and b.dtype in (torch.float32, torch.float16, torch.bfloat16)
+    if not isinstance(b, torch.Tensor):
+        return False
+    if not (
+        b.dtype in (torch.float32, torch.float16, torch.bfloat16)
         and b.is_contiguous()
         and b.numel() >= _MIN_N
-    )
+    ):
+        return False
+    if _py_scalar(a):
+        return True
+    if not (isinstance(a, torch.Tensor) and a.numel() == 1 and a.dtype in _SCT_DTYPES):
+        return False
+    if _one_elem_tensor(a):
+        if a.dim() > b.dim() or torch.result_type(a, b) != b.dtype:
+            return False
+    return True
 
 
 def _mul_scalar_launch(x: torch.Tensor, v, out: torch.Tensor) -> None:
