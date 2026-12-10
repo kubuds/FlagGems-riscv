@@ -141,7 +141,10 @@ def test_gate_boundaries():
     assert _gate(8, 64, 256, 32, 32, 16)           # OG 16, two passes
     assert _gate(8, 64, 128, 56, 56, 8)            # og 16 two passes
     assert not _gate(8, 64, 64, 14, 14, 16)        # below the pixel floor
-    assert not _gate(8, 64, 64, 32, 32, 16, dtype=torch.float16)
+    # wave213: the same cell in f16 is now admitted - the flat kernels keep the
+    # 16-bit plane and widen on load, bit-identical to the old carrier route.
+    assert _gate(8, 64, 64, 32, 32, 16, dtype=torch.float16)
+    assert _gate(8, 64, 64, 32, 32, 16, dtype=torch.bfloat16)
     # wave203: CG 16 at OG 3/5/7 wins on the flat kernel too (32x32 og3
     # 6.8 -> 0.8, 64x64 13.5 -> 1.4, og5/og7 11.7/12.0 -> 1.7/1.9)
     assert _gate(8, 32, 8, 32, 32, 2)              # CG 16 / OG 4
@@ -583,8 +586,8 @@ def test_flatg_forward_matches_oracle(shape, oc, groups, kh, kw, ph, pw, bias):
     assert outs["1"].dtype == torch.float32
 
 
-def test_flatg_16bit_carrier_matches_oracle():
-    """f16 rides the f32 carrier into the same flatg kernel."""
+def test_flatg_16bit_plane_matches_oracle():
+    """wave213: f16 keeps its own dtype through the flatg kernel."""
     gen = torch.Generator().manual_seed(43)
     x = (torch.randn((2, 64, 34, 34), generator=gen) * 0.5).to(torch.float16)
     wt = (torch.randn((64, 4, 3, 3), generator=gen) * 0.25).to(torch.float16)
@@ -643,3 +646,99 @@ def test_flatg_declines_are_bitwise_unchanged():
             os.environ.pop(KNOB_GFG, None)
         else:
             os.environ[KNOB_GFG] = old
+
+
+KNOB_GF16 = "FLAGGEMS_SPACEMIT_CONV_GF16"
+
+
+def _with_env(pairs):
+    """Temporarily set env keys, restoring the old values afterwards."""
+    old = {k: os.environ.get(k) for k in pairs}
+    for k, v in pairs.items():
+        os.environ[k] = v
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    return _Ctx()
+
+
+def _gate16(n, c, oc, oh, ow, groups, p=1, k=3, dt=torch.float16):
+    return _gate(n, c, oc, oh, ow, groups, p=p, k=k, dtype=dt)
+
+
+def test_gate_16bit_entries_and_declines():
+    """wave213: 16-bit operands enter only through the flat routes."""
+    assert _gate16(4, 64, 64, 56, 56, 4)               # flatg, OG 16
+    assert _gate16(8, 64, 64, 28, 28, 8)               # flatn, OG 8
+    assert _gate16(4, 64, 64, 56, 56, 4, dt=torch.bfloat16)
+    # mixed dtypes never take it
+    assert not fast_mod.group_tap_applies(
+        4, 64, 64, 56, 56, 3, 3, 1, 1, 1, 1, 1, 1, 4,
+        torch.float16, torch.float32)
+    # OG 17 is outside the class for every dtype
+    assert not _gate16(4, 68, 68, 56, 56, 4)
+    # the padded-plane tap kernel is f32 only and stops at OG 8: with both flat
+    # routes off, a cg16/og4 f32 cell stays in and the f16 cell is declined
+    with _with_env({KNOB_GFG: "0", KNOB_GFN: "0"}):
+        assert _gate(2, 256, 64, 56, 56, 16)
+        assert not _gate16(2, 256, 64, 56, 56, 16)
+
+
+@pytest.mark.parametrize("dt", [torch.float16, torch.bfloat16])
+def test_flat_16bit_plane_is_bitwise_the_carrier(dt):
+    """wave213: a 16-bit plane is bit-identical to the f32 carrier route."""
+    gen = torch.Generator().manual_seed(59)
+    cases = [
+        ((4, 64, 56, 56), (64, 16, 3, 3), 4, 1, False),   # flatg, OG 16
+        ((4, 64, 34, 34), (64, 16, 3, 3), 4, 0, False),   # compact store
+        ((8, 64, 28, 28), (64, 8, 3, 3), 8, 1, False),    # flatn, OG 8
+        ((2, 32, 32, 32), (16, 4, 5, 5), 8, 2, True),     # flatn k5, bias
+    ]
+    tol = 5e-3 if dt == torch.float16 else 2e-2
+    with _with_env({KNOB_GF16: "1"}):
+        with flag_gems.use_gems():
+            for shape, wshape, groups, p, use_bias in cases:
+                x = (torch.randn(shape, generator=gen) * 0.5).to(dt)
+                wt = (torch.randn(wshape, generator=gen) * 0.25).to(dt)
+                b = ((torch.randn(wshape[0], generator=gen) * 0.1).to(dt)
+                     if use_bias else None)
+                outs = {}
+                for arm in ("1", "0"):
+                    os.environ[KNOB_GF16] = arm
+                    outs[arm] = F.conv2d(x, wt, b, stride=1, padding=p,
+                                         groups=groups)
+                os.environ[KNOB_GF16] = "1"
+                assert outs["1"].dtype == dt
+                assert torch.equal(outs["1"], outs["0"]), (shape, wshape)
+                ry = _oracle(x, wt, b, p)
+                assert _rel(outs["1"], ry) <= tol, (shape, wshape)
+
+
+def test_flat_16bit_declines_keep_the_carrier():
+    """16-bit shapes outside the flat gate must not move with the knob."""
+    gen = torch.Generator().manual_seed(61)
+    x = (torch.randn((2, 64, 32, 32), generator=gen) * 0.5).to(torch.float16)
+    cases = [((64, 4, 3, 3), 1, 16, 2),     # stride 2 -> not the flat route
+             ((264, 16, 3, 3), 1, 4, 1),    # OG 66 -> outside the class
+             ((64, 16, 4, 4), 2, 4, 1)]     # k4 -> outside the class
+    with _with_env({KNOB_GF16: "1"}):
+        with flag_gems.use_gems():
+            for wshape, p, groups, stride in cases:
+                wt = (torch.randn(wshape, generator=gen) * 0.1).to(
+                    torch.float16)
+                outs = {}
+                for arm in ("1", "0"):
+                    os.environ[KNOB_GF16] = arm
+                    outs[arm] = F.conv2d(x, wt, None, stride=stride,
+                                         padding=p, groups=groups)
+                os.environ[KNOB_GF16] = "1"
+                assert torch.equal(outs["1"], outs["0"]), (wshape, p, stride)

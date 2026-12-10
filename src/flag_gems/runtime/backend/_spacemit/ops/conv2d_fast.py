@@ -268,6 +268,7 @@ _ROUTE_ENV_KEYS = (
     "FLAGGEMS_SPACEMIT_CONV_IM2COL3", "FLAGGEMS_SPACEMIT_CONV_OG1",
     "FLAGGEMS_SPACEMIT_CONV_GTAP", "FLAGGEMS_SPACEMIT_CONV_GTAP_FLAT",
     "FLAGGEMS_SPACEMIT_CONV_GFG", "FLAGGEMS_SPACEMIT_CONV_GFG_CHUNK",
+    "FLAGGEMS_SPACEMIT_CONV_GF16", "FLAGGEMS_SPACEMIT_CONV_GFN_GUARD",
 )
 _ROUTE_CACHE = {}
 _ROUTE_CACHE_MAX = 1024
@@ -3399,9 +3400,22 @@ def group_tap_applies(n, c, oc, oh, ow, kh, kw, sh, sw, ph, pw, dh, dw,
     # 72k MACs: 3.08 -> 0.69 ms), so the floor drops to 1<<16.
     if n * oc * oh * ow * cg * kh * kw < (1 << 16):
         return False
-    if xd != torch.float32 or wd != torch.float32:
-        return False
-    if n * groups * cg * (oh + 2 * ph) * (ow + 2 * pw) * 4 > (64 << 20):
+    if xd == torch.float32:
+        if wd != torch.float32:
+            return False
+        esz = 4
+    else:
+        # wave213: f16/bf16 operands keep their own dtype through the flat
+        # kernels - the plane and the output are 16-bit, the kernel widens on
+        # load and accumulates f32, so the result is bit-identical to the f32
+        # carrier route at half the bytes.  Only the flat routes can do this;
+        # the padded-plane tap kernel below is f32-only.
+        if xd != wd or xd not in (torch.float16, torch.bfloat16):
+            return False
+        if not flat_ok:
+            return False
+        esz = 2
+    if n * groups * cg * (oh + 2 * ph) * (ow + 2 * pw) * esz > (64 << 20):
         return False
     # wave203: every band below was measured against the wave189 padded-plane
     # tap kernel.  A same-size cell (pad == (k-1)/2, og <= 8) now runs the
@@ -4379,6 +4393,20 @@ def conv2d_direct(input, weight, bias, pad_h, pad_w, OH, OW, SH=1, SW=1, groups=
                 and conv_1px_applies(N, C, OC, OH, OW, KH, KW, groups)):
             return _conv_1px_gemv(input, weight, bias, pad_h, pad_w, KH, KW,
                                   dil_h, dil_w, out_dtype=input.dtype)
+        # wave213: thin grouped stride-1 3x3/5x5/7x7 keeps its own dtype all
+        # the way through the flat tap kernels - the plane and the output stay
+        # 16-bit, the kernel widens on load and accumulates f32.  That removes
+        # the whole-input f32 conversion, halves the plane traffic and skips
+        # the output cast; the result is bit-identical to the carrier route.
+        if (weight.dtype == input.dtype and groups > 1
+                and _out_dtype is None
+                and _env_str("FLAGGEMS_SPACEMIT_CONV_GF16", "1") != "0"
+                and group_tap_applies(N, C, OC, OH, OW, KH, KW, SH, SW,
+                                      pad_h, pad_w, dil_h, dil_w, groups,
+                                      input.dtype, weight.dtype)):
+            from .conv2d import fwd_group_tap
+            return fwd_group_tap(input, weight, bias, pad_h, pad_w, OH, OW,
+                                 groups)
         # wave89: a half-precision f16 unfold straight into the f32 patch was
         # measured as a loss (N/W 0.77-1.00x on the im2col band, e.g. N8 c1024
         # 3x3 s2 4->2 26.1 -> 26.6 ms, N16 c96 2.05 -> 2.65): the strided

@@ -2685,25 +2685,27 @@ def _fwd_flatn_kernel(
                         mf = c < IW - (kx - PW)
                     mfv = mf.to(tl.float32)
             for ic in range(IC):
-                xv = tl.load(xbase + ic * LS + idx + offk)
+                # wave213: a 16-bit plane stays 16-bit and widens here; the
+                # accumulator is f32 either way.
+                xv = tl.load(xbase + ic * LS + idx + offk).to(tl.float32)
                 if GUARDED or kx != PW:
                     xv = xv * mfv
                 wb = W + (g * OG * IC + ic) * KK + ky * KW + kx
-                a0 += tl.load(wb) * xv
+                a0 += tl.load(wb).to(tl.float32) * xv
                 if OG > 1:
-                    a1 += tl.load(wb + IC * KK) * xv
+                    a1 += tl.load(wb + IC * KK).to(tl.float32) * xv
                 if OG > 2:
-                    a2 += tl.load(wb + 2 * IC * KK) * xv
+                    a2 += tl.load(wb + 2 * IC * KK).to(tl.float32) * xv
                 if OG > 3:
-                    a3 += tl.load(wb + 3 * IC * KK) * xv
+                    a3 += tl.load(wb + 3 * IC * KK).to(tl.float32) * xv
                 if OG > 4:
-                    a4 += tl.load(wb + 4 * IC * KK) * xv
+                    a4 += tl.load(wb + 4 * IC * KK).to(tl.float32) * xv
                 if OG > 5:
-                    a5 += tl.load(wb + 5 * IC * KK) * xv
+                    a5 += tl.load(wb + 5 * IC * KK).to(tl.float32) * xv
                 if OG > 6:
-                    a6 += tl.load(wb + 6 * IC * KK) * xv
+                    a6 += tl.load(wb + 6 * IC * KK).to(tl.float32) * xv
                 if OG > 7:
-                    a7 += tl.load(wb + 7 * IC * KK) * xv
+                    a7 += tl.load(wb + 7 * IC * KK).to(tl.float32) * xv
     if HAS_BIAS:
         a0 += tl.load(BIAS + g * OG)
         if OG > 1:
@@ -2721,21 +2723,21 @@ def _fwd_flatn_kernel(
         if OG > 7:
             a7 += tl.load(BIAS + g * OG + 7)
     yb = Y + (ng * OG) * P
-    tl.store(yb + idx, a0)
+    tl.store(yb + idx, a0.to(Y.type.element_ty))
     if OG > 1:
-        tl.store(yb + P + idx, a1)
+        tl.store(yb + P + idx, a1.to(Y.type.element_ty))
     if OG > 2:
-        tl.store(yb + 2 * P + idx, a2)
+        tl.store(yb + 2 * P + idx, a2.to(Y.type.element_ty))
     if OG > 3:
-        tl.store(yb + 3 * P + idx, a3)
+        tl.store(yb + 3 * P + idx, a3.to(Y.type.element_ty))
     if OG > 4:
-        tl.store(yb + 4 * P + idx, a4)
+        tl.store(yb + 4 * P + idx, a4.to(Y.type.element_ty))
     if OG > 5:
-        tl.store(yb + 5 * P + idx, a5)
+        tl.store(yb + 5 * P + idx, a5.to(Y.type.element_ty))
     if OG > 6:
-        tl.store(yb + 6 * P + idx, a6)
+        tl.store(yb + 6 * P + idx, a6.to(Y.type.element_ty))
     if OG > 7:
-        tl.store(yb + 7 * P + idx, a7)
+        tl.store(yb + 7 * P + idx, a7.to(Y.type.element_ty))
 
 
 def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
@@ -2769,7 +2771,12 @@ def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
         # 1024-element blocks measure best from 56x56 up, while a 1024-pixel
         # plane is faster as two 512 blocks than as one (32x32 og2 0.82 vs
         # 0.93).  Chunks above 2048 lose on every cell tried.
-        chunk = 512 if p <= 1024 else 1024
+        # wave213: the 512/1024 boundary sits at 1536 px, not 1024.  Measured
+        # both dtypes, 512 wins by 8-15% on every plane in 1120..1521 px
+        # (34x34 6.14 -> 5.41 f16 / 6.74 -> 5.81 f32) and 1024 wins from 1600
+        # up (40x40 6.97 -> 6.15, 44x44 7.05 -> 6.47); a 4th 512-block with
+        # only 64 fresh lanes is what flips it.
+        chunk = 512 if p <= 1536 else 1024
     chunk = min(chunk, pp)
     # wave202: one contiguous copy of the whole stack into a guarded buffer -
     # the plane fill disappears and the copy runs at 7 GB/s instead of the
@@ -2779,23 +2786,28 @@ def fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     guarded = os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN_GUARD", "1") != "0"
     guard = 0
     ls_k = ls
+    # wave213: the plane keeps the operand dtype.  A 16-bit input writes a
+    # 16-bit stack (half the copy bytes, half the tap bytes) and the kernel
+    # widens on load; the f32 accumulation and the single output rounding are
+    # unchanged, so a 16-bit cell is bit-identical to the f32 carrier route.
+    pd = input.dtype
     if guarded:
         # deepest tap excursion is PH*IW + PW elements past either end
         guard = ((pt * iw + kw + 63) // 64) * 64
         numel = n * groups * cg * p
-        xp = _dx_guard_buffer(input.device, torch.float32, numel, guard)
+        xp = _dx_guard_buffer(input.device, pd, numel, guard)
         with torch_device_fn.device(input.device):
             _dx_guard_copy(input, xp[guard:guard + numel])
         ls_k = p
     else:
-        xp = torch.empty((n * groups, cg, ls), dtype=torch.float32,
+        xp = torch.empty((n * groups, cg, ls), dtype=pd,
                          device=input.device)
         with torch_device_fn.device(input.device):
             _fill_scalar_kernel[(triton.cdiv(xp.numel(), 8192),)](
                 xp, xp.numel(), 0.0, BLOCK=8192)
             _flat_copy_kernel[(n * groups * cg, triton.cdiv(p, blk))](
                 xp, input, DN=ls, SN=p, DOFF=pt * iw, BLOCK=blk, num_warps=2)
-    y = torch.empty((n, oc, oh, ow), dtype=torch.float32, device=input.device)
+    y = torch.empty((n, oc, oh, ow), dtype=pd, device=input.device)
     with torch_device_fn.device(input.device):
         _fwd_flatn_kernel[(n * groups, triton.cdiv(p, chunk))](
             xp,
@@ -2893,23 +2905,25 @@ def _fwd_flatg_kernel(
                 mfv = rmv * mf.to(tl.float32)
             offk = off + (kx - PW)
             for ic in range(IC):
-                xv = tl.load(xbase + ic * IH * IW + idx + offk) * mfv
+                # wave213: 16-bit plane widens on load (f32 accumulator).
+                xv = tl.load(xbase + ic * IH * IW + idx + offk).to(
+                    tl.float32) * mfv
                 wb = W + ((g * OGT + OGOFF) * IC + ic) * KK + ky * KW + kx
-                a0 += tl.load(wb) * xv
+                a0 += tl.load(wb).to(tl.float32) * xv
                 if OG > 1:
-                    a1 += tl.load(wb + IC * KK) * xv
+                    a1 += tl.load(wb + IC * KK).to(tl.float32) * xv
                 if OG > 2:
-                    a2 += tl.load(wb + 2 * IC * KK) * xv
+                    a2 += tl.load(wb + 2 * IC * KK).to(tl.float32) * xv
                 if OG > 3:
-                    a3 += tl.load(wb + 3 * IC * KK) * xv
+                    a3 += tl.load(wb + 3 * IC * KK).to(tl.float32) * xv
                 if OG > 4:
-                    a4 += tl.load(wb + 4 * IC * KK) * xv
+                    a4 += tl.load(wb + 4 * IC * KK).to(tl.float32) * xv
                 if OG > 5:
-                    a5 += tl.load(wb + 5 * IC * KK) * xv
+                    a5 += tl.load(wb + 5 * IC * KK).to(tl.float32) * xv
                 if OG > 6:
-                    a6 += tl.load(wb + 6 * IC * KK) * xv
+                    a6 += tl.load(wb + 6 * IC * KK).to(tl.float32) * xv
                 if OG > 7:
-                    a7 += tl.load(wb + 7 * IC * KK) * xv
+                    a7 += tl.load(wb + 7 * IC * KK).to(tl.float32) * xv
     if HAS_BIAS:
         bb = BIAS + g * OGT + OGOFF
         a0 += tl.load(bb)
@@ -2933,37 +2947,37 @@ def _fwd_flatg_kernel(
         # KH-1 / KW-1 rows and columns the flat index still computes
         oidx = rr * OW + c
         sm = (rr < OH) & (c < OW)
-        tl.store(yb + oidx, a0, mask=sm)
+        tl.store(yb + oidx, a0.to(Y.type.element_ty), mask=sm)
         if OG > 1:
-            tl.store(yb + OH * OW + oidx, a1, mask=sm)
+            tl.store(yb + OH * OW + oidx, a1.to(Y.type.element_ty), mask=sm)
         if OG > 2:
-            tl.store(yb + 2 * OH * OW + oidx, a2, mask=sm)
+            tl.store(yb + 2 * OH * OW + oidx, a2.to(Y.type.element_ty), mask=sm)
         if OG > 3:
-            tl.store(yb + 3 * OH * OW + oidx, a3, mask=sm)
+            tl.store(yb + 3 * OH * OW + oidx, a3.to(Y.type.element_ty), mask=sm)
         if OG > 4:
-            tl.store(yb + 4 * OH * OW + oidx, a4, mask=sm)
+            tl.store(yb + 4 * OH * OW + oidx, a4.to(Y.type.element_ty), mask=sm)
         if OG > 5:
-            tl.store(yb + 5 * OH * OW + oidx, a5, mask=sm)
+            tl.store(yb + 5 * OH * OW + oidx, a5.to(Y.type.element_ty), mask=sm)
         if OG > 6:
-            tl.store(yb + 6 * OH * OW + oidx, a6, mask=sm)
+            tl.store(yb + 6 * OH * OW + oidx, a6.to(Y.type.element_ty), mask=sm)
         if OG > 7:
-            tl.store(yb + 7 * OH * OW + oidx, a7, mask=sm)
+            tl.store(yb + 7 * OH * OW + oidx, a7.to(Y.type.element_ty), mask=sm)
     else:
-        tl.store(yb + idx, a0)
+        tl.store(yb + idx, a0.to(Y.type.element_ty))
         if OG > 1:
-            tl.store(yb + P + idx, a1)
+            tl.store(yb + P + idx, a1.to(Y.type.element_ty))
         if OG > 2:
-            tl.store(yb + 2 * P + idx, a2)
+            tl.store(yb + 2 * P + idx, a2.to(Y.type.element_ty))
         if OG > 3:
-            tl.store(yb + 3 * P + idx, a3)
+            tl.store(yb + 3 * P + idx, a3.to(Y.type.element_ty))
         if OG > 4:
-            tl.store(yb + 4 * P + idx, a4)
+            tl.store(yb + 4 * P + idx, a4.to(Y.type.element_ty))
         if OG > 5:
-            tl.store(yb + 5 * P + idx, a5)
+            tl.store(yb + 5 * P + idx, a5.to(Y.type.element_ty))
         if OG > 6:
-            tl.store(yb + 6 * P + idx, a6)
+            tl.store(yb + 6 * P + idx, a6.to(Y.type.element_ty))
         if OG > 7:
-            tl.store(yb + 7 * P + idx, a7)
+            tl.store(yb + 7 * P + idx, a7.to(Y.type.element_ty))
 
 
 def fwd_group_flatg(input, weight, bias, pad_h, pad_w, oh, ow, groups):
@@ -2993,16 +3007,21 @@ def fwd_group_flatg(input, weight, bias, pad_h, pad_w, oh, ow, groups):
     if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
     numel = n * groups * cg * p
-    xp = _dx_guard_buffer(input.device, torch.float32, numel, guard)
+    # wave213: 16-bit operands keep a 16-bit guarded stack; the kernel widens
+    # on load, so nothing else changes.
+    pd = input.dtype
+    xp = _dx_guard_buffer(input.device, pd, numel, guard)
     with torch_device_fn.device(input.device):
         _dx_guard_copy(input, xp[guard:guard + numel])
     compact = oh != ih or ow != iw
-    y = torch.empty((n, oc, oh, ow), dtype=torch.float32,
-                    device=input.device)
+    y = torch.empty((n, oc, oh, ow), dtype=pd, device=input.device)
     pp = 1 << (p.bit_length() - 1)
     chunk = int(os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFG_CHUNK", "0"))
     if chunk <= 0:
-        chunk = 512 if p <= 1024 else 1024
+        # wave213: same 1536 px boundary as flatn.  flatg 34x34 6.14 -> 5.41
+        # f16 and 6.74 -> 5.81 f32; 40x40 goes the other way, 6.97 -> 6.15 f16
+        # and 7.81 -> 6.87 f32.
+        chunk = 512 if p <= 1536 else 1024
     chunk = min(chunk, pp)
     for off in range(0, og, 8):
         cnt = min(8, og - off)
@@ -3175,7 +3194,7 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
         and ih >= 8
         and iw >= 8
         and pad_h == pad_w == (khw - 1) // 2
-        and input.dtype == torch.float32
+        and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFN", "1") != "0"
     ):
         return fwd_group_flatn(input, weight, bias, pad_h, pad_w, oh, ow,
@@ -3195,7 +3214,7 @@ def fwd_group_tap(input, weight, bias, pad_h, pad_w, oh, ow, groups):
         and iw >= 8
         and 0 <= pad_h <= (khg - 1) // 2
         and 0 <= pad_w <= (kwg - 1) // 2
-        and input.dtype == torch.float32
+        and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
         and os.environ.get("FLAGGEMS_SPACEMIT_CONV_GFG", "1") != "0"
     ):
         return fwd_group_flatg(input, weight, bias, pad_h, pad_w, oh, ow,
