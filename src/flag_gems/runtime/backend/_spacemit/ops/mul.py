@@ -473,6 +473,56 @@ def mul_bcast_rows_kernel(
         tl.store(o_ptr + obase + i * last + cols, a * b, mask=m)
 
 
+def _bcast_out_layout(a, b, out):
+    """(out_shape, a_stride, b_stride) when ``out`` can take the row kernel.
+
+    Same gates as ``_bcast_layout`` plus three checks on the destination:
+    exact broadcast shape, contiguous, and a dtype the row kernel can store
+    into.  The kernel writes ``out`` as a dense row-major buffer and Triton
+    casts on the store, so an out of a different but castable dtype is fine
+    (aten computes in the promotion dtype and casts on the store too).
+
+    A destination that aliases an operand is only safe when that operand has
+    the very same dense layout and dtype: element i is read before element i
+    is written, so in-place is otherwise elementwise; a partial overlap, a
+    strided operand or a dtype reinterpretation falls back to the common
+    implementation.
+    """
+    if not isinstance(out, torch.Tensor):
+        return None
+    lay = _bcast_layout(a, b)
+    if lay is None:
+        return None
+    out_shape = lay[0]
+    if tuple(out.shape) != out_shape or not out.is_contiguous():
+        return None
+    if out.device != a.device:
+        return None
+    if out.dtype != a.dtype and not torch.can_cast(a.dtype, out.dtype):
+        return None
+    out_storage = out.untyped_storage().data_ptr()
+    for t in (a, b):
+        if t.untyped_storage().data_ptr() == out_storage:
+            if (
+                tuple(t.shape) != out_shape
+                or not t.is_contiguous()
+                or t.dtype != out.dtype
+            ):
+                return None
+    return lay
+
+
+def _dense_out_for(t, out) -> bool:
+    """``out`` can receive an elementwise store of ``t`` (same shape, castable)."""
+    return (
+        isinstance(out, torch.Tensor)
+        and tuple(out.shape) == tuple(t.shape)
+        and out.is_contiguous()
+        and out.device == t.device
+        and (out.dtype == t.dtype or torch.can_cast(t.dtype, out.dtype))
+    )
+
+
 def _bcast_plan(out_shape, itemsize, numel):
     """(RPP, BLOCK) for one launch.
 
@@ -512,8 +562,43 @@ def _mul_bcast_launch(a, b, out, out_shape, a_stride, b_stride) -> None:
     )
 
 
+def _mul_out_common(A, B, out):
+    """aten.mul.out on the common path, including aten's dtype cast.
+
+    The kernels store the promotion dtype, so an out tensor of a different
+    (but castable) dtype -- f32 result into f64, f16, bf16, ... -- is computed
+    into a temporary and written with a casting copy.  can_cast mirrors
+    aten's rule exactly (checked over all dtype pairs); when it says no, the
+    common path raises the dtype error in the usual way.
+    """
+    result_dtype = torch.result_type(A, B)
+    if out.dtype != result_dtype:
+        if not torch.can_cast(result_dtype, out.dtype):
+            return _common_mul(A, B, out=out)
+        result = _common_mul(A, B)
+        out.copy_(result)
+        return out
+    return _common_mul(A, B, out=out)
+
+
 def mul(A, B, *, out=None):
-    if out is None and _fast_enabled():
+    if out is not None:
+        if _fast_enabled():
+            lay = _bcast_out_layout(A, B, out)
+            if lay is not None:
+                _mul_bcast_launch(A, B, out, *lay)
+                return out
+            if _fast_ok(A, B) and _dense_out_for(A, out):
+                _mul_launch(A, B, out)
+                return out
+            if _scalar_first_ok(A, B) and _dense_out_for(B, out):
+                _mul_scalar_launch(B, _sct_value(A, B.dtype, first=True), out)
+                return out
+            if _scalar_ok(A, B) and _dense_out_for(A, out):
+                _mul_scalar_launch(A, _sct_value(B, A.dtype), out)
+                return out
+        return _mul_out_common(A, B, out)
+    if _fast_enabled():
         if _fast_ok(A, B):
             o = torch.empty_like(A)
             _mul_launch(A, B, o)
@@ -531,7 +616,7 @@ def mul(A, B, *, out=None):
             o = torch.empty(lay[0], device=A.device, dtype=A.dtype)
             _mul_bcast_launch(A, B, o, *lay)
             return o
-    return _common_mul(A, B, out=out)
+    return _common_mul(A, B)
 
 
 def mul_(A, B):
@@ -541,6 +626,13 @@ def mul_(A, B):
             return A
         if _scalar_ok(A, B):
             _mul_scalar_launch(A, _sct_value(B, A.dtype), A)
+            return A
+        # wave218: true broadcast in place, e.g. x *= mask[..., None, :].
+        # The destination is A itself; _bcast_out_layout only accepts it when
+        # A is dense and exactly the broadcast shape (aten raises otherwise).
+        lay = _bcast_out_layout(A, B, A)
+        if lay is not None:
+            _mul_bcast_launch(A, B, A, *lay)
             return A
     return _common_mul_(A, B)
 
@@ -575,5 +667,9 @@ def multiply_(A, B):
             return A
         if _scalar_ok(A, B):
             _mul_scalar_launch(A, _sct_value(B, A.dtype), A)
+            return A
+        lay = _bcast_out_layout(A, B, A)
+        if lay is not None:
+            _mul_bcast_launch(A, B, A, *lay)
             return A
     return _common_multiply_(A, B)

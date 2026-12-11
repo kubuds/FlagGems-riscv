@@ -34,8 +34,11 @@ The tests pin four things:
 * the bits match aten for every shape x dtype that does route, including
   NaN / inf / -0.0 payloads, int32, uneven row groups, strided rows and a
   last dim that is not a power of two;
-* the paths that stay on the common implementation -- ``out=``, in-place
-  ``mul_`` -- keep aten's results and error behaviour.
+* ``out=`` and in-place ``mul_`` take the same row kernel when the
+  destination is dense and exactly the broadcast shape (including a
+  destination that aliases an operand), and keep aten's results and error
+  behaviour when the destination is strided, aliases a non-dense operand or
+  has the wrong shape.
 
 Assertions compare storage words (the f16/bf16 view as int16), not
 ``allclose``: a multiply has one IEEE rounding and must be bit-exact.
@@ -264,32 +267,150 @@ def test_bcast_row_route_rejects_small_narrow_output():
     assert mod._bcast_layout(a2, b2) is not None
 
 
-def test_bcast_row_out_kwarg_stays_common():
+def test_bcast_row_out_kwarg_uses_row_kernel():
+    """out= has a dense destination: the row kernel writes it directly."""
     import torch
 
     flag_gems = _spacemit()
+    mod = _backend_module()
     a = torch.randn(64, 1, dtype=torch.float16)
     b = torch.randn(1, 12544, dtype=torch.float16)
     ref = torch.empty(64, 12544, dtype=torch.float16)
     torch.mul(a, b, out=ref)
     with flag_gems.use_gems():
         got = torch.empty(64, 12544, dtype=torch.float16)
+        assert mod._bcast_out_layout(a, b, got) is not None
         torch.mul(a, b, out=got)
     _assert_same(ref, got)
 
 
-def test_bcast_row_inplace_stays_common():
+def test_bcast_row_out_kwarg_aliasing_operand():
+    """out=a and out=b are elementwise, so the row kernel may write them."""
     import torch
 
     flag_gems = _spacemit()
-    x = torch.randn(64, 12544, dtype=torch.float16)
-    y = torch.randn(1, 12544, dtype=torch.float16)
+    mod = _backend_module()
+    a = torch.randn(64, 12544, dtype=torch.float16)
+    b = torch.randn(1, 12544, dtype=torch.float16)
+    ref = torch.mul(a, b)
+    with flag_gems.use_gems():
+        x = a.clone()
+        assert mod._bcast_out_layout(x, b, x) is not None
+        torch.mul(x, b, out=x)
+        _assert_same(ref, x)
+        y = b.clone().expand(64, 12544)  # not dense: must stay common
+        assert mod._bcast_out_layout(a, b, y) is None
+
+
+def test_bcast_row_out_kwarg_noncontiguous_out():
+    """A strided destination is aten's job; the gate must refuse it."""
+    import torch
+
+    flag_gems = _spacemit()
+    mod = _backend_module()
+    a = torch.randn(64, 1, dtype=torch.float16)
+    b = torch.randn(1, 12544, dtype=torch.float16)
+    ref = torch.mul(a, b)
+    with flag_gems.use_gems():
+        big = torch.empty(64, 12544 * 2, dtype=torch.float16)
+        view = big[:, ::2]
+        assert not view.is_contiguous()
+        assert mod._bcast_out_layout(a, b, view) is None
+        torch.mul(a, b, out=view)
+    _assert_same(ref, view)
+
+
+INPLACE_SHAPES = [
+    ((64, 12544), (1, 12544)),
+    ((64, 12544), (64, 1)),
+    ((4, 32, 512, 64), (4, 32, 512, 1)),
+    ((2, 32, 1024, 128), (2, 32, 1, 128)),
+]
+
+
+@pytest.mark.parametrize("shape_pair", INPLACE_SHAPES)
+@pytest.mark.parametrize("dt", ["float32", "float16"])
+def test_bcast_row_inplace_matches_aten(shape_pair, dt):
+    import torch
+
+    flag_gems = _spacemit()
+    mod = _backend_module()
+    shape_x, shape_y = shape_pair
+    dtype = getattr(torch, dt)
+    x = _np_tensor(shape_x, dtype, 21)
+    y = _np_tensor(shape_y, dtype, 22)
     ref = x.clone()
     ref.mul_(y)
+    assert mod._bcast_out_layout(x, y, x) is not None
     with flag_gems.use_gems():
         got = x.clone()
         got.mul_(y)
     _assert_same(ref, got)
+
+
+def test_bcast_row_inplace_rejects_noncontiguous_destination():
+    """x.mul_(y) on a transposed x is legal in aten but not for this kernel."""
+    import torch
+
+    flag_gems = _spacemit()
+    mod = _backend_module()
+    base = torch.randn(12544, 64, dtype=torch.float16)
+    x = base.t()
+    y = torch.randn(1, 12544, dtype=torch.float16)
+    ref = x.clone()
+    ref.mul_(y)
+    assert mod._bcast_out_layout(x, y, x) is None
+    with flag_gems.use_gems():
+        got = x.clone()
+        got.mul_(y)
+    _assert_same(ref, got)
+
+
+def test_bcast_row_out_wrong_shape_raises():
+    """out= with a non-broadcast shape must still raise from aten."""
+    import torch
+
+    flag_gems = _spacemit()
+    a = torch.randn(64, 1, dtype=torch.float16)
+    b = torch.randn(1, 12544, dtype=torch.float16)
+    with flag_gems.use_gems():
+        with pytest.raises(RuntimeError):
+            torch.mul(a, b, out=torch.empty(64, 1, dtype=torch.float16))
+
+
+def test_bcast_row_out_dtype_cast():
+    """out= may be a wider/narrower dtype; aten casts on the store."""
+    import torch
+
+    flag_gems = _spacemit()
+    a = torch.randn(64, 1, dtype=torch.float16)
+    b = torch.randn(1, 12544, dtype=torch.float16)
+    for dt in (torch.float32, torch.bfloat16):
+        ref = torch.empty(64, 12544, dtype=dt)
+        torch.mul(a, b, out=ref)
+        with flag_gems.use_gems():
+            got = torch.empty(64, 12544, dtype=dt)
+            torch.mul(a, b, out=got)
+        _assert_same(ref, got)
+    # float result into an int destination is aten's error; keep raising.
+    with flag_gems.use_gems():
+        with pytest.raises(RuntimeError):
+            torch.mul(a, b, out=torch.empty(64, 12544, dtype=torch.int32))
+
+
+def test_bcast_row_scalar_out():
+    """aten.mul.Scalar_out shares the entry: same row kernel, same bits."""
+    import torch
+
+    flag_gems = _spacemit()
+    a = torch.randn(2, 32, 1024, 128, dtype=torch.float16)
+    ref = torch.empty_like(a)
+    torch.mul(a, 2.5, out=ref)
+    with flag_gems.use_gems():
+        got = torch.empty_like(a)
+        torch.mul(a, 2.5, out=got)
+    _assert_same(ref, got)
+
 
 
 def test_bcast_row_rank_growth_still_raises():

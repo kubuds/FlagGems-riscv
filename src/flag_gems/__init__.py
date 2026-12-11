@@ -78,6 +78,16 @@ def torch_ge(v):
     return version.parse(torch.__version__) >= version.parse(v)
 
 
+def _vendor_mul_out() -> bool:
+    """Only the SpacemiT mul accepts aten's out= overload (wave218).
+
+    Other vendor overrides still have ``mul(A, B)`` without the out keyword,
+    so registering aten::mul.out for them would turn a working native call
+    into a TypeError.
+    """
+    return vendor_name == "spacemit"
+
+
 _FULL_CONFIG = (
     ("__and__.Scalar", bitwise_and_scalar),
     ("__and__.Tensor", bitwise_and_tensor),
@@ -947,6 +957,12 @@ _FULL_CONFIG = (
     ("mse_loss", mse_loss),
     ("mse_loss_backward", mse_loss_backward),
     ("mul.Tensor", mul),
+    # wave218: out= takes the same function on SpacemiT; the backend routes a
+    # dense broadcast destination through the row kernel and otherwise keeps
+    # the common path, including aten's out-dtype cast.  Gated by vendor: the
+    # other backends' mul overrides have no out keyword yet.
+    ("mul.out", mul, _vendor_mul_out),
+    ("mul.Scalar_out", mul, _vendor_mul_out),
     ("mul_.Tensor", mul_),
     ("multinomial", multinomial),
     ("multiply", multiply),
