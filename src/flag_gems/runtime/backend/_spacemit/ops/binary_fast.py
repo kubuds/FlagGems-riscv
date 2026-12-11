@@ -651,7 +651,9 @@ def add(A, B, *, alpha=1):
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_add_kernel, _add_kernel_m, A, B, torch.empty_like(A))
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        o = _as_bc_try(A, B, 0)
+        o = _as_bc_rep_try(A, B, 0)
+        if o is None:
+            o = _as_bc_try(A, B, 0)
         if o is not None:
             return o
     return _en.add(A, B, alpha=alpha)
@@ -668,7 +670,10 @@ def add_(A, B, *, alpha=1):
             _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, A, alpha)
         return A
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        if _as_bc_try(A, B, 0, out=A) is not None:
+        if (
+            _as_bc_rep_try(A, B, 0, out=A) is not None
+            or _as_bc_try(A, B, 0, out=A) is not None
+        ):
             return A
     return _en.add_(A, B, alpha=alpha)
 
@@ -681,7 +686,9 @@ def sub(A, B, *, alpha=1):
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        o = _as_bc_try(A, B, 1)
+        o = _as_bc_rep_try(A, B, 1)
+        if o is None:
+            o = _as_bc_try(A, B, 1)
         if o is not None:
             return o
     return _en.sub(A, B, alpha=alpha)
@@ -698,7 +705,10 @@ def sub_(A, B, *, alpha=1):
             _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, A, alpha)
         return A
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        if _as_bc_try(A, B, 1, out=A) is not None:
+        if (
+            _as_bc_rep_try(A, B, 1, out=A) is not None
+            or _as_bc_try(A, B, 1, out=A) is not None
+        ):
             return A
     return _en.sub_(A, B, alpha=alpha)
 
@@ -711,7 +721,9 @@ def subtract(A, B, *, alpha=1):
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        o = _as_bc_try(A, B, 1)
+        o = _as_bc_rep_try(A, B, 1)
+        if o is None:
+            o = _as_bc_try(A, B, 1)
         if o is not None:
             return o
     return _en.subtract(A, B, alpha=alpha)
@@ -728,7 +740,10 @@ def subtract_(A, B, *, alpha=1):
             _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, A, alpha)
         return A
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        if _as_bc_try(A, B, 1, out=A) is not None:
+        if (
+            _as_bc_rep_try(A, B, 1, out=A) is not None
+            or _as_bc_try(A, B, 1, out=A) is not None
+        ):
             return A
     return _en.subtract_(A, B, alpha=alpha)
 
@@ -760,7 +775,10 @@ def add_out(A, B, *, alpha=1, out):
             return _launch2(_add_kernel, _add_kernel_m, A, B, out)
         return _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, out, alpha)
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        if _as_bc_try(A, B, 0, out=out) is not None:
+        if (
+            _as_bc_rep_try(A, B, 0, out=out) is not None
+            or _as_bc_try(A, B, 0, out=out) is not None
+        ):
             return out
     # wave162: route through the module entry so a 0-dim first operand gets
     # the scalar path too, then copy (no new behaviour for the other shapes).
@@ -774,7 +792,10 @@ def sub_out(A, B, *, alpha=1, out):
             return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
         return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        if _as_bc_try(A, B, 1, out=out) is not None:
+        if (
+            _as_bc_rep_try(A, B, 1, out=out) is not None
+            or _as_bc_try(A, B, 1, out=out) is not None
+        ):
             return out
     out.copy_(sub(A, B, alpha=alpha))
     return out
@@ -786,7 +807,10 @@ def subtract_out(A, B, *, alpha=1, out):
             return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
         return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
     if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        if _as_bc_try(A, B, 1, out=out) is not None:
+        if (
+            _as_bc_rep_try(A, B, 1, out=out) is not None
+            or _as_bc_try(A, B, 1, out=out) is not None
+        ):
             return out
     out.copy_(subtract(A, B, alpha=alpha))
     return out
@@ -2949,5 +2973,235 @@ def _as_bc_try(A, B, mode, out=None):
         cols, rows, nr,
         LEVELS=levels, AC=(a_[3] == 0), BC=(b_[3] == 0), MODE=mode,
         FASTEDGE=fastedge, BLOCK=blk,
+    )
+    return o
+
+
+# --- wave222: periodic-operand add/sub for narrow trailing dims ---------------
+# wave221's fold stops at the deepest tail it can fold, so the residual add
+# (2,32,1024,64)+(1,32,1,64) folds to 64 columns -- and a 64-lane 16-bit row is
+# 128 bytes, where the backend falls back to its scalar path (28.5 ms at 4.2M
+# against 1.5 for the same-shape flat kernel).  The mul lesson (mul.py, wave219)
+# carries over: every in-kernel way to widen a 64-lane periodic operand costs
+# more than the narrow row itself, so the operand is materialised once -- SPAN
+# copies of one slab's row vector -- and the arithmetic runs on a dense
+# SPAN*C-lane block.  Unlike mul's rep path this takes any number of broadcast
+# dims; all it needs is that the dims where the small operand is constant form
+# a suffix of the row dims, so each program walks RUN adjacent rows of one
+# outer combination against a single row vector.
+_AS_REP_LAST = (16, 32, 64)
+_AS_REP_BLOCK = 256
+_AS_REP_GROUPS = 2
+
+
+@triton.jit
+def _as_rep_build_kernel(b_ptr, r_ptr,
+                         C: tl.constexpr, SPAN: tl.constexpr,
+                         M1: tl.constexpr, M2: tl.constexpr,
+                         BS0: tl.constexpr, BS1: tl.constexpr,
+                         BS2: tl.constexpr):
+    """Write SPAN copies of one slab's row vector into the periodic buffer.
+
+    Slab ``s`` enumerates the dims the small operand varies over in row-major
+    order; M1/M2 are the sizes of its second and third such dims (1 when
+    absent) and BS* their element strides.
+    """
+    s = tl.program_id(0)
+    q = M1 * M2
+    j0 = s // q
+    rem = s % q
+    j1 = rem // M2
+    j2 = rem % M2
+    bbase = j0 * BS0 + j1 * BS1 + j2 * BS2
+    c = tl.arange(0, C)
+    v = tl.load(b_ptr + bbase + c)
+    base = s * (SPAN * C)
+    for i in tl.static_range(SPAN):
+        tl.store(r_ptr + base + i * C + c, v)
+
+
+@triton.jit
+def _as_rep_kernel(a_ptr, r_ptr, o_ptr, RUN,
+                   C: tl.constexpr, SPAN: tl.constexpr, RPP: tl.constexpr,
+                   N0: tl.constexpr, N1: tl.constexpr, N2: tl.constexpr,
+                   V0: tl.constexpr, V1: tl.constexpr, V2: tl.constexpr,
+                   O0: tl.constexpr, O1: tl.constexpr, O2: tl.constexpr,
+                   MODE: tl.constexpr, SMALL_FIRST: tl.constexpr):
+    """Dense SPAN*C-lane add/sub against the periodic buffer.
+
+    grid = (outer combinations, row groups per run).  A program owns RUN
+    adjacent rows of one outer combination; the periodic operand for those
+    rows is one contiguous SPAN*C block of the buffer, loaded once, so the
+    inner loop is a flat contiguous load / arithmetic / store.
+    """
+    oidx = tl.program_id(0)
+    grp = tl.program_id(1)
+    i2 = oidx % N2
+    q = oidx // N2
+    i1 = q % N1
+    i0 = q // N1
+    obase = i0 * O0 + i1 * O1 + i2 * O2
+    s = 0
+    if V0:
+        s = s * N0 + i0
+    if V1:
+        s = s * N1 + i1
+    if V2:
+        s = s * N2 + i2
+    BLOCK: tl.constexpr = SPAN * C
+    c = tl.arange(0, BLOCK)
+    rep = tl.load(r_ptr + s * BLOCK + c)
+    r0 = grp * RPP
+    n = tl.minimum(RUN - r0, RPP)
+    base = obase + r0 * C
+    for i in range(0, n, SPAN):
+        va = tl.load(a_ptr + base + i * C + c)
+        if SMALL_FIRST:
+            if MODE == 1:
+                res = rep - va
+            else:
+                res = va + rep
+        else:
+            if MODE == 1:
+                res = va - rep
+            else:
+                res = va + rep
+        tl.store(o_ptr + base + i * C + c, res)
+
+
+def _as_bc_rep_try(A, B, mode, out=None):
+    """Narrow periodic-operand add/sub (mode 0 add, 1 sub); None when the pair
+    does not fit the periodic buffer.
+
+    Accepted only when one operand is the dense output itself, the other is
+    dense in its own right with the last dim equal to the output's, and the
+    dims where the small operand is size 1 form a suffix of the row dims.
+    """
+    if not isinstance(A, torch.Tensor) or not isinstance(B, torch.Tensor):
+        return None
+    if A.dtype != B.dtype or A.dtype not in _FLT3:
+        return None
+    if os.environ.get("FLAGGEMS_SPACEMIT_AS_BC_REP", "1") == "0":
+        return None
+    # Same floor as the fold path: the scratch build and the second launch
+    # only pay off once there is real work (probe w222/1).
+    if max(A.numel(), B.numel()) < _AS_ND_GATE:
+        return None
+    try:
+        shape = tuple(
+            int(s) for s in torch.broadcast_shapes(tuple(A.shape), tuple(B.shape))
+        )
+    except Exception:
+        return None
+    r = len(shape)
+    if r < 2 or r > 6:
+        return None
+    if tuple(A.shape) == tuple(B.shape):
+        return None
+    C = shape[-1]
+    if C not in _AS_REP_LAST or C * A.element_size() > 256:
+        return None
+    if tuple(A.shape) == shape and A.is_contiguous():
+        dense, small = A, B
+    elif tuple(B.shape) == shape and B.is_contiguous():
+        dense, small = B, A
+    else:
+        return None
+    if not small.is_contiguous():
+        return None
+    n = 1
+    for s in shape:
+        n *= s
+    # A 256-byte row (f32 at 64 columns) already runs at bandwidth on the fold
+    # path; there the scratch build and the extra launch only pay off above
+    # 2M elements ((4096,64)+(1,64) f32 0.40 -> 0.47, probe w222/2).
+    floor = 1 << 21 if C * A.element_size() > 128 else _AS_ND_GATE
+    if n < floor or n >= 2**31:
+        return None
+    pad = r - small.dim()
+    if pad < 0:
+        return None
+    sh = (1,) * pad + tuple(int(s) for s in small.shape)
+    if sh[-1] != C:
+        return None
+    for e in range(r):
+        if sh[e] not in (1, shape[e]):
+            return None
+    # all dims the small operand is constant in must come after the last dim
+    # it varies in: only then are those rows adjacent in the output
+    p = 0
+    for e in range(r - 2, -1, -1):
+        if sh[e] != 1:
+            p = e + 1
+            break
+    if p > 3:
+        return None
+    run = 1
+    for e in range(p, r - 1):
+        run *= shape[e]
+    span = max(1, _AS_REP_BLOCK // C)
+    # Narrow down the block until it tiles the run exactly: a run that SPAN
+    # does not divide would read past its last row into the next slab (the
+    # rows after a slab boundary belong to a different row vector).  1022 rows
+    # at 64 columns: 256-lane blocks don't divide, 128-lane ones do, and that
+    # is 28.5 -> 1.6 ms against the fold path (probe w222/4).
+    while span > 1 and (run % span or run < 4 * span):
+        span //= 2
+    if run % span or run < 4 * span:
+        return None
+    slabs = 1
+    vsizes = []
+    vstr = []
+    for e in range(p):
+        if sh[e] != 1:
+            slabs *= shape[e]
+            vsizes.append(shape[e])
+            vstr.append(int(small.stride()[e - pad]))
+    while len(vsizes) < 3:
+        vsizes.append(1)
+        vstr.append(0)
+    if max(vstr) >= 2**31:
+        return None
+    # keep the buffer at or under a quarter of the output (mul's rule)
+    if slabs * span * C * 4 > n:
+        return None
+    if out is None:
+        o = torch.empty(shape, dtype=A.dtype)
+    else:
+        if (
+            not isinstance(out, torch.Tensor)
+            or not out.is_contiguous()
+            or out.dtype != A.dtype
+            or tuple(out.shape) != shape
+        ):
+            return None
+        o = out
+    # element strides of the first three output dims (out is dense)
+    tail = [1] * (r + 1)
+    for e in range(r - 1, -1, -1):
+        tail[e] = tail[e + 1] * shape[e]
+    ost = [tail[e + 1] if e + 1 <= r else 0 for e in range(3)]
+    if max(ost) >= 2**31:
+        return None
+    rep = torch.empty(slabs * span * C, dtype=A.dtype, device=A.device)
+    _as_rep_build_kernel[(slabs,)](
+        small, rep,
+        C=C, SPAN=span, M1=vsizes[1], M2=vsizes[2],
+        BS0=vstr[0], BS1=vstr[1], BS2=vstr[2], num_warps=1,
+    )
+    rpp = -(-run // _AS_REP_GROUPS)
+    rpp = -(-rpp // span) * span
+    grid = (n // (run * C), -(-run // rpp))
+    _as_rep_kernel[grid](
+        dense, rep, o, run,
+        C=C, SPAN=span, RPP=rpp,
+        N0=(shape[0] if p >= 1 else 1),
+        N1=(shape[1] if p >= 2 else 1),
+        N2=(shape[2] if p >= 3 else 1),
+        V0=(p >= 1 and sh[0] != 1),
+        V1=(p >= 2 and sh[1] != 1),
+        V2=(p >= 3 and sh[2] != 1),
+        O0=ost[0], O1=ost[1], O2=ost[2],
+        MODE=mode, SMALL_FIRST=(small is A), num_warps=1,
     )
     return o

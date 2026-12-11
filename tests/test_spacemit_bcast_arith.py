@@ -233,3 +233,181 @@ def test_bcast_kill_switch():
         else:
             os.environ["FLAGGEMS_SPACEMIT_BINARY_FAST"] = old
     _assert_same(ref, got)
+
+
+# --- wave222: periodic-operand path ------------------------------------------
+
+REP_PAIRS = [
+    ((2, 32, 1024, 64), (1, 32, 1, 64)),   # two broadcast dims, last 64
+    ((2, 32, 1024, 32), (1, 32, 1, 32)),   # last 32
+    ((2, 32, 1024, 16), (1, 32, 1, 16)),   # last 16
+    ((4096, 64), (1, 64)),                 # rank-2 row vector
+    ((2, 32, 1022, 64), (1, 32, 1, 64)),   # run not a multiple of SPAN
+    ((3, 5, 1024, 32), (1, 5, 1, 32)),     # odd slab count
+]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("ash,bsh", REP_PAIRS)
+def test_rep_bits(ash, bsh, dtype):
+    """Narrow trailing dims on the periodic buffer: bits against aten."""
+    import torch
+
+    flag_gems = _spacemit()
+    dt = getattr(torch, dtype)
+    a = _np_tensor(ash, dt, 51)
+    b = _np_tensor(bsh, dt, 52)
+    ref_add = torch.add(a, b)
+    ref_sub = torch.sub(a, b)
+    with flag_gems.use_gems():
+        got_add = torch.add(a, b)
+        got_sub = torch.sub(a, b)
+        got_subtract = torch.subtract(a, b)
+    _assert_same(ref_add, got_add)
+    _assert_same(ref_sub, got_sub)
+    _assert_same(ref_sub, got_subtract)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_rep_inplace_and_out(dtype):
+    import torch
+
+    flag_gems = _spacemit()
+    dt = getattr(torch, dtype)
+    a = _np_tensor((2, 32, 1024, 64), dt, 53)
+    b = _np_tensor((1, 32, 1, 64), dt, 54)
+    ref_add = torch.add(a, b)
+    ref_sub = torch.sub(a, b)
+    out = torch.zeros_like(a)
+    x = a.clone()
+    y = a.clone()
+    with flag_gems.use_gems():
+        x.add_(b)
+        y.sub_(b)
+        got = torch.add(a, b, out=out)
+    _assert_same(ref_add, x)
+    _assert_same(ref_sub, y)
+    assert got is out
+    _assert_same(ref_add, out)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_rep_operand_order(dtype):
+    """The periodic operand can be the first argument (sub is not symmetric)."""
+    import torch
+
+    flag_gems = _spacemit()
+    dt = getattr(torch, dtype)
+    a = _np_tensor((1, 32, 1, 64), dt, 55)
+    b = _np_tensor((2, 32, 1024, 64), dt, 56)
+    ref_add = torch.add(a, b)
+    ref_sub = torch.sub(a, b)
+    with flag_gems.use_gems():
+        got_add = torch.add(a, b)
+        got_sub = torch.sub(a, b)
+    _assert_same(ref_add, got_add)
+    _assert_same(ref_sub, got_sub)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_rep_specials(dtype):
+    import torch
+
+    flag_gems = _spacemit()
+    dt = getattr(torch, dtype)
+    vals = torch.tensor(
+        [float("nan"), float("inf"), -float("inf"), 0.0, -0.0, 1.0, -1.0, 2.0,
+         1.0009765625, 7.0, 0.5, -0.5, 3.0, 1e-8, -3.0, 65504.0],
+        dtype=torch.float32,
+    ).to(dt)
+    a = vals.repeat(2 * 32 * 1024 * 64 // 16).reshape(2, 32, 1024, 64)
+    b = vals.repeat(128).reshape(1, 32, 1, 64).contiguous()
+    ref_add = torch.add(a, b)
+    ref_sub = torch.sub(a, b)
+    with flag_gems.use_gems():
+        got_add = torch.add(a, b)
+        got_sub = torch.sub(a, b)
+    _assert_same(ref_add, got_add)
+    _assert_same(ref_sub, got_sub)
+
+
+def test_rep_noncontig_small_falls_back():
+    """A strided periodic operand keeps the generic answer."""
+    import torch
+
+    flag_gems = _spacemit()
+    wide = _np_tensor((1, 32, 1, 128), torch.bfloat16, 57)
+    b = wide[..., ::2]
+    a = _np_tensor((2, 32, 1024, 64), torch.bfloat16, 58)
+    ref = torch.add(a, b)
+    with flag_gems.use_gems():
+        got = torch.add(a, b)
+    _assert_same(ref, got)
+
+
+def test_rep_gate():
+    import torch
+
+    bf = _bin_mod()
+    a = torch.empty(2, 32, 1024, 64, dtype=torch.bfloat16)
+    b = torch.empty(1, 32, 1, 64, dtype=torch.bfloat16)
+    assert bf._as_bc_rep_try(a, b, 0) is not None
+    assert bf._as_bc_rep_try(a, b, 1) is not None
+    # last dim outside the narrow set
+    assert (
+        bf._as_bc_rep_try(
+            torch.empty(2, 32, 1024, 128, dtype=torch.bfloat16),
+            torch.empty(1, 32, 1, 128, dtype=torch.bfloat16),
+            0,
+        )
+        is None
+    )
+    # neither operand is the dense output
+    assert (
+        bf._as_bc_rep_try(
+            torch.empty(2, 32, 1, 64, dtype=torch.bfloat16),
+            torch.empty(1, 32, 1024, 64, dtype=torch.bfloat16),
+            0,
+        )
+        is None
+    )
+    # below the size floor
+    assert (
+        bf._as_bc_rep_try(
+            torch.empty(2, 32, 16, 64, dtype=torch.bfloat16),
+            torch.empty(1, 32, 1, 64, dtype=torch.bfloat16),
+            0,
+        )
+        is None
+    )
+    # integer dtypes stay on the generic path
+    assert (
+        bf._as_bc_rep_try(
+            torch.ones(2, 32, 1024, 64, dtype=torch.int32),
+            torch.ones(1, 32, 1, 64, dtype=torch.int32),
+            0,
+        )
+        is None
+    )
+
+
+def test_rep_kill_switch():
+    import os
+
+    import torch
+
+    flag_gems = _spacemit()
+    a = _np_tensor((2, 32, 1024, 64), torch.bfloat16, 59)
+    b = _np_tensor((1, 32, 1, 64), torch.bfloat16, 60)
+    ref = torch.add(a, b)
+    old = os.environ.get("FLAGGEMS_SPACEMIT_AS_BC_REP")
+    os.environ["FLAGGEMS_SPACEMIT_AS_BC_REP"] = "0"
+    try:
+        with flag_gems.use_gems():
+            got = torch.add(a, b)
+    finally:
+        if old is None:
+            os.environ.pop("FLAGGEMS_SPACEMIT_AS_BC_REP", None)
+        else:
+            os.environ["FLAGGEMS_SPACEMIT_AS_BC_REP"] = old
+    _assert_same(ref, got)
