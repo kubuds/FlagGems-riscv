@@ -102,6 +102,19 @@ def _ok2(A, B, dtypes=_FLT2, min_n=_MIN_N) -> bool:
     )
 
 
+def _ok2_arith(A, B, alpha) -> bool:
+    """wave220: same-shape add/sub gates, now with bf16 at alpha == 1.
+
+    The bf16 flat add/sub are bitwise equal to aten (probe w220/4: 4.2M
+    elements diff=0, specials diff=0), but the fused alpha kernel differs by
+    1 bf16 ulp at alpha 1.7/3.0, so only alpha == 1 takes bf16 -- and that is
+    the training call (residual add, optimizer p.add_(g)).
+    """
+    if _ok2(A, B):
+        return True
+    return alpha == 1 and _ok2(A, B, dtypes=(torch.bfloat16,))
+
+
 def _ok1(A, dtypes=_FLT2) -> bool:
     return (
         isinstance(A, torch.Tensor)
@@ -635,7 +648,7 @@ def add(A, B, *, alpha=1):
         return _en.add(A.to(B.dtype).item(), B, alpha=alpha)
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         return _en.add(A, B.to(A.dtype).item(), alpha=alpha)
-    if _fast_enabled() and alpha == 1 and _ok2(A, B):
+    if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_add_kernel, _add_kernel_m, A, B, torch.empty_like(A))
     return _en.add(A, B, alpha=alpha)
 
@@ -644,7 +657,7 @@ def add_(A, B, *, alpha=1):
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         _en.add_(A, B.to(A.dtype).item(), alpha=alpha)
         return A
-    if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
+    if _fast_enabled() and _scalar(alpha) and _ok2_arith(A, B, alpha):
         if alpha == 1:
             _launch2(_add_kernel, _add_kernel_m, A, B, A)
         else:
@@ -658,7 +671,7 @@ def sub(A, B, *, alpha=1):
         return _en.sub(A.to(B.dtype).item(), B, alpha=alpha)
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         return _en.sub(A, B.to(A.dtype).item(), alpha=alpha)
-    if _fast_enabled() and alpha == 1 and _ok2(A, B):
+    if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
     return _en.sub(A, B, alpha=alpha)
 
@@ -667,7 +680,7 @@ def sub_(A, B, *, alpha=1):
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         _en.sub_(A, B.to(A.dtype).item(), alpha=alpha)
         return A
-    if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
+    if _fast_enabled() and _scalar(alpha) and _ok2_arith(A, B, alpha):
         if alpha == 1:
             _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
         else:
@@ -681,7 +694,7 @@ def subtract(A, B, *, alpha=1):
         return _en.subtract(A.to(B.dtype).item(), B, alpha=alpha)
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         return _en.subtract(A, B.to(A.dtype).item(), alpha=alpha)
-    if _fast_enabled() and alpha == 1 and _ok2(A, B):
+    if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
     return _en.subtract(A, B, alpha=alpha)
 
@@ -690,7 +703,7 @@ def subtract_(A, B, *, alpha=1):
     if _fast_enabled() and _scalar(alpha) and _sct_fast(A, B):
         _en.subtract_(A, B.to(A.dtype).item(), alpha=alpha)
         return A
-    if _fast_enabled() and _scalar(alpha) and _ok2(A, B):
+    if _fast_enabled() and _scalar(alpha) and _ok2_arith(A, B, alpha):
         if alpha == 1:
             _launch2(_sub_kernel, _sub_kernel_m, A, B, A)
         else:
@@ -712,7 +725,7 @@ def _ok_out(A, B, out, alpha) -> bool:
     return (
         _fast_enabled()
         and _scalar(alpha)
-        and _ok2(A, B)
+        and _ok2_arith(A, B, alpha)
         and isinstance(out, torch.Tensor)
         and out.dtype == A.dtype
         and out.shape == A.shape

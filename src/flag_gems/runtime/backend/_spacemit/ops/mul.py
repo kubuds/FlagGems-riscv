@@ -78,7 +78,11 @@ from flag_gems.ops.multiply_ import multiply_ as _common_multiply_
 
 _BLOCK = 8192
 _MIN_N = 1 << 16
-_FAST_DTYPES = (torch.float32, torch.float16, torch.int32)
+# wave220: bf16 was the one float dtype of the training set still on the
+# generic pointwise path for a same-shape product -- 5.7 ms against 1.5 for
+# 4.2M elements -- while the flat kernel stays bitwise equal to aten on bf16
+# (NaN/inf/-0/subnormals included).
+_FAST_DTYPES = (torch.float32, torch.float16, torch.bfloat16, torch.int32)
 # wave162: dtype set for the scalar-operand kernel (same-shape keeps _FAST_DTYPES)
 _SCALAR_A_DTYPES = (torch.float32, torch.float16, torch.bfloat16, torch.int32)
 
