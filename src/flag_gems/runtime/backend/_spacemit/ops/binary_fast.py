@@ -2892,6 +2892,11 @@ def _as_bc_try(A, B, mode, out=None):
         return None
     if A.dtype != B.dtype or A.dtype not in _FLT3:
         return None
+    # The broadcast output is at least as large as either operand, so this
+    # cheap floor check keeps small pairs off the shape/stride work below
+    # (65K add: 0.55 -> 0.48 ms once skipped, probe w221/2).
+    if max(A.numel(), B.numel()) < _AS_ND_GATE:
+        return None
     try:
         shape = tuple(torch.broadcast_shapes(tuple(A.shape), tuple(B.shape)))
     except Exception:
