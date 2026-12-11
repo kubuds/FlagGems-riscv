@@ -650,6 +650,10 @@ def add(A, B, *, alpha=1):
         return _en.add(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_add_kernel, _add_kernel_m, A, B, torch.empty_like(A))
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        o = _as_bc_try(A, B, 0)
+        if o is not None:
+            return o
     return _en.add(A, B, alpha=alpha)
 
 
@@ -663,6 +667,9 @@ def add_(A, B, *, alpha=1):
         else:
             _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, A, alpha)
         return A
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        if _as_bc_try(A, B, 0, out=A) is not None:
+            return A
     return _en.add_(A, B, alpha=alpha)
 
 
@@ -673,6 +680,10 @@ def sub(A, B, *, alpha=1):
         return _en.sub(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        o = _as_bc_try(A, B, 1)
+        if o is not None:
+            return o
     return _en.sub(A, B, alpha=alpha)
 
 
@@ -686,6 +697,9 @@ def sub_(A, B, *, alpha=1):
         else:
             _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, A, alpha)
         return A
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        if _as_bc_try(A, B, 1, out=A) is not None:
+            return A
     return _en.sub_(A, B, alpha=alpha)
 
 
@@ -696,6 +710,10 @@ def subtract(A, B, *, alpha=1):
         return _en.subtract(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        o = _as_bc_try(A, B, 1)
+        if o is not None:
+            return o
     return _en.subtract(A, B, alpha=alpha)
 
 
@@ -709,6 +727,9 @@ def subtract_(A, B, *, alpha=1):
         else:
             _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, A, alpha)
         return A
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        if _as_bc_try(A, B, 1, out=A) is not None:
+            return A
     return _en.subtract_(A, B, alpha=alpha)
 
 
@@ -738,6 +759,9 @@ def add_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_add_kernel, _add_kernel_m, A, B, out)
         return _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, out, alpha)
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        if _as_bc_try(A, B, 0, out=out) is not None:
+            return out
     # wave162: route through the module entry so a 0-dim first operand gets
     # the scalar path too, then copy (no new behaviour for the other shapes).
     out.copy_(add(A, B, alpha=alpha))
@@ -749,6 +773,9 @@ def sub_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
         return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        if _as_bc_try(A, B, 1, out=out) is not None:
+            return out
     out.copy_(sub(A, B, alpha=alpha))
     return out
 
@@ -758,6 +785,9 @@ def subtract_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
         return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
+    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+        if _as_bc_try(A, B, 1, out=out) is not None:
+            return out
     out.copy_(subtract(A, B, alpha=alpha))
     return out
 
@@ -2788,6 +2818,131 @@ def _cmp_bc_try(A, B, mode, out=None):
         (int(shape[2]) if levels >= 3 else 1),
         cols, rows, nr,
         LEVELS=levels, AC=(as_[3] == 0), BC=(bs[3] == 0), MODE=mode,
+        FASTEDGE=fastedge, BLOCK=blk,
+    )
+    return o
+
+
+# --- wave221: broadcast add/sub ----------------------------------------------
+# Same-shape add/sub run on the flat kernels, but any broadcast pair fell to
+# pointwise_dynamic: (4096,4096)+(1,4096) took 57 ms against 5.1 for the
+# same-shape flat add, and a 4-D residual add (2,32,1024,64)+(1,32,1,64) took
+# 30 ms at 4.2M.  wave158/159 already fold a broadcast tail into one column
+# block for comparisons and max/min; the same fold carries add/sub, with the
+# arithmetic kept in the element dtype (one rounding, bitwise equal to aten).
+_AS_ND_BLOCK = 16384
+_AS_ND_TOTAL = 65536
+_AS_ND_MIN_COLS = 16
+_AS_ND_GATE = 1 << 18
+
+
+@triton.jit
+def _as_nd_kernel(a_ptr, b_ptr, o_ptr,
+                  as0, as1, as2, bs0, bs1, bs2,
+                  n1, n2, ncol, nrows, R,
+                  LEVELS: tl.constexpr, AC: tl.constexpr, BC: tl.constexpr,
+                  MODE: tl.constexpr, FASTEDGE: tl.constexpr,
+                  BLOCK: tl.constexpr):
+    r0 = tl.program_id(0) * R
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mcol = col < ncol
+    for k in range(0, R):
+        r = r0 + k
+        ok = r < nrows
+        rr = tl.minimum(r, nrows - 1)
+        if LEVELS == 1:
+            i0 = rr
+            i1 = 0
+            i2 = 0
+        elif LEVELS == 2:
+            i0 = rr // n1
+            i1 = rr % n1
+            i2 = 0
+        else:
+            q = n1 * n2
+            i0 = rr // q
+            rem = rr % q
+            i1 = rem // n2
+            i2 = rem % n2
+        m = mcol & ok
+        abase = i0 * as0 + i1 * as1 + i2 * as2
+        bbase = i0 * bs0 + i1 * bs1 + i2 * bs2
+        if AC:
+            xa = tl.load(a_ptr + abase)
+        else:
+            xa = _ldw(a_ptr + abase + col, m, FASTEDGE)
+        if BC:
+            xb = tl.load(b_ptr + bbase)
+        else:
+            xb = _ldw(b_ptr + bbase + col, m, FASTEDGE)
+        if MODE == 0:
+            res = xa + xb
+        else:
+            res = xa - xb
+        _stw(o_ptr + rr * ncol + col, res, m, FASTEDGE)
+
+
+def _as_bc_try(A, B, mode, out=None):
+    """Broadcast add/sub (mode 0 add, 1 sub); None when shapes do not fold.
+
+    Only alpha == 1 reaches here; the fused alpha form stays on the generic
+    path (the bf16 alpha kernel is 1 ulp off aten, wave220).
+    """
+    if not isinstance(A, torch.Tensor) or not isinstance(B, torch.Tensor):
+        return None
+    if A.dtype != B.dtype or A.dtype not in _FLT3:
+        return None
+    try:
+        shape = tuple(torch.broadcast_shapes(tuple(A.shape), tuple(B.shape)))
+    except Exception:
+        return None
+    if len(shape) < 1 or len(shape) > 6:
+        return None
+    n = 1
+    for s in shape:
+        n *= s
+    if n < _AS_ND_GATE:
+        return None
+    if out is None:
+        o = torch.empty(shape, dtype=A.dtype)
+    else:
+        if (
+            not isinstance(out, torch.Tensor)
+            or not out.is_contiguous()
+            or out.dtype != A.dtype
+            or tuple(out.shape) != tuple(shape)
+        ):
+            return None
+        o = out
+    plan = _bc_fold(shape, (A, B))
+    if plan is None:
+        return None
+    cols, rows, levels, info = plan
+    if cols < _AS_ND_MIN_COLS:
+        return None
+    a_, b_ = info
+    blk = min(_AS_ND_BLOCK, 1 << max(0, (cols - 1).bit_length()))
+    want = max(1, min(_AS_ND_TOTAL // blk, 64, triton.cdiv(rows, 16)))
+    # Exact row coverage only: the wave159 clamp trick (out-of-range rows rewrite
+    # the last row) is not safe here because ``out`` may alias ``A`` -- probe
+    # w221/5, rows 3000 with 16 rows/program and an unmasked edge corrupted the
+    # last row on the in-place form (masked path and a separate out are clean).
+    # Shrinking nr to a divisor of rows keeps every program's rows in range.
+    nr = want
+    while nr > 1 and rows % nr:
+        nr -= 1
+    # A full column block needs no mask; a block count that divides cols exactly
+    # is also mask-free (res4d: cols 65536 = 4 x 16384; masked 16-bit loads run
+    # at 0.9 GB/s against 20 unmasked, probe w221/3).
+    fastedge = cols % blk == 0
+    grid = (triton.cdiv(rows, nr), triton.cdiv(cols, blk))
+    _as_nd_kernel[grid](
+        A, B, o,
+        a_[0], a_[1], a_[2], b_[0], b_[1], b_[2],
+        (int(shape[1]) if levels >= 2 else 1),
+        (int(shape[2]) if levels >= 3 else 1),
+        cols, rows, nr,
+        LEVELS=levels, AC=(a_[3] == 0), BC=(b_[3] == 0), MODE=mode,
         FASTEDGE=fastedge, BLOCK=blk,
     )
     return o
