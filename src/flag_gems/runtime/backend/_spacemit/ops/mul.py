@@ -51,6 +51,19 @@ A/B against the generic path: (2,32,1024,128)x(2,32,1,128) f16 77.6 -> 2.1 ms
 stay at ~4-6 ms per 4M elements: the backend does not vectorize 128-byte rows
 (a plain copy of them is 6.4 GB/s), which is a compiler property, not the
 loop's.
+
+wave219: the wave217 note above measures the wrong thing -- 6.4 GB/s is what
+65536 single-row programs get, not what 64 lanes get.  At this kernel's grid a
+64-lane copy runs 12.5 GB/s; what costs 3-6x is arithmetic at 64 lanes (a
+per-row scalar load/splat, or a 64-lane multiplier), while the same multiply at
+128 lanes runs at bandwidth.  Every in-kernel construction of a 128-lane
+periodic multiplier is worse than the 64-lane kernel: broadcast+reshape 20-26
+ms, 2-D tile 28-46, where chain over the row index 4.4-4.7, flat modulo gather
+27-44 (4M elements).  So the multiplier is materialised instead: SPAN=128/last
+copies of the head's row vector, once per op, slabs*SPAN*last elements (16 KB
+typical, one extra launch of ~70 us), and a dense 128-lane kernel runs the
+product.  (2,32,1024,64)x(2,32,1,64) f16 5.0 -> 1.05 ms (4.7x), bf16 2048-row
+cell 11.2 -> 1.97 (5.7x), last 32 (generic path today) 10.4 -> 0.69 (15x).
 """
 
 import os
@@ -310,6 +323,11 @@ _BCAST_SMALL_LAST = 1024
 # 8+ groups lose on every shape ((65536,1)x(1,128): 1.05 ms at 2 groups against
 # 1.78 at 64, (4,32,512,64)x(4,32,512,1): 3.77 against 35.0).
 _BCAST_ROW_GROUPS = 2
+# wave219: the periodic-multiplier kernel.  Only last 16/32/64: 128 is the
+# row kernel's own block (nothing to widen), 96 is not a power of two, and
+# below 16 the per-row loop would have too few chunks per slab.
+_BCAST_REP_LAST = (16, 32, 64)
+_BCAST_REP_BLOCK = 128
 
 
 def _bcast_strides(shape, stride, out_shape):
@@ -473,6 +491,53 @@ def mul_bcast_rows_kernel(
         tl.store(o_ptr + obase + i * last + cols, a * b, mask=m)
 
 
+@triton.jit
+def _mul_bcast_rep_build(b_ptr, r_ptr, LAST: tl.constexpr, SPAN: tl.constexpr):
+    """Write SPAN copies of one slab's row vector into the scratch buffer.
+
+    b is (slabs, LAST) dense, so slab ``pid`` owns ``b_ptr + pid*LAST``; the
+    buffer is laid out the same way, one SPAN*LAST block per slab.
+    """
+    pid = tl.program_id(0)
+    c = tl.arange(0, LAST)
+    v = tl.load(b_ptr + pid * LAST + c)
+    base = pid * (SPAN * LAST)
+    for i in tl.static_range(SPAN):
+        tl.store(r_ptr + base + i * LAST + c, v)
+
+
+@triton.jit
+def mul_bcast_rep_kernel(
+    a_ptr,
+    r_ptr,
+    o_ptr,
+    NROWS,
+    LAST: tl.constexpr,
+    SPAN: tl.constexpr,
+    RPP: tl.constexpr,
+):
+    """Dense SPAN*LAST-lane multiply against a materialised periodic buffer.
+
+    grid = (slabs, row groups).  Unlike mul_bcast_rows_kernel there is no
+    masking and no per-row scalar: ``a`` and ``out`` are one flat block of
+    SPAN rows (rows are adjacent because the row stride is LAST), and the
+    multiplier is a contiguous load from the scratch buffer, hoisted out of
+    the loop.  That is what lets the backend vectorise at 128 lanes -- the
+    whole point of the buffer.
+    """
+    oidx = tl.program_id(0)
+    grp = tl.program_id(1)
+    BLOCK: tl.constexpr = SPAN * LAST
+    c = tl.arange(0, BLOCK)
+    rep = tl.load(r_ptr + oidx * BLOCK + c)
+    r0 = grp * RPP
+    n = tl.minimum(NROWS - r0, RPP)
+    ab = oidx * NROWS * LAST
+    for i in range(0, n, SPAN):
+        base = ab + (r0 + i) * LAST
+        tl.store(o_ptr + base + c, tl.load(a_ptr + base + c) * rep)
+
+
 def _bcast_out_layout(a, b, out):
     """(out_shape, a_stride, b_stride) when ``out`` can take the row kernel.
 
@@ -562,6 +627,120 @@ def _mul_bcast_launch(a, b, out, out_shape, a_stride, b_stride) -> None:
     )
 
 
+def _bcast_rep_shape(a, b):
+    """(out_shape, SPAN) when the periodic-multiplier kernel applies, else None.
+
+    Narrow per-head masks: ``a`` dense, ``b`` broadcast only along the row
+    dim (its shape is the output shape with that dim 1, and it is dense in
+    its own right, so its storage is slabs*last contiguous elements), last in
+    {16, 32, 64}.  Rows are adjacent in the output because the row stride is
+    LAST, so SPAN rows form one flat 128-lane block.
+
+    wave219: at 64 lanes the backend's arithmetic costs 3-6x what the same
+    multiply costs at 128 lanes, and every in-kernel way to build a 128-lane
+    periodic multiplier costs more than that (see the module docstring).  A
+    scratch buffer of slabs*SPAN*last elements is 16 KB in the typical case;
+    the bound below keeps it at or under a quarter of the output.
+    """
+    if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+        return None
+    if a.dtype != b.dtype or a.dtype not in _BCAST_DTYPES or a.device != b.device:
+        return None
+    if a.shape == b.shape:
+        return None
+    # Cheap rejection first: the accepted case always has b's last dim equal
+    # to the output's, and that is the only dim this path serves.
+    if b.dim() < 2 or b.shape[-1] not in _BCAST_REP_LAST:
+        return None
+    if os.environ.get("FLAGGEMS_SPACEMIT_MUL_BCAST_REP", "1") == "0":
+        return None
+    out_shape = _bcast_shape(a, b)
+    if out_shape is None or len(out_shape) < 2:
+        return None
+    last = out_shape[-1]
+    if last not in _BCAST_REP_LAST:
+        return None
+    # 128 bytes per row is where the row kernel's 64 lanes already reach
+    # bandwidth (f32 at 64 columns: 2.15 -> 2.31 with the wider block); only
+    # narrower rows are worth the scratch buffer.  f64 stays on the old path
+    # (its elementwise multiply is not bit-comparable with the vendor anyway).
+    if a.dtype == torch.float64 or last * a.element_size() > 128:
+        return None
+    # a must be exactly the output, dense: the kernel addresses it as one flat
+    # block per SPAN rows, which is only valid when a is neither broadcast nor
+    # strided (a column vector like (4096,1) broadcasts to the last dim and
+    # would be read out of bounds).
+    if tuple(a.shape) != out_shape or not a.is_contiguous():
+        return None
+    if b.dim() != len(out_shape) or tuple(b.shape) != out_shape[:-2] + (1, last):
+        return None
+    if not b.is_contiguous():
+        return None
+    numel = 1
+    for size in out_shape:
+        numel *= size
+    if numel < _BCAST_MIN_NUMEL or numel >= 2**31:
+        return None
+    rows = out_shape[-2]
+    span = _BCAST_REP_BLOCK // last
+    if rows % span or rows < 4 * span:
+        return None
+    slabs = numel // (rows * last)
+    if slabs * span * last * 4 > numel:
+        return None
+    return out_shape, span
+
+
+def _bcast_rep_out_ok(out, out_shape, a, b) -> bool:
+    """``out`` can receive the periodic-multiplier kernel's dense store.
+
+    Same rules as ``_bcast_out_layout``: exact broadcast shape, dense, a dtype
+    the store can cast into, and an aliasing operand only when it has the very
+    same dense layout (element i is read before it is written).
+    """
+    if not isinstance(out, torch.Tensor):
+        return False
+    if tuple(out.shape) != out_shape or not out.is_contiguous():
+        return False
+    if out.device != a.device:
+        return False
+    if out.dtype != a.dtype and not torch.can_cast(a.dtype, out.dtype):
+        return False
+    out_storage = out.untyped_storage().data_ptr()
+    for t in (a, b):
+        if t.untyped_storage().data_ptr() == out_storage:
+            if (
+                tuple(t.shape) != out_shape
+                or not t.is_contiguous()
+                or t.dtype != out.dtype
+            ):
+                return False
+    return True
+
+
+def _mul_bcast_rep_launch(a, b, out, out_shape, span) -> None:
+    last = out_shape[-1]
+    rows = out_shape[-2]
+    slabs = out.numel() // (rows * last)
+    # The multiplier stays in the computation dtype: an out= of another dtype
+    # must be computed in result_type (a.dtype) and cast on the store only.
+    rep = torch.empty(slabs * span * last, dtype=a.dtype, device=a.device)
+    _mul_bcast_rep_build[(slabs,)](b, rep, LAST=last, SPAN=span, num_warps=1)
+    rpp = -(-rows // _BCAST_ROW_GROUPS)
+    rpp = -(-rpp // span) * span
+    grid = (slabs, -(-rows // rpp))
+    mul_bcast_rep_kernel[grid](
+        a,
+        rep,
+        out,
+        rows,
+        LAST=last,
+        SPAN=span,
+        RPP=rpp,
+        num_warps=1,
+    )
+
+
 def _mul_out_common(A, B, out):
     """aten.mul.out on the common path, including aten's dtype cast.
 
@@ -584,6 +763,10 @@ def _mul_out_common(A, B, out):
 def mul(A, B, *, out=None):
     if out is not None:
         if _fast_enabled():
+            rep = _bcast_rep_shape(A, B)
+            if rep is not None and _bcast_rep_out_ok(out, rep[0], A, B):
+                _mul_bcast_rep_launch(A, B, out, *rep)
+                return out
             lay = _bcast_out_layout(A, B, out)
             if lay is not None:
                 _mul_bcast_launch(A, B, out, *lay)
@@ -611,6 +794,11 @@ def mul(A, B, *, out=None):
             o = torch.empty_like(A)
             _mul_scalar_launch(A, _sct_value(B, A.dtype), o)
             return o
+        rep = _bcast_rep_shape(A, B)
+        if rep is not None:
+            o = torch.empty(rep[0], device=A.device, dtype=A.dtype)
+            _mul_bcast_rep_launch(A, B, o, *rep)
+            return o
         lay = _bcast_layout(A, B)
         if lay is not None:
             o = torch.empty(lay[0], device=A.device, dtype=A.dtype)
@@ -630,6 +818,11 @@ def mul_(A, B):
         # wave218: true broadcast in place, e.g. x *= mask[..., None, :].
         # The destination is A itself; _bcast_out_layout only accepts it when
         # A is dense and exactly the broadcast shape (aten raises otherwise).
+        # wave219: the periodic-multiplier path takes the narrow-row masks.
+        rep = _bcast_rep_shape(A, B)
+        if rep is not None and _bcast_rep_out_ok(A, rep[0], A, B):
+            _mul_bcast_rep_launch(A, B, A, *rep)
+            return A
         lay = _bcast_out_layout(A, B, A)
         if lay is not None:
             _mul_bcast_launch(A, B, A, *lay)
@@ -652,6 +845,11 @@ def multiply(A, B):
             o = torch.empty_like(A)
             _mul_scalar_launch(A, _sct_value(B, A.dtype), o)
             return o
+        rep = _bcast_rep_shape(A, B)
+        if rep is not None:
+            o = torch.empty(rep[0], device=A.device, dtype=A.dtype)
+            _mul_bcast_rep_launch(A, B, o, *rep)
+            return o
         lay = _bcast_layout(A, B)
         if lay is not None:
             o = torch.empty(lay[0], device=A.device, dtype=A.dtype)
@@ -667,6 +865,10 @@ def multiply_(A, B):
             return A
         if _scalar_ok(A, B):
             _mul_scalar_launch(A, _sct_value(B, A.dtype), A)
+            return A
+        rep = _bcast_rep_shape(A, B)
+        if rep is not None and _bcast_rep_out_ok(A, rep[0], A, B):
+            _mul_bcast_rep_launch(A, B, A, *rep)
             return A
         lay = _bcast_out_layout(A, B, A)
         if lay is not None:
