@@ -34,6 +34,9 @@ The tests pin:
   against elemwise_nested, not aten (aten rounds f16/bf16 alpha to the element
   dtype and contracts its f32 scalar tail, probe w223/11-16).  f32 needs 16-lane
   aligned columns and a 1024-multiple length to stay on the fast route;
+* a run that does not tile the block (wave225): the periodic kernel keeps the
+  wide block and masks its last 1..SPAN-1 rows, pinned with specials in exactly
+  those rows;
 * the gate itself.
 """
 
@@ -241,6 +244,9 @@ REP_PAIRS = [
     ((2, 32, 1024, 16), (1, 32, 1, 16)),   # last 16
     ((4096, 64), (1, 64)),                 # rank-2 row vector
     ((2, 32, 1022, 64), (1, 32, 1, 64)),   # run not a multiple of SPAN
+    ((2, 32, 1023, 64), (1, 32, 1, 64)),   # odd run: masked tail (wave225)
+    ((2, 32, 1021, 64), (1, 32, 1, 64)),   # odd run, three-row tail
+    ((8, 1023, 64), (8, 1, 64)),           # odd run, one broadcast dim
     ((3, 5, 1024, 32), (1, 5, 1, 32)),     # odd slab count
 ]
 
@@ -327,6 +333,35 @@ def test_rep_specials(dtype):
         got_sub = torch.sub(a, b)
     _assert_same(ref_add, got_add)
     _assert_same(ref_sub, got_sub)
+
+
+def test_rep_odd_run_masks_tail():
+    """wave225: the last block of a group is masked, not dropped.
+
+    1023 rows at 64 columns used to halve the block down to SPAN=1 just to
+    tile the run (64 lanes, 8.4 ms against 1.5).  The kernel keeps the wide
+    block and masks its last 1..SPAN-1 rows; specials sit in exactly those
+    rows, so a leaked read of the next slab -- or a dropped store -- shows up
+    as a bit difference against the generic path.
+    """
+    import torch
+
+    from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as en
+
+    flag_gems = _spacemit()
+    for dt in (torch.float32, torch.float16, torch.bfloat16):
+        a = _np_tensor((2, 32, 1023, 64), dt, 73)
+        b = _np_tensor((1, 32, 1, 64), dt, 74)
+        a.view(-1)[-3 * 64:] = float("nan")
+        b.view(-1)[-1] = float("inf")
+        for al in (1.0, 1.7):
+            ref = en.add(a, b, alpha=al)
+            ref_sub = en.sub(a, b, alpha=al)
+            with flag_gems.use_gems():
+                got = torch.add(a, b, alpha=al)
+                got_sub = torch.sub(a, b, alpha=al)
+            _assert_same(ref, got)
+            _assert_same(ref_sub, got_sub)
 
 
 def test_rep_noncontig_small_falls_back():
@@ -424,6 +459,7 @@ ALPHA_PAIRS = [
     ((2048, 2048), (2048, 1)),             # fold path, column vector
     ((1024, 3008), (1, 3008)),             # fold path, masked width
     ((2, 32, 1024, 64), (1, 32, 1, 64)),   # periodic path
+    ((2, 32, 1023, 64), (1, 32, 1, 64)),   # periodic path, masked tail (wave225)
     ((2, 32, 1024, 16), (1, 32, 1, 16)),   # periodic path, narrower
     ((4096, 64), (1, 64)),                 # rank-2 row vector
 ]

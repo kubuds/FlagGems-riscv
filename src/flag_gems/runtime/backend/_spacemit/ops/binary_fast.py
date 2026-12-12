@@ -3089,7 +3089,8 @@ def _as_rep_kernel(a_ptr, r_ptr, o_ptr, RUN, alpha,
     grid = (outer combinations, row groups per run).  A program owns RUN
     adjacent rows of one outer combination; the periodic operand for those
     rows is one contiguous SPAN*C block of the buffer, loaded once, so the
-    inner loop is a flat contiguous load / arithmetic / store.  ``alpha``
+    inner loop is a flat contiguous load / arithmetic / store; a group whose
+    row count is not a multiple of SPAN closes with one masked block.  ``alpha``
     scales the second torch argument (B) wherever it enters the expression, in
     f32 with a single rounding -- the generic path's arithmetic.
     """
@@ -3113,7 +3114,8 @@ def _as_rep_kernel(a_ptr, r_ptr, o_ptr, RUN, alpha,
     r0 = grp * RPP
     n = tl.minimum(RUN - r0, RPP)
     base = obase + r0 * C
-    for i in range(0, n, SPAN):
+    full = (n // SPAN) * SPAN
+    for i in range(0, full, SPAN):
         va = tl.load(a_ptr + base + i * C + c)
         if SMALL_FIRST:
             if MODE == 1:
@@ -3138,6 +3140,40 @@ def _as_rep_kernel(a_ptr, r_ptr, o_ptr, RUN, alpha,
                 else:
                     res = va + rep * alpha
         tl.store(o_ptr + base + i * C + c, res)
+    if full < n:
+        # wave225: the run no longer has to tile the block.  The last block of
+        # a group carries n - full rows, 1 .. SPAN-1 of them real; the rows
+        # past them belong to the next slab (a different row vector) or past
+        # the tensor, so load and store are masked by row index.  The mask is
+        # ``c < rows_left * C`` -- the offset-vs-scalar shape the backend's
+        # mask analysis understands, so the block is not scalarised.  ``rep``
+        # is still the same slab-wide vector, so the arithmetic is unchanged.
+        m = c < (n - full) * C
+        off = base + full * C + c
+        va = tl.load(a_ptr + off, mask=m, other=0.0)
+        if SMALL_FIRST:
+            if MODE == 1:
+                if A1:
+                    res = rep - va
+                else:
+                    res = rep - va * alpha
+            else:
+                if A1:
+                    res = va + rep
+                else:
+                    res = va * alpha + rep
+        else:
+            if MODE == 1:
+                if A1:
+                    res = va - rep
+                else:
+                    res = va - rep * alpha
+            else:
+                if A1:
+                    res = va + rep
+                else:
+                    res = va + rep * alpha
+        tl.store(o_ptr + off, res, mask=m)
 
 
 def _as_bc_rep_try(A, B, mode, out=None, alpha=1.0):
@@ -3217,14 +3253,14 @@ def _as_bc_rep_try(A, B, mode, out=None, alpha=1.0):
     for e in range(p, r - 1):
         run *= shape[e]
     span = max(1, _AS_REP_BLOCK // C)
-    # Narrow down the block until it tiles the run exactly: a run that SPAN
-    # does not divide would read past its last row into the next slab (the
-    # rows after a slab boundary belong to a different row vector).  1022 rows
-    # at 64 columns: 256-lane blocks don't divide, 128-lane ones do, and that
-    # is 28.5 -> 1.6 ms against the fold path (probe w222/4).
-    while span > 1 and (run % span or run < 4 * span):
+    # The hot loop masks its last partial block (wave225), so the block no
+    # longer has to divide the run: 1023 rows at 64 columns used to halve all
+    # the way down to SPAN=1 -- a 64-lane block at 8.4 ms against 1.5 for the
+    # 256-lane one.  Keep the widest block and narrow only when the run is too
+    # short to fill it a few times.
+    while span > 1 and run < 4 * span:
         span //= 2
-    if run % span or run < 4 * span:
+    if run < 4 * span:
         return None
     slabs = 1
     vsizes = []
