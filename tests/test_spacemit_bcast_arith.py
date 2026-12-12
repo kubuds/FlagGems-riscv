@@ -26,8 +26,14 @@ The tests pin:
   f32/f16/bf16, including a masked (non power-of-two) column width;
 * in-place add_/sub_ where the row count is not a multiple of rows-per-program
   (the wave221 clamp/alias bug: an unmasked edge rewrote the last row);
-* the out= entry, a mismatched out dtype, alpha != 1 and non-contiguous
-  operands (all fall back or copy, never a silent wrong answer);
+* the out= entry, a mismatched out dtype and non-contiguous (all fall back or
+  copy, never a silent wrong answer);
+* alpha != 1 (wave223): the fold and periodic paths carry ``x +/- y * alpha``
+  for f32/f16/bf16 with the same arithmetic the generic path uses (f32 alpha,
+  one rounding), so the fast route changes no numbers -- verified bit for bit
+  against elemwise_nested, not aten (aten rounds f16/bf16 alpha to the element
+  dtype and contracts its f32 scalar tail, probe w223/11-16).  f32 needs 16-lane
+  aligned columns and a 1024-multiple length to stay on the fast route;
 * the gate itself.
 """
 
@@ -175,19 +181,11 @@ def test_bcast_specials(dtype):
     _assert_same(ref_sub, got_sub)
 
 
-def test_bcast_alpha_and_noncontig_fall_back():
+def test_bcast_noncontig_falls_back():
     import torch
 
     flag_gems = _spacemit()
-    a = _np_tensor((2048, 2048), torch.float32, 39)
     b = _np_tensor((1, 2048), torch.float32, 40)
-    ref2 = torch.add(a, b, alpha=2.0)
-    ref_alias = torch.subtract(a, b, alpha=3.0)
-    with flag_gems.use_gems():
-        got2 = torch.add(a, b, alpha=2.0)
-        got_alias = torch.subtract(a, b, alpha=3.0)
-    _assert_same(ref2, got2)
-    _assert_same(ref_alias, got_alias)
     at = _np_tensor((2048, 2048), torch.float32, 41).t()
     ref_t = torch.add(at, b)
     with flag_gems.use_gems():
@@ -411,3 +409,201 @@ def test_rep_kill_switch():
         else:
             os.environ["FLAGGEMS_SPACEMIT_AS_BC_REP"] = old
     _assert_same(ref, got)
+
+
+# --- wave223: alpha != 1 on the broadcast paths ------------------------------
+#
+# The fast paths must reproduce the generic elemwise_nested answer bit for bit
+# (f32 alpha, one rounding).  aten is NOT the oracle here: its f16/bf16 kernel
+# rounds alpha to the element dtype first, so on f16/bf16 it differs from the
+# generic path by 1 ulp on ~30% of the elements (probe w223/16), and its f32
+# scalar tail contracts into an fma per thread chunk (probe w223/11).
+
+ALPHA_PAIRS = [
+    ((2048, 2048), (1, 2048)),             # fold path, row vector
+    ((2048, 2048), (2048, 1)),             # fold path, column vector
+    ((1024, 3008), (1, 3008)),             # fold path, masked width
+    ((2, 32, 1024, 64), (1, 32, 1, 64)),   # periodic path
+    ((2, 32, 1024, 16), (1, 32, 1, 16)),   # periodic path, narrower
+    ((4096, 64), (1, 64)),                 # rank-2 row vector
+]
+ALPHAS = [2.0, 3.0, 0.5, -1.5, 0.0, 1.7]
+
+
+@pytest.fixture()
+def _t8():
+    """The probes behind the gates ran at 8 threads."""
+    import torch
+
+    old = torch.get_num_threads()
+    torch.set_num_threads(8)
+    yield
+    torch.set_num_threads(old)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("ash,bsh", ALPHA_PAIRS)
+def test_alpha_bcast_bits(ash, bsh, dtype, _t8):
+    """x +/- y*alpha on the fold and periodic paths, bits against the generic
+    path they replace."""
+    import torch
+
+    from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as en
+
+    flag_gems = _spacemit()
+    dt = getattr(torch, dtype)
+    a = _np_tensor(ash, dt, 61)
+    b = _np_tensor(bsh, dt, 62)
+    for al in ALPHAS:
+        ref_add = en.add(a, b, alpha=al)
+        ref_sub = en.sub(a, b, alpha=al)
+        with flag_gems.use_gems():
+            got_add = torch.add(a, b, alpha=al)
+            got_sub = torch.sub(a, b, alpha=al)
+            got_subtract = torch.subtract(a, b, alpha=al)
+        _assert_same(ref_add, got_add)
+        _assert_same(ref_sub, got_sub)
+        _assert_same(ref_sub, got_subtract)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_alpha_operand_order(dtype, _t8):
+    """The small operand can be the first argument: torch scales the second
+    one, so sub is not symmetric and the scaled operand changes sides."""
+    import torch
+
+    from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as en
+
+    flag_gems = _spacemit()
+    dt = getattr(torch, dtype)
+    small = _np_tensor((1, 32, 1, 64), dt, 63)
+    big = _np_tensor((2, 32, 1024, 64), dt, 64)
+    for al in (2.0, -1.5):
+        ref_add = en.add(small, big, alpha=al)
+        ref_sub = en.sub(small, big, alpha=al)
+        with flag_gems.use_gems():
+            got_add = torch.add(small, big, alpha=al)
+            got_sub = torch.sub(small, big, alpha=al)
+        _assert_same(ref_add, got_add)
+        _assert_same(ref_sub, got_sub)
+    # fold path with the small operand first
+    row = _np_tensor((1, 2048), dt, 65)
+    plane = _np_tensor((2048, 2048), dt, 66)
+    ref = en.sub(row, plane, alpha=2.0)
+    with flag_gems.use_gems():
+        got = torch.sub(row, plane, alpha=2.0)
+    _assert_same(ref, got)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_alpha_inplace_and_out(dtype, _t8):
+    import torch
+
+    from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as en
+
+    flag_gems = _spacemit()
+    dt = getattr(torch, dtype)
+    a = _np_tensor((2, 32, 1024, 64), dt, 67)
+    b = _np_tensor((1, 32, 1, 64), dt, 68)
+    ref_add = en.add(a, b, alpha=2.0)
+    ref_sub = en.sub(a, b, alpha=3.0)
+    out = torch.zeros_like(a)
+    x = a.clone()
+    y = a.clone()
+    with flag_gems.use_gems():
+        x.add_(b, alpha=2.0)
+        y.sub_(b, alpha=3.0)
+        got = torch.add(a, b, alpha=2.0, out=out)
+    _assert_same(ref_add, x)
+    _assert_same(ref_sub, y)
+    assert got is out
+    _assert_same(ref_add, out)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_alpha_specials(dtype, _t8):
+    """alpha 0 turns inf into NaN; every special must round-trip bit-exactly."""
+    import torch
+
+    from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as en
+
+    flag_gems = _spacemit()
+    dt = getattr(torch, dtype)
+    vals = torch.tensor(
+        [float("nan"), float("inf"), -float("inf"), 0.0, -0.0, 1.0, -1.0, 2.0,
+         1.0009765625, 7.0, 0.5, -0.5, 3.0, 1e-8, -3.0, 65504.0],
+        dtype=torch.float32,
+    ).to(dt)
+    a = vals.repeat_interleave(16).reshape(16, 16).repeat(1024, 1)
+    b = vals.reshape(1, 16)
+    for al in (2.0, 0.0, -1.0, 0.5, 1.7):
+        ref_add = en.add(a, b, alpha=al)
+        ref_sub = en.sub(a, b, alpha=al)
+        with flag_gems.use_gems():
+            got_add = torch.add(a, b, alpha=al)
+            got_sub = torch.sub(a, b, alpha=al)
+        _assert_same(ref_add, got_add)
+        _assert_same(ref_sub, got_sub)
+
+
+def test_alpha_gate():
+    import torch
+
+    bf = _bin_mod()
+    a32 = torch.empty(2, 32, 1024, 64, dtype=torch.float32)
+    b32 = torch.empty(1, 32, 1, 64, dtype=torch.float32)
+    assert bf._as_bc_rep_try(a32, b32, 0, alpha=2.0) is not None
+    assert bf._as_bc_rep_try(a32, b32, 1, alpha=-1.5) is not None
+    for dt in (torch.float16, torch.bfloat16):
+        a = a32.to(dt)
+        b = b32.to(dt)
+        assert bf._as_bc_rep_try(a, b, 0, alpha=2.0) is not None
+        assert bf._as_bc_rep_try(a, b, 0, alpha=1.7) is not None
+    wide = torch.empty(4096, 4096, dtype=torch.float32)
+    row = torch.empty(1, 4096, dtype=torch.float32)
+    assert bf._as_bc_try(wide, row, 0, alpha=2.0) is not None
+    for dt in (torch.float16, torch.bfloat16):
+        assert bf._as_bc_try(wide.to(dt), row.to(dt), 0, alpha=1.7) is not None
+    # f32 alpha keeps the wave223 width rule: a fold whose column block is not
+    # 16-lane aligned (or whose length is not a 1024-multiple) stays generic
+    f32_odd = torch.empty(1024, 3000, dtype=torch.float32)
+    row_odd = torch.empty(1, 3000, dtype=torch.float32)
+    assert bf._as_bc_try(f32_odd, row_odd, 0) is not None
+    assert bf._as_bc_try(f32_odd, row_odd, 0, alpha=1.7) is None
+    assert bf._as_bc_try(f32_odd.to(torch.float16), row_odd.to(torch.float16),
+                         0, alpha=1.7) is not None
+
+
+def test_alpha_f32_odd_width_falls_back(_t8):
+    """The f32 width rule above must fall back without changing an answer."""
+    import torch
+
+    from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as en
+
+    flag_gems = _spacemit()
+    a = _np_tensor((1024, 3000), torch.float32, 71)
+    b = _np_tensor((1, 3000), torch.float32, 72)
+    ref = en.add(a, b, alpha=1.7)
+    ref_sub = en.sub(a, b, alpha=1.7)
+    with flag_gems.use_gems():
+        got = torch.add(a, b, alpha=1.7)
+        got_sub = torch.sub(a, b, alpha=1.7)
+    _assert_same(ref, got)
+    _assert_same(ref_sub, got_sub)
+
+
+def test_alpha_huge_alpha_matches_generic(_t8):
+    """f16 cannot hold 1e30 but the stack never raised for it: the generic path
+    computes with the f32 alpha and so must the fast path."""
+    import torch
+
+    from flag_gems.runtime.backend._spacemit.ops import elemwise_nested as en
+
+    flag_gems = _spacemit()
+    a = _np_tensor((2, 32, 1024, 64), torch.float16, 69)
+    b = _np_tensor((1, 32, 1, 64), torch.float16, 70)
+    for al in (1e30, -1e30):
+        ref = en.add(a, b, alpha=al)
+        with flag_gems.use_gems():
+            got = torch.add(a, b, alpha=al)
+        _assert_same(ref, got)

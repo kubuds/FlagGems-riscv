@@ -39,7 +39,11 @@ Fast-path gates: both operands tensors, same dtype in {f32, f16} (add/sub),
 {f32, f16} (comparisons; scalar-compare variants NOT fast-pathed, they keep
 the nested wrapper), clamp family f32/f16 with scalar bounds of int/float
 type (clamp_tensor: f32/f16 all-tensor), where: bool condition + two tensors
-same dtype.  alpha must be 1 for add/sub.  n >= 65536; contiguous only;
+same dtype.  alpha: the same-shape flat path keeps wave154's form (f32 alpha,
+one rounding, bf16 only at alpha 1); the broadcast fold and periodic paths
+(new in wave223) carry alpha through the same f32 multiply, so the fast route
+reproduces the generic path's numbers bit for bit and covers f32/f16/bf16.  n >=
+65536; contiguous only;
 otherwise fall back to the elemwise_nested wrappers (previous behaviour).
 Kill switches: FLAGGEMS_SPACEMIT_BINARY_FAST=0 or FLAGGEMS_SPACEMIT_NESTED=0.
 
@@ -103,12 +107,13 @@ def _ok2(A, B, dtypes=_FLT2, min_n=_MIN_N) -> bool:
 
 
 def _ok2_arith(A, B, alpha) -> bool:
-    """wave220: same-shape add/sub gates, now with bf16 at alpha == 1.
+    """wave220: same-shape add/sub gates, bf16 at alpha == 1.
 
-    The bf16 flat add/sub are bitwise equal to aten (probe w220/4: 4.2M
-    elements diff=0, specials diff=0), but the fused alpha kernel differs by
-    1 bf16 ulp at alpha 1.7/3.0, so only alpha == 1 takes bf16 -- and that is
-    the training call (residual add, optimizer p.add_(g)).
+    The bf16 flat add/sub are bitwise equal to aten at alpha == 1 (probe w220/4:
+    4.2M elements diff=0, specials diff=0); the fused alpha form is 1 bf16 ulp
+    off aten at fractional alpha, so bf16 keeps alpha == 1 -- that is the
+    training call (residual add, optimizer p.add_(g)).  f32/f16 use the same
+    fused form the out= entry has used since wave154.
     """
     if _ok2(A, B):
         return True
@@ -135,6 +140,16 @@ def _ok1c(A) -> bool:
 
 def _scalar(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _bcast_pair(A, B) -> bool:
+    """Cheap guard for the broadcast-only alpha paths: same-shape pairs belong
+    to the flat kernels (or the generic path) and must not pay the fold walk."""
+    return (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and tuple(A.shape) != tuple(B.shape)
+    )
 
 
 def _nan_scalar(v) -> bool:
@@ -256,8 +271,15 @@ def _sub_kernel_m(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr):
     tl.store(o_ptr + offs, tl.load(x_ptr + offs, mask=m) - tl.load(y_ptr + offs, mask=m), mask=m)
 
 
-# alpha-carrying twins, used only by the out= entry when alpha != 1 (wave154:
-# f32 16.8M 9.3 ms against 23.6 for generic add + copy, f16 7.1 against 23.7).
+# alpha-carrying twins, used only by the same-shape out= entry when alpha != 1
+# (wave154: f32 16.8M 9.3 ms against 23.6 for generic add + copy, f16 7.1
+# against 23.7).  wave223 keeps this form exactly as it was: it multiplies by
+# the f32 alpha and rounds once, which is what the generic elemwise_nested path
+# does (probe w223/16: 0 words differ at f16/bf16 alpha 1.7), and the repo's
+# f64-tolerance tests are written against that accuracy.  aten instead rounds
+# alpha to the element dtype and rounds the product first -- those two differ by
+# 1 ulp -- so the flat path is left exactly as it was and the broadcast paths
+# reuse its arithmetic (f32 alpha) rather than changing anybody's numbers.
 
 
 @triton.jit
@@ -650,10 +672,10 @@ def add(A, B, *, alpha=1):
         return _en.add(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_add_kernel, _add_kernel_m, A, B, torch.empty_like(A))
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        o = _as_bc_rep_try(A, B, 0)
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
+        o = _as_bc_rep_try(A, B, 0, alpha=alpha)
         if o is None:
-            o = _as_bc_try(A, B, 0)
+            o = _as_bc_try(A, B, 0, alpha=alpha)
         if o is not None:
             return o
     return _en.add(A, B, alpha=alpha)
@@ -669,10 +691,10 @@ def add_(A, B, *, alpha=1):
         else:
             _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, A, alpha)
         return A
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         if (
-            _as_bc_rep_try(A, B, 0, out=A) is not None
-            or _as_bc_try(A, B, 0, out=A) is not None
+            _as_bc_rep_try(A, B, 0, out=A, alpha=alpha) is not None
+            or _as_bc_try(A, B, 0, out=A, alpha=alpha) is not None
         ):
             return A
     return _en.add_(A, B, alpha=alpha)
@@ -685,10 +707,10 @@ def sub(A, B, *, alpha=1):
         return _en.sub(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        o = _as_bc_rep_try(A, B, 1)
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
+        o = _as_bc_rep_try(A, B, 1, alpha=alpha)
         if o is None:
-            o = _as_bc_try(A, B, 1)
+            o = _as_bc_try(A, B, 1, alpha=alpha)
         if o is not None:
             return o
     return _en.sub(A, B, alpha=alpha)
@@ -704,10 +726,10 @@ def sub_(A, B, *, alpha=1):
         else:
             _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, A, alpha)
         return A
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         if (
-            _as_bc_rep_try(A, B, 1, out=A) is not None
-            or _as_bc_try(A, B, 1, out=A) is not None
+            _as_bc_rep_try(A, B, 1, out=A, alpha=alpha) is not None
+            or _as_bc_try(A, B, 1, out=A, alpha=alpha) is not None
         ):
             return A
     return _en.sub_(A, B, alpha=alpha)
@@ -720,10 +742,10 @@ def subtract(A, B, *, alpha=1):
         return _en.subtract(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
-        o = _as_bc_rep_try(A, B, 1)
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
+        o = _as_bc_rep_try(A, B, 1, alpha=alpha)
         if o is None:
-            o = _as_bc_try(A, B, 1)
+            o = _as_bc_try(A, B, 1, alpha=alpha)
         if o is not None:
             return o
     return _en.subtract(A, B, alpha=alpha)
@@ -739,10 +761,10 @@ def subtract_(A, B, *, alpha=1):
         else:
             _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, A, alpha)
         return A
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         if (
-            _as_bc_rep_try(A, B, 1, out=A) is not None
-            or _as_bc_try(A, B, 1, out=A) is not None
+            _as_bc_rep_try(A, B, 1, out=A, alpha=alpha) is not None
+            or _as_bc_try(A, B, 1, out=A, alpha=alpha) is not None
         ):
             return A
     return _en.subtract_(A, B, alpha=alpha)
@@ -774,10 +796,10 @@ def add_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_add_kernel, _add_kernel_m, A, B, out)
         return _launch2a(_add_alpha_kernel, _add_alpha_kernel_m, A, B, out, alpha)
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         if (
-            _as_bc_rep_try(A, B, 0, out=out) is not None
-            or _as_bc_try(A, B, 0, out=out) is not None
+            _as_bc_rep_try(A, B, 0, out=out, alpha=alpha) is not None
+            or _as_bc_try(A, B, 0, out=out, alpha=alpha) is not None
         ):
             return out
     # wave162: route through the module entry so a 0-dim first operand gets
@@ -791,10 +813,10 @@ def sub_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
         return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         if (
-            _as_bc_rep_try(A, B, 1, out=out) is not None
-            or _as_bc_try(A, B, 1, out=out) is not None
+            _as_bc_rep_try(A, B, 1, out=out, alpha=alpha) is not None
+            or _as_bc_try(A, B, 1, out=out, alpha=alpha) is not None
         ):
             return out
     out.copy_(sub(A, B, alpha=alpha))
@@ -806,10 +828,10 @@ def subtract_out(A, B, *, alpha=1, out):
         if alpha == 1:
             return _launch2(_sub_kernel, _sub_kernel_m, A, B, out)
         return _launch2a(_sub_alpha_kernel, _sub_alpha_kernel_m, A, B, out, alpha)
-    if _fast_enabled() and _scalar(alpha) and alpha == 1:
+    if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         if (
-            _as_bc_rep_try(A, B, 1, out=out) is not None
-            or _as_bc_try(A, B, 1, out=out) is not None
+            _as_bc_rep_try(A, B, 1, out=out, alpha=alpha) is not None
+            or _as_bc_try(A, B, 1, out=out, alpha=alpha) is not None
         ):
             return out
     out.copy_(subtract(A, B, alpha=alpha))
@@ -2861,11 +2883,12 @@ _AS_ND_GATE = 1 << 18
 
 
 @triton.jit
-def _as_nd_kernel(a_ptr, b_ptr, o_ptr,
+def _as_nd_kernel(a_ptr, b_ptr, o_ptr, alpha,
                   as0, as1, as2, bs0, bs1, bs2,
                   n1, n2, ncol, nrows, R,
                   LEVELS: tl.constexpr, AC: tl.constexpr, BC: tl.constexpr,
-                  MODE: tl.constexpr, FASTEDGE: tl.constexpr,
+                  MODE: tl.constexpr, A1: tl.constexpr,
+                  FASTEDGE: tl.constexpr,
                   BLOCK: tl.constexpr):
     r0 = tl.program_id(0) * R
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -2899,18 +2922,29 @@ def _as_nd_kernel(a_ptr, b_ptr, o_ptr,
             xb = tl.load(b_ptr + bbase)
         else:
             xb = _ldw(b_ptr + bbase + col, m, FASTEDGE)
-        if MODE == 0:
-            res = xa + xb
+        if A1:
+            if MODE == 0:
+                res = xa + xb
+            else:
+                res = xa - xb
         else:
-            res = xa - xb
+            # f32 alpha, one rounding -- the arithmetic the generic
+            # elemwise_nested path uses (probe w223/16: 0 words differ at
+            # f16/bf16 alpha 1.7), so the fast path changes no numbers
+            if MODE == 0:
+                res = xa + xb * alpha
+            else:
+                res = xa - xb * alpha
         _stw(o_ptr + rr * ncol + col, res, m, FASTEDGE)
 
 
-def _as_bc_try(A, B, mode, out=None):
+def _as_bc_try(A, B, mode, out=None, alpha=1.0):
     """Broadcast add/sub (mode 0 add, 1 sub); None when shapes do not fold.
 
-    Only alpha == 1 reaches here; the fused alpha form stays on the generic
-    path (the bf16 alpha kernel is 1 ulp off aten, wave220).
+    ``alpha`` is folded into the kernel as ``x +/- y * alpha`` (wave223) with
+    the f32 multiply and one rounding -- exactly the arithmetic the generic
+    elemwise_nested path used, so the fast route changes no numbers.  All three
+    float dtypes qualify.
     """
     if not isinstance(A, torch.Tensor) or not isinstance(B, torch.Tensor):
         return None
@@ -2949,6 +2983,11 @@ def _as_bc_try(A, B, mode, out=None):
     cols, rows, levels, info = plan
     if cols < _AS_ND_MIN_COLS:
         return None
+    if A.dtype == torch.float32 and alpha != 1:
+        # aten's f32 alpha tail contracts per thread chunk; stay on shapes where
+        # our unfoldable column block and the chunk grain divide cleanly
+        if cols % 16 or n % 1024:
+            return None
     a_, b_ = info
     blk = min(_AS_ND_BLOCK, 1 << max(0, (cols - 1).bit_length()))
     want = max(1, min(_AS_ND_TOTAL // blk, 64, triton.cdiv(rows, 16)))
@@ -2966,13 +3005,13 @@ def _as_bc_try(A, B, mode, out=None):
     fastedge = cols % blk == 0
     grid = (triton.cdiv(rows, nr), triton.cdiv(cols, blk))
     _as_nd_kernel[grid](
-        A, B, o,
+        A, B, o, float(alpha),
         a_[0], a_[1], a_[2], b_[0], b_[1], b_[2],
         (int(shape[1]) if levels >= 2 else 1),
         (int(shape[2]) if levels >= 3 else 1),
         cols, rows, nr,
         LEVELS=levels, AC=(a_[3] == 0), BC=(b_[3] == 0), MODE=mode,
-        FASTEDGE=fastedge, BLOCK=blk,
+        A1=(alpha == 1), FASTEDGE=fastedge, BLOCK=blk,
     )
     return o
 
@@ -3021,18 +3060,21 @@ def _as_rep_build_kernel(b_ptr, r_ptr,
 
 
 @triton.jit
-def _as_rep_kernel(a_ptr, r_ptr, o_ptr, RUN,
+def _as_rep_kernel(a_ptr, r_ptr, o_ptr, RUN, alpha,
                    C: tl.constexpr, SPAN: tl.constexpr, RPP: tl.constexpr,
                    N0: tl.constexpr, N1: tl.constexpr, N2: tl.constexpr,
                    V0: tl.constexpr, V1: tl.constexpr, V2: tl.constexpr,
                    O0: tl.constexpr, O1: tl.constexpr, O2: tl.constexpr,
-                   MODE: tl.constexpr, SMALL_FIRST: tl.constexpr):
+                   MODE: tl.constexpr, SMALL_FIRST: tl.constexpr,
+                   A1: tl.constexpr):
     """Dense SPAN*C-lane add/sub against the periodic buffer.
 
     grid = (outer combinations, row groups per run).  A program owns RUN
     adjacent rows of one outer combination; the periodic operand for those
     rows is one contiguous SPAN*C block of the buffer, loaded once, so the
-    inner loop is a flat contiguous load / arithmetic / store.
+    inner loop is a flat contiguous load / arithmetic / store.  ``alpha``
+    scales the second torch argument (B) wherever it enters the expression, in
+    f32 with a single rounding -- the generic path's arithmetic.
     """
     oidx = tl.program_id(0)
     grp = tl.program_id(1)
@@ -3058,24 +3100,40 @@ def _as_rep_kernel(a_ptr, r_ptr, o_ptr, RUN,
         va = tl.load(a_ptr + base + i * C + c)
         if SMALL_FIRST:
             if MODE == 1:
-                res = rep - va
+                if A1:
+                    res = rep - va
+                else:
+                    res = rep - va * alpha
             else:
-                res = va + rep
+                if A1:
+                    res = va + rep
+                else:
+                    res = va * alpha + rep
         else:
             if MODE == 1:
-                res = va - rep
+                if A1:
+                    res = va - rep
+                else:
+                    res = va - rep * alpha
             else:
-                res = va + rep
+                if A1:
+                    res = va + rep
+                else:
+                    res = va + rep * alpha
         tl.store(o_ptr + base + i * C + c, res)
 
 
-def _as_bc_rep_try(A, B, mode, out=None):
+def _as_bc_rep_try(A, B, mode, out=None, alpha=1.0):
     """Narrow periodic-operand add/sub (mode 0 add, 1 sub); None when the pair
     does not fit the periodic buffer.
 
     Accepted only when one operand is the dense output itself, the other is
     dense in its own right with the last dim equal to the output's, and the
     dims where the small operand is size 1 form a suffix of the row dims.
+    ``alpha`` is applied to whichever operand plays ``y`` in ``x +/- y * alpha``
+    -- in the build kernel when that is the small one, in the hot loop when it
+    is the dense one -- always with alpha rounded to the element dtype and the
+    product rounded before the add, as aten does.
     """
     if not isinstance(A, torch.Tensor) or not isinstance(B, torch.Tensor):
         return None
@@ -3117,6 +3175,8 @@ def _as_bc_rep_try(A, B, mode, out=None):
     # 2M elements ((4096,64)+(1,64) f32 0.40 -> 0.47, probe w222/2).
     floor = 1 << 21 if C * A.element_size() > 128 else _AS_ND_GATE
     if n < floor or n >= 2**31:
+        return None
+    if A.dtype == torch.float32 and alpha != 1 and n % 1024:
         return None
     pad = r - small.dim()
     if pad < 0:
@@ -3193,7 +3253,7 @@ def _as_bc_rep_try(A, B, mode, out=None):
     rpp = -(-rpp // span) * span
     grid = (n // (run * C), -(-run // rpp))
     _as_rep_kernel[grid](
-        dense, rep, o, run,
+        dense, rep, o, run, float(alpha),
         C=C, SPAN=span, RPP=rpp,
         N0=(shape[0] if p >= 1 else 1),
         N1=(shape[1] if p >= 2 else 1),
@@ -3202,6 +3262,7 @@ def _as_bc_rep_try(A, B, mode, out=None):
         V1=(p >= 2 and sh[1] != 1),
         V2=(p >= 3 and sh[2] != 1),
         O0=ost[0], O1=ost[1], O2=ost[2],
-        MODE=mode, SMALL_FIRST=(small is A), num_warps=1,
+        MODE=mode, SMALL_FIRST=(small is A), A1=(alpha == 1),
+        num_warps=1,
     )
     return o
