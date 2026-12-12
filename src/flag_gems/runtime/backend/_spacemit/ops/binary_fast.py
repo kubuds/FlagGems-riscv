@@ -39,10 +39,12 @@ Fast-path gates: both operands tensors, same dtype in {f32, f16} (add/sub),
 {f32, f16} (comparisons; scalar-compare variants NOT fast-pathed, they keep
 the nested wrapper), clamp family f32/f16 with scalar bounds of int/float
 type (clamp_tensor: f32/f16 all-tensor), where: bool condition + two tensors
-same dtype.  alpha: the same-shape flat path keeps wave154's form (f32 alpha,
-one rounding, bf16 only at alpha 1); the broadcast fold and periodic paths
-(new in wave223) carry alpha through the same f32 multiply, so the fast route
-reproduces the generic path's numbers bit for bit and covers f32/f16/bf16.  n >=
+same dtype.  alpha: every fast path (same-shape flat, out=, broadcast fold and periodic)
+  keeps wave154's form -- f32 alpha, one rounding -- which reproduces the
+  generic path's numbers bit for bit in f32/f16/bf16 (probe w224/1: 0 words
+  differ over 6 shapes x 3 dtypes x 4 alphas, specials and odd n); aten rounds
+  f16/bf16 alpha to the element dtype first and sits 1 ulp away at fractional
+  alpha.  n >=
 65536; contiguous only;
 otherwise fall back to the elemwise_nested wrappers (previous behaviour).
 Kill switches: FLAGGEMS_SPACEMIT_BINARY_FAST=0 or FLAGGEMS_SPACEMIT_NESTED=0.
@@ -107,17 +109,20 @@ def _ok2(A, B, dtypes=_FLT2, min_n=_MIN_N) -> bool:
 
 
 def _ok2_arith(A, B, alpha) -> bool:
-    """wave220: same-shape add/sub gates, bf16 at alpha == 1.
+    """wave220/223/224: same-shape add/sub gates, all three float dtypes.
 
-    The bf16 flat add/sub are bitwise equal to aten at alpha == 1 (probe w220/4:
-    4.2M elements diff=0, specials diff=0); the fused alpha form is 1 bf16 ulp
-    off aten at fractional alpha, so bf16 keeps alpha == 1 -- that is the
-    training call (residual add, optimizer p.add_(g)).  f32/f16 use the same
-    fused form the out= entry has used since wave154.
+    The flat kernels reproduce the generic elemwise_nested path bit for bit at
+    every alpha (probe w224/1: 6 shapes x 3 dtypes x 4 alphas + specials + odd
+    n, 0 words differ), so opening bf16 changes no numbers -- it only stops
+    bf16 alpha != 1 in-place/out= from falling back to the generic kernel (and,
+    for out=, from paying an extra copy).
+
+    aten is not the oracle: its f16/bf16 kernel rounds alpha to the element
+    dtype first, so at fractional alpha it differs from the generic path by
+    1 ulp on ~30-37% of the elements (probe w224/1, alpha 1.7/-1.3), while at
+    alpha 2.0/0.5 all three agree exactly.
     """
-    if _ok2(A, B):
-        return True
-    return alpha == 1 and _ok2(A, B, dtypes=(torch.bfloat16,))
+    return _ok2(A, B, dtypes=_FLT3)
 
 
 def _ok1(A, dtypes=_FLT2) -> bool:
@@ -672,6 +677,10 @@ def add(A, B, *, alpha=1):
         return _en.add(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_add_kernel, _add_kernel_m, A, B, torch.empty_like(A))
+    if _fast_enabled() and _scalar(alpha) and alpha != 1 and _ok2_arith(A, B, alpha):
+        return _launch2a(
+            _add_alpha_kernel, _add_alpha_kernel_m, A, B, torch.empty_like(A), alpha
+        )
     if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         o = _as_bc_rep_try(A, B, 0, alpha=alpha)
         if o is None:
@@ -707,6 +716,10 @@ def sub(A, B, *, alpha=1):
         return _en.sub(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
+    if _fast_enabled() and _scalar(alpha) and alpha != 1 and _ok2_arith(A, B, alpha):
+        return _launch2a(
+            _sub_alpha_kernel, _sub_alpha_kernel_m, A, B, torch.empty_like(A), alpha
+        )
     if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         o = _as_bc_rep_try(A, B, 1, alpha=alpha)
         if o is None:
@@ -742,6 +755,10 @@ def subtract(A, B, *, alpha=1):
         return _en.subtract(A, B.to(A.dtype).item(), alpha=alpha)
     if _fast_enabled() and alpha == 1 and _ok2_arith(A, B, alpha):
         return _launch2(_sub_kernel, _sub_kernel_m, A, B, torch.empty_like(A))
+    if _fast_enabled() and _scalar(alpha) and alpha != 1 and _ok2_arith(A, B, alpha):
+        return _launch2a(
+            _sub_alpha_kernel, _sub_alpha_kernel_m, A, B, torch.empty_like(A), alpha
+        )
     if _fast_enabled() and _scalar(alpha) and _bcast_pair(A, B):
         o = _as_bc_rep_try(A, B, 1, alpha=alpha)
         if o is None:
