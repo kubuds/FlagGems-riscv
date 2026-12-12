@@ -81,11 +81,192 @@ def _fast_path_ok(dst, src):
     return True
 
 
+# wave226: non-contiguous destinations.  The pointwise copy_ keeps its int64
+# address vector for every non-dense destination: a 4.19M f32 copy takes 345 ms
+# into a transposed view and 23 ms into a stride-2 slice, against 1.8 ms for the
+# direct kernel.  Two kernels cover the shapes that show up in practice: dense
+# rows with a per-row scalar base, and a tiled transpose for a destination whose
+# unit-stride dim is the second-to-last (what ``permute(..., i, j)`` produces).
+# Both cast on store, so the mul out= path (temporary + copy_ into a differently
+# typed view) stops paying for the pointwise fallback.
+_STRIDE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_I32_MAX = 2**31 - 1
+
+
+@libentry()
+@triton.jit
+def copy_rows_kernel(sp, dp, NROW, W, SHAPE: tl.constexpr, DSTR: tl.constexpr,
+                     SSTR: tl.constexpr, NDIM: tl.constexpr,
+                     DW: tl.constexpr, SW: tl.constexpr,
+                     RPP: tl.constexpr, BLOCK: tl.constexpr):
+    """One program owns up to RPP rows of one column block.
+
+    The row id is decomposed with scalar div/mod (constexpr shapes fold to
+    shifts for the common power-of-two views); the row base is a scalar and the
+    column vector is single-strided on both sides, which is what PtrAnalysis
+    needs to vectorise.
+    """
+    grp = tl.program_id(0)
+    blk = tl.program_id(1)
+    cols = blk * BLOCK + tl.arange(0, BLOCK)
+    m = cols < W
+    r0 = grp * RPP
+    n = tl.minimum(NROW - r0, RPP)
+    for i in range(0, n):
+        r = r0 + i
+        rem = r
+        dbase = 0
+        sbase = 0
+        for d in tl.static_range(NDIM - 1, -1, -1):
+            idx = rem % SHAPE[d]
+            rem = rem // SHAPE[d]
+            dbase += idx * DSTR[d]
+            sbase += idx * SSTR[d]
+        v = tl.load(sp + sbase + cols * SW, mask=m)
+        tl.store(dp + dbase + cols * DW, v.to(dp.dtype.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit
+def copy_t2d_kernel(sp, dp, M, N, TM: tl.constexpr, TN: tl.constexpr):
+    """Transpose one dense (M, N) matrix into a (N, M) view of stride (1, N).
+
+    Slabs (leading dims, dense in both layouts) ride program_id(0).  The tile is
+    read as (TN, TM) so that on both sides the unit-stride axis is the last one;
+    TM=256, TN=32 measured best across 2D and slabbed 4D shapes.
+    """
+    pid = tl.program_id(0)
+    pm = tl.program_id(1)
+    pn = tl.program_id(2)
+    ms = pm * TM + tl.arange(0, TM)
+    ns = pn * TN + tl.arange(0, TN)
+    mm = ms < M
+    nm = ns < N
+    v = tl.load(sp + pid * M * N + ns[:, None] * M + ms[None, :],
+                mask=nm[:, None] & mm[None, :])
+    vt = tl.trans(v)
+    tl.store(dp + pid * M * N + ms[:, None] * N + ns[None, :],
+             vt.to(dp.dtype.element_ty), mask=mm[:, None] & nm[None, :])
+
+
+def _t2d_plan(dst, src):
+    shape = dst.shape
+    if len(shape) < 2:
+        return None
+    dstr = dst.stride()
+    n, m = shape[-2], shape[-1]
+    if dstr[-2] != 1 or dstr[-1] != n:
+        return None
+    slabs = 1
+    expect = m * n
+    for i in range(len(shape) - 3, -1, -1):
+        if dstr[i] != expect:
+            return None
+        expect *= shape[i]
+        slabs *= shape[i]
+    if slabs * m * n != dst.numel():
+        return None
+    return slabs, m, n
+
+
+def _rows_plan(dst, src):
+    dstr = dst.stride()
+    sstr = src.stride()
+    dims = [
+        (dst.shape[i], dstr[i], sstr[i]) for i in range(dst.dim())
+        if dst.shape[i] != 1
+    ]
+    if not dims:
+        return None
+    wi = len(dims) - 1
+    for i in range(len(dims) - 1, -1, -1):
+        if dims[i][1] == 1:
+            wi = i
+            break
+    w, dw, sw = dims[wi]
+    if w < 2 or dw > 8 or sw > 8:
+        return None
+    rows = dims[:wi] + dims[wi + 1:]
+    if len(rows) > 4:
+        return None
+    return rows, w, dw, sw
+
+
+def _strided_copy_ok(dst, src):
+    if not isinstance(src, torch.Tensor):
+        return False
+    if dst.layout != torch.strided or src.layout != torch.strided:
+        return False
+    if dst.device != src.device or dst.shape != src.shape:
+        return False
+    if dst.dtype not in _STRIDE_DTYPES or src.dtype not in _STRIDE_DTYPES:
+        return False
+    if not src.is_contiguous() or dst.is_contiguous():
+        return False
+    if dst.is_quantized or src.is_quantized:
+        return False
+    n = dst.numel()
+    if n < 1024 or n > _I32_MAX:
+        return False
+    if any(s <= 0 for s in dst.stride()):
+        return False
+    span = sum((s - 1) * st for s, st in zip(dst.shape, dst.stride()))
+    if span > _I32_MAX:
+        return False
+    if dst.is_conj() or dst.is_neg() or src.is_conj() or src.is_neg():
+        return False
+    try:
+        if torch._C._is_alias_of(dst, src):
+            return False
+        if dst._is_zerotensor() or src._is_zerotensor():
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _strided_copy(dst, src):
+    if not _strided_copy_ok(dst, src):
+        return False
+    plan = _t2d_plan(dst, src)
+    if plan is not None:
+        slabs, m, n = plan
+        tm = min(256, triton.next_power_of_2(m))
+        tn = min(32, triton.next_power_of_2(n))
+        grid = (slabs, triton.cdiv(m, tm), triton.cdiv(n, tn))
+        with torch_device_fn.device(dst.device):
+            copy_t2d_kernel[grid](src, dst, m, n, TM=tm, TN=tn)
+        return True
+    plan = _rows_plan(dst, src)
+    if plan is None:
+        return False
+    rows, w, dw, sw = plan
+    nrow = 1
+    rshape = []
+    dstrs = []
+    sstrs = []
+    for sz, ds, ss in rows:
+        nrow *= sz
+        rshape.append(sz)
+        dstrs.append(ds)
+        sstrs.append(ss)
+    block = min(triton.next_power_of_2(w), 4096)
+    rpp = max(1, min(16, (nrow + 127) // 128))
+    grid = (triton.cdiv(nrow, rpp), triton.cdiv(w, block))
+    with torch_device_fn.device(dst.device):
+        copy_rows_kernel[grid](src, dst, nrow, w, tuple(rshape), tuple(dstrs),
+                               tuple(sstrs), len(rshape), dw, sw,
+                               RPP=rpp, BLOCK=block)
+    return True
+
+
 def copy_(dst, src, non_blocking=False):
     if _fast_path_ok(dst, src):
         n = dst.numel()
         with torch_device_fn.device(dst.device):
             copy_direct_kernel[(triton.cdiv(n, _BLOCK),)](src, dst, n, BLOCK=_BLOCK)
+        return dst
+    if _strided_copy(dst, src):
         return dst
     from flag_gems.ops.copy import copy_ as _generic_copy_
 
