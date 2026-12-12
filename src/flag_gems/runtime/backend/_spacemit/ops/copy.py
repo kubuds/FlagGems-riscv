@@ -25,9 +25,11 @@ logger = logging.getLogger(__name__)
 
 # Direct-kernel fast path for copy_ (campaign 1011night). The generic pointwise
 # `_copy_kernel` runs at ~0.73 GB/s on K3 (2048x2048 fp32: 46 ms); the direct
-# kernel reaches ~19.6 GB/s (1.7 ms) for same-dtype contiguous copies. The
-# generic implementation is kept for every other case (dtype casts, broadcast,
-# non-contiguous, alias handling, fill values, ...).
+# kernel reaches ~19.6 GB/s (1.7 ms) for same-dtype contiguous copies, and since
+# wave227 the same kernel also carries dtype casts (a plain store converts), so
+# a contiguous cast copy is 1.5-4.2 ms instead of 43-50. The generic
+# implementation is kept for every other case (broadcast, non-contiguous, alias
+# handling, fill values, and the dtypes outside _CAST_DTYPES).
 _BLOCK = 8192
 
 _ALLOWED_DTYPES = (
@@ -38,9 +40,65 @@ _ALLOWED_DTYPES = (
     torch.int8,
     torch.int16,
     torch.int32,
+    torch.int64,
     torch.uint8,
     torch.bool,
 )
+
+# wave227: dtype casts on the direct kernel.  Measured on this backend, 4.19M
+# elements, every contiguous cast pair costs 43-50 ms through the pointwise
+# kernel (one int64 address vector per element; rank-2 destinations scalarise
+# outright) against 1.5-4.2 ms with the direct kernel.  A plain tl.store already
+# converts, so the kernel needs no cast of its own - except to bool, where the
+# backend truncates bits instead of comparing against zero.
+#
+# The cast set is the 8 dtypes the wave227 all-pairs matrix verified (65536
+# elements per pair, NaN/inf/-0/subnormals in the first lanes).  int16/uint16 and
+# the remaining torch dtypes keep the pointwise path for casts; same-dtype
+# copies still use _ALLOWED_DTYPES.  Some admitted pairs are not what aten does -
+# float64 -> 8-bit integers and floats -> uint8 saturate/wrap differently - but
+# the pointwise path produces the identical words there (measured: 0 differing
+# words in all 9 such pairs), so routing them changes no value, only the time.
+_CAST_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+    torch.int8,
+    torch.uint8,
+    torch.int32,
+    torch.int64,
+)
+
+
+# These pairs do not survive the switch: the two paths disagree on the result
+# itself (measured end to end through the entry, 4.19M elements).  float64 ->
+# int8/uint8 rounds to nearest where the pointwise path truncates, float16/
+# bfloat16/float32 -> uint8 clamps negatives where the pointwise path wraps, and
+# float64 -> float16/bfloat16 rounds once instead of twice.  Keeping the old path
+# for them means this change moves no value anywhere.
+_UNSAFE_CASTS = (
+    (torch.float64, torch.float16),
+    (torch.float64, torch.bfloat16),
+    (torch.float64, torch.int8),
+    (torch.float64, torch.uint8),
+    (torch.int64, torch.int8),
+    (torch.int64, torch.uint8),
+    (torch.float16, torch.uint8),
+    (torch.bfloat16, torch.uint8),
+    (torch.float32, torch.uint8),
+)
+
+
+def _cast_ok(dst_dtype, src_dtype):
+    if dst_dtype is src_dtype:
+        return True
+    if dst_dtype is torch.bool or src_dtype is torch.bool:
+        other = src_dtype if dst_dtype is torch.bool else dst_dtype
+        return other in _CAST_DTYPES
+    if dst_dtype not in _CAST_DTYPES or src_dtype not in _CAST_DTYPES:
+        return False
+    return (src_dtype, dst_dtype) not in _UNSAFE_CASTS
 
 
 @libentry()
@@ -50,6 +108,11 @@ def copy_direct_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     v = tl.load(x_ptr + offs, mask=m)
+    if y_ptr.dtype.element_ty == tl.int1:
+        # A direct store truncates the bits (0.5 -> 0, 2.0 -> 2); torch converts
+        # to bool as "!= 0" and the pointwise path got this wrong (3.6M of 4.19M
+        # words differed from aten, wave227).
+        v = v != 0
     tl.store(y_ptr + offs, v, mask=m)
 
 
@@ -60,7 +123,9 @@ def _fast_path_ok(dst, src):
         return False
     if dst.device != src.device:
         return False
-    if dst.dtype != src.dtype or dst.dtype not in _ALLOWED_DTYPES:
+    if dst.dtype not in _ALLOWED_DTYPES or src.dtype not in _ALLOWED_DTYPES:
+        return False
+    if not _cast_ok(dst.dtype, src.dtype):
         return False
     if dst.is_quantized or src.is_quantized:
         return False
