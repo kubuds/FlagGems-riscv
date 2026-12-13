@@ -422,7 +422,31 @@ def _t2d_fold(slabs, m, n):
     return per >= (1 << 20) or (slabs <= 2 and per >= (1 << 18))
 
 
-def _t2d_tile(m, n, esz):
+# wave232: a 2-byte element makes the default TN=32 store only 64 B per
+# destination row, half a 128 B line, so every row pays a partial-line write.
+# Holding the tile at 8192 elements with TM = m/2 (16 KB of halves) makes the
+# store a full line and keeps the working set in L1.  Measured, interleaved,
+# min of 9 (ms, shipped -> this rule), f16 and bf16 within 3% of each other:
+#   256x8192 7.1 -> 2.9, 256x4096 3.4 -> 1.9, 256x16384 18.4 -> 7.0,
+#   128x8192 3.5 -> 1.3, 128x4096 1.8 -> 0.75, 64x16384 3.5 -> 1.0,
+#   384x8192 4.9 -> 3.8, 200x3000 2.5 -> 1.0, 255x1025 1.0 -> 0.47.
+# The rule stops paying at m = 480 (1.07x), ties at 500-511 and collapses at
+# m = 512 (5.6 -> 13.9), so the gate stays at 384.  f32 is untouched: its TN=32
+# store is already a full line and the same rule loses 0.5x.
+_T2D_16B_ELEMS = 8192
+
+
+def _t2d_tile(m, n, esz, fold=True, desz=None):
+    # The rule is measured on the folded grid.  An unfolded slabbed launch
+    # (4x256x2048, 512 Ki a slab) keeps the old tile: 3.35 -> 3.75 ms with it.
+    # It also needs the same element width on both sides: a 16-bit load feeding
+    # a 32-bit store holds 48 KB of a 8192-element tile and spills (f32 -> f16
+    # 256x8192: 4.1 -> 20.7 ms), so casts keep the old tile.
+    desz = esz if desz is None else desz
+    if esz == 2 and desz == 2 and m <= 384 and fold:
+        tm = min(128, max(8, triton.next_power_of_2(m) // 2))
+        return tm, max(16, min(_T2D_16B_ELEMS // tm,
+                               triton.next_power_of_2(n)))
     # 512x64 is two f32 registers per lane and spills at 8 bytes an element.
     if m >= 1024 and n >= 512 and esz <= 4:
         return 512, 64
@@ -449,9 +473,9 @@ def _t2d_launch(sp, dp, slabs, m, n):
                     copy_t2d_rows_kernel[grid](sp[k], dp[k], m, n,
                                                BM=_T2D_ROWS_BM, BN=_T2D_ROWS_BN)
         return
-    tm, tn = _t2d_tile(m, n, esz)
-    mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
     fold = _t2d_fold(slabs, m, n)
+    tm, tn = _t2d_tile(m, n, esz, fold, dp.element_size())
+    mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
     grid = (nt * slabs, mt, 1) if fold else (slabs, mt, nt)
     with torch_device_fn.device(dp.device):
         copy_t2d_kernel[grid](sp, dp, m, n, nt, TM=tm, TN=tn, FOLD=fold)

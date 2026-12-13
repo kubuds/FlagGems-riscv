@@ -27,6 +27,11 @@ wave230: the transpose kernel now keeps the column block on grid axis 0 for
 single-slab (2-D) tensors, where the old launch order ran on one core and cost
 68 ms for 4.19M f32 instead of 19.4 ms.  Slabbed tensors keep the old order.
 
+wave232: for 2-byte elements with at most 384 destination rows the tile is
+held at 8192 elements with TM = m/2, which turns the per-row store from 64 B
+(half a line) into a full line; 256x8192 7.1 -> 2.9 ms, 128x8192 3.5 -> 1.3,
+64x16384 3.5 -> 1.0, 200x3000 2.5 -> 1.0, f16 and bf16 alike.
+
 wave231: two more launch decisions.  A tall f32 source (few columns, long rows)
 gets a row-streamed kernel - one destination row per loop step, a strided 1-D
 load and a contiguous 1-D store - which beats the 2-D tile 2.0-2.4x at
@@ -401,6 +406,26 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_tile(2048, 2048, 4) == (512, 64)
     assert sm_copy._t2d_tile(2048, 2048, 8) == (256, 32)
     assert sm_copy._t2d_tile(128, 4096, 4) == (128, 32)
+    # wave232: the 8192-element tile for 2-byte elements, m <= 384 only
+    assert sm_copy._t2d_tile(256, 8192, 2) == (128, 64)
+    assert sm_copy._t2d_tile(256, 4096, 2) == (128, 64)
+    assert sm_copy._t2d_tile(128, 8192, 2) == (64, 128)
+    assert sm_copy._t2d_tile(64, 16384, 2) == (32, 256)
+    assert sm_copy._t2d_tile(384, 8192, 2) == (128, 64)
+    assert sm_copy._t2d_tile(200, 3000, 2) == (128, 64)
+    assert sm_copy._t2d_tile(255, 1025, 2) == (128, 64)
+    assert sm_copy._t2d_tile(512, 8192, 2) == (256, 32)   # past the cliff
+    assert sm_copy._t2d_tile(2048, 2048, 2) == (512, 64)  # wide 16-bit kept
+    assert sm_copy._t2d_tile(256, 8192, 4) == (256, 32)   # f32 untouched
+    assert sm_copy._t2d_tile(256, 8192, 8) == (256, 32)
+    # unfolded slabbed launches keep the old 16-bit tile (4x256x2048 loses)
+    assert sm_copy._t2d_tile(256, 2048, 2, False) == (256, 32)
+    assert sm_copy._t2d_tile(256, 2048, 2, True) == (128, 64)
+    # a cast changes the store width, so 16-bit sources feeding wider stores
+    # keep the old tile (f32 -> f16 256x8192 would lose 4.1 -> 20.7 ms)
+    assert sm_copy._t2d_tile(256, 8192, 2, True, 4) == (256, 32)
+    assert sm_copy._t2d_tile(256, 8192, 4, True, 2) == (256, 32)
+    assert sm_copy._t2d_tile(256, 8192, 2, True, 2) == (128, 64)
 
 
 def test_t2d_rows_kernel_bits():
@@ -447,3 +472,54 @@ def test_t2d_fold_slabbed_destination():
         dst.zero_()
         dst.copy_(base)
     assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_t2d_16bit_tile_bits():
+    """wave232's 16-bit tile through both public entries, bit for bit.
+
+    m <= 384 is the gated regime (the tile is 8192 elements with TM = m/2);
+    512x8192 sits past the gate and must keep the old tile.  NaN, inf, -inf and
+    -0 ride along in every source.
+    """
+    expect = {
+        (256, 8192): (128, 64), (256, 4096): (128, 64),
+        (128, 8192): (64, 128), (64, 16384): (32, 256),
+        (200, 3000): (128, 64), (255, 1025): (128, 64),
+        (384, 4096): (128, 64), (256, 700): (128, 64),
+        (512, 8192): (256, 32),
+    }
+    for dt in (F16, BF16):
+        for (m, n), tile in expect.items():
+            base = _src((n, m), dt)       # dense (N, M)
+            assert sm_copy._t2d_tile(m, n, 2) == tile, (m, n)
+            # destination: a transposed view of the same shape
+            dst = torch.empty_strided((n, m), (1, n), dtype=dt)
+            with flag_gems.use_gems():
+                dst.zero_()
+                dst.copy_(base)
+            assert torch.equal(_bits(dst), _bits(base)), (dt, m, n, "dst")
+            # source: a transposed view into a dense destination
+            with flag_gems.use_gems():
+                out = base.t().contiguous()
+            assert torch.equal(_bits(out), _bits(base.t().contiguous())), (
+                dt, m, n, "src")
+
+
+def test_t2d_16bit_tile_slabbed():
+    """The 16-bit tile rule also applies per slab when a 3-D tensor is slabbed."""
+    for dt in (F16, BF16):
+        for s, m, n in ((2, 256, 4096), (3, 128, 8192), (2, 384, 4096),
+                        (4, 256, 2048)):
+            base = _src((s, n, m), dt)
+            dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=dt)
+            ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=dt)
+            ref.copy_(base)
+            assert sm_copy._t2d_plan(dst, base) == (s, m, n)
+            with flag_gems.use_gems():
+                dst.zero_()
+                dst.copy_(base)
+            assert torch.equal(_bits(dst), _bits(ref)), (dt, s, m, n)
+            with flag_gems.use_gems():
+                out = base.transpose(-1, -2).contiguous()
+            assert torch.equal(_bits(out),
+                               _bits(base.transpose(-1, -2).contiguous()))
