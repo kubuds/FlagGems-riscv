@@ -254,21 +254,35 @@ def copy_rows_kernel(sp, dp, NROW, W, SHAPE: tl.constexpr, DSTR: tl.constexpr,
 
 @libentry()
 @triton.jit
-def copy_t2d_kernel(sp, dp, M, N, TM: tl.constexpr, TN: tl.constexpr):
+def copy_t2d_kernel(sp, dp, M, N, NT, TM: tl.constexpr, TN: tl.constexpr,
+                    FOLD: tl.constexpr):
     """Transpose one dense (M, N) matrix into a (N, M) view of stride (1, N).
 
-    Slabs (leading dims, dense in both layouts) ride program_id(0).  The tile is
-    read as (TN, TM) so that on both sides the unit-stride axis is the last one;
-    TM=256, TN=32 measured best across 2D and slabbed 4D shapes.
+    The tile is read as (TN, TM) so that on both sides the unit-stride axis is
+    the last one; TM=256, TN=32 measured best across 2D and slabbed 4D shapes.
+
+    wave230: launch order decides whether this kernel runs on one core.  For a
+    single-slab (2-D) tensor the old grid (slabs, row-block, column-block) left
+    one program on program_id(0) and took 68 ms for 4.19M f32; folding the
+    column block onto axis 0 (FOLD) reaches 19.4 ms with the same tiles and
+    arithmetic.  Slabbed tensors already draw their parallelism from the
+    leading dim and measured 1.5-3x slower under the folded grid, so they keep
+    the old layout.
     """
-    pid = tl.program_id(0)
-    pm = tl.program_id(1)
-    pn = tl.program_id(2)
+    if FOLD:
+        pid = tl.program_id(0)
+        pn = pid % NT
+        ps = pid // NT
+        pm = tl.program_id(1)
+    else:
+        ps = tl.program_id(0)
+        pm = tl.program_id(1)
+        pn = tl.program_id(2)
     ms = pm * TM + tl.arange(0, TM)
     ns = pn * TN + tl.arange(0, TN)
     mm = ms < M
     nm = ns < N
-    v = tl.load(sp + pid * M * N + ns[:, None] * M + ms[None, :],
+    v = tl.load(sp + ps * M * N + ns[:, None] * M + ms[None, :],
                 mask=nm[:, None] & mm[None, :])
     if sp.dtype.element_ty == tl.float64:
         if dp.dtype.element_ty == tl.float16:
@@ -276,7 +290,7 @@ def copy_t2d_kernel(sp, dp, M, N, TM: tl.constexpr, TN: tl.constexpr):
         if dp.dtype.element_ty == tl.bfloat16:
             v = v.to(tl.float32)
     vt = tl.trans(v)
-    tl.store(dp + pid * M * N + ms[:, None] * N + ns[None, :],
+    tl.store(dp + ps * M * N + ms[:, None] * N + ns[None, :],
              vt.to(dp.dtype.element_ty), mask=mm[:, None] & nm[None, :])
 
 
@@ -397,9 +411,11 @@ def _strided_copy(dst, src):
             slabs, m, n = plan
             tm = min(256, triton.next_power_of_2(m))
             tn = min(32, triton.next_power_of_2(n))
-            grid = (slabs, triton.cdiv(m, tm), triton.cdiv(n, tn))
+            mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
+            fold = slabs == 1
+            grid = (nt, mt, 1) if fold else (slabs, mt, nt)
             with torch_device_fn.device(dst.device):
-                copy_t2d_kernel[grid](src, dst, m, n, TM=tm, TN=tn)
+                copy_t2d_kernel[grid](src, dst, m, n, nt, TM=tm, TN=tn, FOLD=fold)
             return True
     else:
         plan = _s2d_plan(dst, src)
@@ -408,9 +424,12 @@ def _strided_copy(dst, src):
             tm = min(256, triton.next_power_of_2(m))
             tn = min(32, triton.next_power_of_2(n))
             slabs = dst.numel() // (m * n)
-            grid = (slabs, triton.cdiv(m, tm), triton.cdiv(n, tn))
+            mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
+            fold = slabs == 1
+            grid = (nt, mt, 1) if fold else (slabs, mt, nt)
             with torch_device_fn.device(dst.device):
-                copy_t2d_kernel[grid](src.transpose(-1, -2), dst, m, n, TM=tm, TN=tn)
+                copy_t2d_kernel[grid](src.transpose(-1, -2), dst, m, n, nt,
+                                      TM=tm, TN=tn, FOLD=fold)
             return True
     plan = _rows_plan(dst, src)
     if plan is None:

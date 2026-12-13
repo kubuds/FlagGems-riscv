@@ -22,12 +22,17 @@ source whose unit-stride axis is the last one.  These tests pin the value
 contract against torch's own copy_ (bit for bit) and pin the gate so that the
 cases outside the two plans - both sides strided, flipped or expanded sources,
 the unsafe casts - keep falling through.
+
+wave230: the transpose kernel now keeps the column block on grid axis 0 for
+single-slab (2-D) tensors, where the old launch order ran on one core and cost
+68 ms for 4.19M f32 instead of 19.4 ms.  Slabbed tensors keep the old order.
 """
 
 import importlib
 
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -205,6 +210,45 @@ def test_src_alias_falls_through():
     with flag_gems.use_gems():
         a[::2].copy_(a[1::2])
     assert torch.equal(_bits(a), _bits(ref))
+
+
+def test_t2d_folded_and_legacy_grids_agree():
+    """wave230: a 2-D transpose runs under both launch orders and gives the
+    same words.  FOLD keeps the column block on grid axis 0 (3.5x faster at
+    4.19M) and is what the entry picks for slabs == 1; the legacy layout is
+    still what slabbed tensors use, so both paths must stay identical."""
+    m, n = 257, 389
+    tm = min(256, triton.next_power_of_2(m))
+    tn = min(32, triton.next_power_of_2(n))
+    mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
+    base = torch.randn(n, m, dtype=torch.float32)
+    ref = torch.empty_strided((n, m), (1, n))
+    ref.copy_(base)
+    got = torch.empty_strided((n, m), (1, n))
+    with flag_gems.use_gems():
+        sm_copy.copy_t2d_kernel[(nt, mt, 1)](base, got, m, n, nt,
+                                             TM=tm, TN=tn, FOLD=True)
+    assert torch.equal(_bits(got), _bits(ref))
+    got2 = torch.empty_strided((n, m), (1, n))
+    with flag_gems.use_gems():
+        sm_copy.copy_t2d_kernel[(1, mt, nt)](base, got2, m, n, nt,
+                                             TM=tm, TN=tn, FOLD=False)
+    assert torch.equal(_bits(got2), _bits(ref))
+
+
+def test_t2d_slab_4d_destination():
+    """A transposed destination with leading slabs: the slab rides grid axis 0
+    and the tile arithmetic must stay inside each slab (FOLD=False path)."""
+    m, n = 128, 96
+    base = _src((2, 3, m, n), F32)
+    dst = torch.empty_strided((2, 3, m, n), (3 * m * n, m * n, 1, m))
+    ref = torch.empty_strided((2, 3, m, n), (3 * m * n, m * n, 1, m))
+    ref.copy_(base)
+    assert sm_copy._t2d_plan(dst, base) == (6, n, m)
+    with flag_gems.use_gems():
+        dst.zero_()
+        dst.copy_(base)
+    assert torch.equal(_bits(dst), _bits(ref))
 
 
 def test_src_transposed_public_entries():
