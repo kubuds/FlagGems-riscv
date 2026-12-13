@@ -294,6 +294,38 @@ def copy_t2d_kernel(sp, dp, M, N, NT, TM: tl.constexpr, TN: tl.constexpr,
              vt.to(dp.dtype.element_ty), mask=mm[:, None] & nm[None, :])
 
 
+@libentry()
+@triton.jit
+def copy_t2d_rows_kernel(sp, dp, M, N, BM: tl.constexpr, BN: tl.constexpr):
+    """Transpose a dense (M, N) matrix into its (N, M) view, row by row.
+
+    sp is the dense source read row-major; dp is the transposed matrix written
+    row-major (dense, or a (N, M) view of stride (1, N)).  A destination row is
+    one source column, so the load is a strided 1-D vector (stride M) and the
+    store is one contiguous BN run.  Each program owns BM whole destination
+    rows, which is what makes the strided load pay: the BM loads of one
+    program touch adjacent words of the same cache lines.
+
+    wave231: on a tall source (M <= 1024, N >= 4M) this measured 1.6-2.2x the
+    2-D tile kernel (4096x512 f32 9.8 -> 5.6 ms, 2048x512 8.3 -> 4.2 ms,
+    3001x117 2.0 -> 1.6 ms); a wide source keeps the tile kernel.
+    """
+    pr = tl.program_id(0)
+    pc = tl.program_id(1)
+    ns = pc * BN + tl.arange(0, BN)
+    nm = ns < N
+    for i in range(0, BM):
+        m = pr * BM + i
+        ok = nm & (m < M)
+        v = tl.load(sp + ns * M + m, mask=ok)
+        if sp.dtype.element_ty == tl.float64:
+            if dp.dtype.element_ty == tl.float16:
+                v = v.to(tl.float32)
+            if dp.dtype.element_ty == tl.bfloat16:
+                v = v.to(tl.float32)
+        tl.store(dp + m * N + ns, v.to(dp.dtype.element_ty), mask=ok)
+
+
 def _t2d_plan(dst, src):
     shape = dst.shape
     if len(shape) < 2:
@@ -355,6 +387,77 @@ def _s2d_plan(dst, src):
     return m, n
 
 
+# wave231: launch shape for the transposed copy.  m is the number of
+# destination rows (source columns) and n the destination row length (source
+# rows) on both plans.  Measured on the board, f32, min of 5:
+#   row kernel vs tile kernel (tall source): 4096x512 9.82 -> 5.60,
+#     2048x512 8.28 -> 4.23, 3001x117 2.01 -> 1.61, 4096x128 2.33 -> 1.93;
+#   wide sources lose (1024x2048: 8.79 -> 22), so the gate stops at m <= 1024.
+#   tile (512, 64) vs (256, 32) when m, n >= 1024: 2048^2 19.4 -> 17.4,
+#     2048x1024 10.4 -> 9.4, 1024x2048 10.5 -> 8.8, 512x2048 7.2 -> 5.9;
+#   smaller shapes keep (256, 32) (128x4096 would lose 3.9 -> 7.1).
+_T2D_ROWS_BM = 32
+_T2D_ROWS_BN = 256
+
+
+def _t2d_rows_ok(m, n):
+    return m >= 64 and m <= 1024 and n >= 4 * m and m * n >= (1 << 18)
+
+
+def _t2d_fold(slabs, m, n):
+    """Fold the column block onto grid axis 0 when the slab axis is too thin.
+
+    wave230 folded only at slabs == 1 because small slabbed tensors lost 1.5-3x
+    under the folded grid.  The loss is a per-slab size effect: below ~256 KB a
+    slab's folded programs are too small to fill a core.  Measured (ms, old ->
+    folded): 2x2048^2 71.3 -> 38.2, 4x1024^2 20.3 -> 19.3, 2x1024x512
+    15.2 -> 6.6, 2x512x512 7.2 -> 4.2, 3x2048x512 19.6 -> 13.5, and on the
+    losing side 4x512x256 1.10 -> 3.09, 8x512x256 2.01 -> 6.21, 16x256x256
+    2.09 -> 6.21, 4x1024x512 11.5 -> 13.5.  So: fold from 1 MiB up, and for
+    two slabs also from 256 KiB (the slab axis alone cannot fill 8 cores).
+    """
+    if slabs == 1:
+        return True
+    per = m * n
+    return per >= (1 << 20) or (slabs <= 2 and per >= (1 << 18))
+
+
+def _t2d_tile(m, n, esz):
+    # 512x64 is two f32 registers per lane and spills at 8 bytes an element.
+    if m >= 1024 and n >= 512 and esz <= 4:
+        return 512, 64
+    return min(256, triton.next_power_of_2(m)), min(32, triton.next_power_of_2(n))
+
+
+def _t2d_launch(sp, dp, slabs, m, n):
+    """sp: dense (slabs?, N, M); dp: (slabs?, N, M), dense or stride (1, N)."""
+    esz = sp.element_size()
+    # The rows route was measured on 4-byte elements only: f16 floats at 2048x512
+    # lose 0.67x and at 4096x512 0.79x (a 32-lane strided load of 2-byte words
+    # uses half of each line), while f32 wins 2.0-2.4x on the same shapes.
+    if _t2d_rows_ok(m, n) and esz == 4 and slabs <= 4:
+        grid = (triton.cdiv(m, _T2D_ROWS_BM), triton.cdiv(n, _T2D_ROWS_BN))
+        with torch_device_fn.device(dp.device):
+            if slabs == 1:
+                copy_t2d_rows_kernel[grid](sp, dp, m, n,
+                                           BM=_T2D_ROWS_BM, BN=_T2D_ROWS_BN)
+            else:
+                # One launch per slab: a 3-D grid that reads program_id(2)
+                # measured up to 15x slower on some shapes, and the slab axis
+                # is exactly the one the row kernel does not need.
+                for k in range(slabs):
+                    copy_t2d_rows_kernel[grid](sp[k], dp[k], m, n,
+                                               BM=_T2D_ROWS_BM, BN=_T2D_ROWS_BN)
+        return
+    tm, tn = _t2d_tile(m, n, esz)
+    mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
+    fold = _t2d_fold(slabs, m, n)
+    grid = (nt * slabs, mt, 1) if fold else (slabs, mt, nt)
+    with torch_device_fn.device(dp.device):
+        copy_t2d_kernel[grid](sp, dp, m, n, nt, TM=tm, TN=tn, FOLD=fold)
+
+
+
 def _strided_copy_ok(dst, src):
     if not isinstance(src, torch.Tensor):
         return False
@@ -408,28 +511,14 @@ def _strided_copy(dst, src):
     if src.is_contiguous():
         plan = _t2d_plan(dst, src)
         if plan is not None:
-            slabs, m, n = plan
-            tm = min(256, triton.next_power_of_2(m))
-            tn = min(32, triton.next_power_of_2(n))
-            mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
-            fold = slabs == 1
-            grid = (nt, mt, 1) if fold else (slabs, mt, nt)
-            with torch_device_fn.device(dst.device):
-                copy_t2d_kernel[grid](src, dst, m, n, nt, TM=tm, TN=tn, FOLD=fold)
+            _t2d_launch(src, dst, *plan)
             return True
     else:
         plan = _s2d_plan(dst, src)
         if plan is not None:
             m, n = plan
-            tm = min(256, triton.next_power_of_2(m))
-            tn = min(32, triton.next_power_of_2(n))
             slabs = dst.numel() // (m * n)
-            mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
-            fold = slabs == 1
-            grid = (nt, mt, 1) if fold else (slabs, mt, nt)
-            with torch_device_fn.device(dst.device):
-                copy_t2d_kernel[grid](src.transpose(-1, -2), dst, m, n, nt,
-                                      TM=tm, TN=tn, FOLD=fold)
+            _t2d_launch(src.transpose(-1, -2), dst, slabs, m, n)
             return True
     plan = _rows_plan(dst, src)
     if plan is None:

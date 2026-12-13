@@ -26,6 +26,14 @@ the unsafe casts - keep falling through.
 wave230: the transpose kernel now keeps the column block on grid axis 0 for
 single-slab (2-D) tensors, where the old launch order ran on one core and cost
 68 ms for 4.19M f32 instead of 19.4 ms.  Slabbed tensors keep the old order.
+
+wave231: two more launch decisions.  A tall f32 source (few columns, long rows)
+gets a row-streamed kernel - one destination row per loop step, a strided 1-D
+load and a contiguous 1-D store - which beats the 2-D tile 2.0-2.4x at
+2048x512 and 3.3x at 8192x256.  Slabbed tensors now fold the column block when
+a slab is big enough (2x2048^2 72 -> 34 ms, 2x512^2 6.9 -> 4.0), and a
+512x64 tile is used when both sides are at least 1024 wide and the element is
+4 bytes or smaller (2048^2 19.2 -> 17.3, f16 1024^2 7.1 -> 4.3).
 """
 
 import importlib
@@ -370,3 +378,72 @@ def test_src_to_copy_dtype_matrix():
         with flag_gems.use_gems():
             out = xt.t().to(ddt)
         assert torch.equal(_bits(out), _bits(ref)), (sdt, ddt)
+
+
+def test_t2d_launch_gates():
+    """wave231 picks the row kernel only for a tall 4-byte source, folds a slab
+    block only when the slab is big enough, and widens the tile only when both
+    sides are large."""
+    ok = sm_copy._t2d_rows_ok
+    assert ok(512, 2048) and ok(512, 4096) and ok(128, 2048) and ok(117, 3001)
+    assert not ok(2048, 2048)      # square: the tile kernel wins
+    assert not ok(2048, 1024)      # wide source, short destination rows
+    assert not ok(4096, 128)
+    assert not ok(32, 8192)        # too few destination rows to fill the cores
+    assert not ok(256, 512)        # n < 4m
+    assert not ok(128, 512)        # below the 256 Ki element floor
+    fold = sm_copy._t2d_fold
+    assert fold(1, 2048, 2048)
+    assert fold(2, 2048, 2048) and fold(2, 512, 512) and fold(3, 512, 2048)
+    assert fold(6, 1024, 1024)
+    assert not fold(4, 512, 256) and not fold(8, 512, 256)
+    assert not fold(16, 256, 256) and not fold(4, 1024, 512)
+    assert sm_copy._t2d_tile(2048, 2048, 4) == (512, 64)
+    assert sm_copy._t2d_tile(2048, 2048, 8) == (256, 32)
+    assert sm_copy._t2d_tile(128, 4096, 4) == (128, 32)
+
+
+def test_t2d_rows_kernel_bits():
+    """The row kernel on a tall f32 source, specials included, against torch."""
+    m, n = 512, 4096
+    src = _src((n, m), F32)          # dense (N, M): the kernel reads a column
+    ref = torch.empty_strided((n, m), (1, n))
+    ref.copy_(src)
+    got = torch.empty_strided((n, m), (1, n))
+    with flag_gems.use_gems():
+        sm_copy.copy_t2d_rows_kernel[(triton.cdiv(m, 32), triton.cdiv(n, 256))](
+            src, got, m, n, BM=32, BN=256)
+    assert torch.equal(_bits(got), _bits(ref))
+
+
+def test_t2d_rows_public_entries():
+    """Tall f32 sources through both public entries, bit for bit."""
+    base = torch.randn(4096, 512)    # tall: 8x more rows than columns
+    dst = torch.empty_strided((4096, 512), (1, 4096))
+    with flag_gems.use_gems():
+        dst.zero_()
+        dst.copy_(base)
+    assert torch.equal(_bits(dst), _bits(base))
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert torch.equal(_bits(out), _bits(base.t().contiguous()))
+    # and a tall slabbed source rides one row-kernel launch per slab
+    b3 = torch.randn(2, 4096, 512)
+    with flag_gems.use_gems():
+        o3 = b3.transpose(-1, -2).contiguous()
+    assert torch.equal(_bits(o3), _bits(b3.transpose(-1, -2).contiguous()))
+
+
+def test_t2d_fold_slabbed_destination():
+    """A big-slab transposed destination takes the folded grid (slabs * column
+    blocks on axis 0) and still writes every slab."""
+    m, n, s = 512, 512, 2            # 256 Ki elements a slab: above the fold gate
+    base = _src((s, n, m), F32)
+    dst = torch.empty_strided((s, n, m), (n * m, 1, n))
+    ref = torch.empty_strided((s, n, m), (n * m, 1, n))
+    ref.copy_(base)
+    assert sm_copy._t2d_plan(dst, base) == (s, m, n)
+    with flag_gems.use_gems():
+        dst.zero_()
+        dst.copy_(base)
+    assert torch.equal(_bits(dst), _bits(ref))
