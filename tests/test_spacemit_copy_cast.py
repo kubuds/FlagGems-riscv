@@ -16,9 +16,15 @@
 Until wave227 the direct kernel only accepted dst.dtype == src.dtype; every cast
 copy fell to the pointwise kernel, 43-50 ms for 4.19M elements against 1.5-4 ms
 here.  These tests pin the value contract against torch's own copy_ bit for bit,
-pin the pairs the gate must refuse (f64 -> f16/bf16/8-bit and friends, where the
-two paths disagree on the result itself), and pin the bool destination, which the
-pointwise path converts by truncating bits instead of comparing against zero.
+pin the pairs the gate must refuse (f64 -> 8-bit integers and floats -> uint8,
+where the two paths disagree on the result itself), and pin the bool
+destination, which the pointwise path converts by truncating bits instead of
+comparing against zero.
+
+wave229: f64 -> f16/bf16 moved from the refused list to the admitted one.  aten
+converts a double to half in two steps (double -> float -> half); the kernels
+now cast a float64 source to float32 before the store, so the values match torch
+word for word, including the near-midpoint band where one rounding differs.
 """
 
 import importlib
@@ -98,6 +104,8 @@ ADMITTED = [
     ("f16_bf16", F16, BF16, (1024, 96)),
     ("bf16_f16", BF16, F16, (1024, 96)),
     ("f64_f32", F64, F32, (256, 192)),
+    ("f64_f16", F64, F16, (256, 192)),
+    ("f64_bf16", F64, BF16, (256, 192)),
     ("f32_f64", F32, F64, (256, 192)),
     ("f16_f64", F16, F64, (256, 192)),
     # int <-> float, int <-> int
@@ -145,7 +153,7 @@ def test_cast_gate_takes_fast_path(name, sdt, ddt, shape):
 
 REFUSED = [
     # the two paths disagree on the result, not just the speed: keep the old one
-    (F64, F16), (F64, BF16), (F64, I8), (F64, U8),
+    (F64, I8), (F64, U8),
     (I64, I8), (I64, U8),
     (F16, U8), (BF16, U8), (F32, U8),
 ]
@@ -252,3 +260,91 @@ def test_cast_scalar_fill_unbroken():
 def test_cast_shares_the_same_kernel_constant():
     """BLOCK covers the tile sweep that measured best (8192 for every pair)."""
     assert sm_copy._BLOCK == 8192
+
+
+# ---------------------------------------------------------------- wave229 ----
+# f64 -> f16/bf16: aten rounds twice (double -> float -> half).  A direct store
+# rounds once and disagrees on the values that sit within one float ulp of a
+# half midpoint, so the kernels cast through float32 first.
+
+
+def _f64_src(shape, seed=0):
+    """f64 values dense enough to hit the near-midpoint band.
+
+    Uniform over the whole f16 range: 4.19M of these gave 262 (f16) and 25
+    (bf16) words where a single rounding differs from torch before the kernels
+    cast through f32.
+    """
+    g = torch.Generator().manual_seed(seed)
+    n = 1
+    for s in shape:
+        n *= s
+    x = torch.empty(n, dtype=torch.float64).uniform_(-70000.0, 70000.0, generator=g)
+    x[:13] = torch.tensor(
+        [float("nan"), float("inf"), float("-inf"), -0.0, 0.0, 5e-324, 1e-320,
+         65504.0, 65519.999999999996, 65520.0, 65536.0, -65520.0, 1e300],
+        dtype=torch.float64)
+    return x.reshape(shape)
+
+
+def _single_round_to_half(x, dt):
+    """Round a double straight to f16/bf16 in one step, the way a bare store does."""
+    import struct
+
+    if dt is F16:
+        vals = [struct.unpack("e", struct.pack("e", float(v)))[0]
+                for v in x.reshape(-1).tolist()]
+        return torch.tensor(vals, dtype=F16).reshape(x.shape)
+    import numpy as np
+
+    a = x.numpy().astype(np.float64)
+    u = a.view(np.uint64).copy()
+    lsb = (u >> np.uint64(45)) & np.uint64(1)
+    u = u + np.uint64((1 << 44) - 1) + lsb
+    u &= ~np.uint64((1 << 45) - 1)
+    return torch.from_numpy(u.view(np.float64)).to(BF16)
+
+
+@pytest.mark.parametrize("ddt", [F16, BF16])
+def test_f64_to_half_rounds_twice_like_torch(ddt):
+    shape = (512, 1536)                    # 786k values
+    src = _f64_src(shape)
+    ref = _ref(shape, ddt, src)
+    with flag_gems.use_gems():
+        dst = torch.empty(shape, dtype=ddt)
+        dst.copy_(src)
+    assert torch.equal(_bits(dst), _bits(ref))
+    # the sample must be able to tell the two conversions apart, otherwise this
+    # test would pass on the one-rounding kernel too
+    use = torch.isfinite(src) & (src.abs() < 65000.0)
+    single = _single_round_to_half(src[use], ddt)
+    differ = int((_bits(single) != _bits(ref[use])).sum().item())
+    assert differ > 0, "sample has no near-midpoint values"
+
+
+@pytest.mark.parametrize("ddt", [F16, BF16])
+def test_f64_to_half_gate_admits_the_pair(ddt):
+    src = _src((64, 96), F64)
+    assert sm_copy._cast_ok(ddt, F64)
+    assert sm_copy._fast_path_ok(torch.empty((64, 96), dtype=ddt), src)
+    assert (F64, ddt) not in sm_copy._UNSAFE_CASTS
+
+
+@pytest.mark.parametrize("ddt", [F16, BF16])
+def test_f64_to_half_strided_routes_match_torch(ddt):
+    shape = (256, 256)
+    src = _f64_src(shape)
+    ref = _ref(shape, ddt, src)
+    with flag_gems.use_gems():
+        dst_t = torch.empty(shape, dtype=ddt).t()          # t2d destination
+        dst_t.copy_(src)
+        dst_s = torch.empty(shape, dtype=ddt)              # t2d source
+        dst_s.copy_(src.t())
+        dst_r = torch.empty(shape[0], shape[1] // 2, dtype=ddt)   # rows kernel
+        dst_r.copy_(src[:, ::2])
+        v_t = src.t().to(ddt)                              # to_copy, preserve format
+    assert torch.equal(_bits(dst_t), _bits(ref))
+    assert torch.equal(_bits(dst_s), _bits(ref.t()))
+    assert torch.equal(_bits(dst_r), _bits(ref[:, ::2]))
+    assert torch.equal(_bits(v_t), _bits(ref.t()))
+    assert v_t.stride() == src.t().stride()

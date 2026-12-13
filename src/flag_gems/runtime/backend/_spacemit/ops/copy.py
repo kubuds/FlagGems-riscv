@@ -77,12 +77,17 @@ _CAST_DTYPES = (
 # These pairs do not survive the switch: the two paths disagree on the result
 # itself (measured end to end through the entry, 4.19M elements).  float64 ->
 # int8/uint8 rounds to nearest where the pointwise path truncates, float16/
-# bfloat16/float32 -> uint8 clamps negatives where the pointwise path wraps, and
-# float64 -> float16/bfloat16 rounds once instead of twice.  Keeping the old path
-# for them means this change moves no value anywhere.
+# bfloat16/float32 -> uint8 clamps negatives where the pointwise path wraps.
+# Keeping the old path for them means this change moves no value anywhere.
+#
+# wave229: float64 -> float16/bfloat16 left this list.  aten converts a double
+# to half in two steps (double -> float -> half), while a Triton store rounds
+# once; on 4.19M words the one-step store differs from aten on 262 (f16) and 25
+# (bf16) of them, all in the midpoint band.  The kernels now cast a float64
+# source to float32 before the store, which reproduces aten exactly (0 words),
+# so the pair is a pure speedup: 20.3 -> 3.4 ms contiguous, 373 -> 38 ms out of
+# a transposed view.
 _UNSAFE_CASTS = (
-    (torch.float64, torch.float16),
-    (torch.float64, torch.bfloat16),
     (torch.float64, torch.int8),
     (torch.float64, torch.uint8),
     (torch.int64, torch.int8),
@@ -111,6 +116,14 @@ def copy_direct_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     m = offs < n
     v = tl.load(x_ptr + offs, mask=m)
+    if x_ptr.dtype.element_ty == tl.float64:
+        # aten's double -> half conversion goes through float, so a store that
+        # rounds once is not the same value (wave229).  Cast first, let the
+        # store round the float; f64 -> f32 is exact enough to be identical.
+        if y_ptr.dtype.element_ty == tl.float16:
+            v = v.to(tl.float32)
+        if y_ptr.dtype.element_ty == tl.bfloat16:
+            v = v.to(tl.float32)
     if y_ptr.dtype.element_ty == tl.int1:
         # A direct store truncates the bits (0.5 -> 0, 2.0 -> 2); torch converts
         # to bool as "!= 0" and the pointwise path got this wrong (3.6M of 4.19M
@@ -231,6 +244,11 @@ def copy_rows_kernel(sp, dp, NROW, W, SHAPE: tl.constexpr, DSTR: tl.constexpr,
             dbase += idx * DSTR[d]
             sbase += idx * SSTR[d]
         v = tl.load(sp + sbase + cols * SW, mask=m)
+        if sp.dtype.element_ty == tl.float64:
+            if dp.dtype.element_ty == tl.float16:
+                v = v.to(tl.float32)
+            if dp.dtype.element_ty == tl.bfloat16:
+                v = v.to(tl.float32)
         tl.store(dp + dbase + cols * DW, v.to(dp.dtype.element_ty), mask=m)
 
 
@@ -252,6 +270,11 @@ def copy_t2d_kernel(sp, dp, M, N, TM: tl.constexpr, TN: tl.constexpr):
     nm = ns < N
     v = tl.load(sp + pid * M * N + ns[:, None] * M + ms[None, :],
                 mask=nm[:, None] & mm[None, :])
+    if sp.dtype.element_ty == tl.float64:
+        if dp.dtype.element_ty == tl.float16:
+            v = v.to(tl.float32)
+        if dp.dtype.element_ty == tl.bfloat16:
+            v = v.to(tl.float32)
     vt = tl.trans(v)
     tl.store(dp + pid * M * N + ms[:, None] * N + ns[None, :],
              vt.to(dp.dtype.element_ty), mask=mm[:, None] & nm[None, :])
