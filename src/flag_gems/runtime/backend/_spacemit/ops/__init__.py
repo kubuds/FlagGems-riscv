@@ -23,6 +23,7 @@ from .addmv import addmv, addmv_, addmv_out
 from .linear_lowp import linear
 from .broadcast_to import broadcast_to
 from .copy import copy_
+from .to import to_copy
 
 # from .conv1d import conv1d
 # from .conv2d import conv2d
@@ -304,6 +305,7 @@ __all__ = [
     "conv1d",
     "conv2d",
     "copy_",
+    "to_copy",
     "flash_attention",
     "gelu",
     "gelu_",

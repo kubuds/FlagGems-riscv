@@ -27,9 +27,12 @@ logger = logging.getLogger(__name__)
 # `_copy_kernel` runs at ~0.73 GB/s on K3 (2048x2048 fp32: 46 ms); the direct
 # kernel reaches ~19.6 GB/s (1.7 ms) for same-dtype contiguous copies, and since
 # wave227 the same kernel also carries dtype casts (a plain store converts), so
-# a contiguous cast copy is 1.5-4.2 ms instead of 43-50. The generic
-# implementation is kept for every other case (broadcast, non-contiguous, alias
-# handling, fill values, and the dtypes outside _CAST_DTYPES).
+# a contiguous cast copy is 1.5-4.2 ms instead of 43-50. The direct kernel also
+# takes two dense tensors that share a stride pattern (a transposed destination
+# fed by a transposed source, or to()'s preserve-format output) by walking both
+# through flat storage-order views. The generic implementation is kept for every
+# other case (broadcast, two differently strided sides, alias handling, fill
+# values, and the dtypes outside _CAST_DTYPES).
 _BLOCK = 8192
 
 _ALLOWED_DTYPES = (
@@ -116,34 +119,68 @@ def copy_direct_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
     tl.store(y_ptr + offs, v, mask=m)
 
 
-def _fast_path_ok(dst, src):
-    if not isinstance(src, torch.Tensor):
-        return False
-    if dst.layout != torch.strided or src.layout != torch.strided:
-        return False
-    if dst.device != src.device:
-        return False
-    if dst.dtype not in _ALLOWED_DTYPES or src.dtype not in _ALLOWED_DTYPES:
-        return False
-    if not _cast_ok(dst.dtype, src.dtype):
-        return False
-    if dst.is_quantized or src.is_quantized:
-        return False
-    if not (dst.is_contiguous() and src.is_contiguous()):
-        return False
+def _flat_pair(dst, src):
+    """1-D views when both tensors walk their storage in the same order.
+
+    Contiguous pairs are already flat.  A pair of dense tensors with identical
+    strides - a transposed destination fed by a transposed source, or the
+    preserve-format output of ``x.t().to(...)`` - also walks storage in the same
+    order, so the direct kernel's linear indexing lands on the same element on
+    both sides.  4.19M through the pointwise path costs 337-395 ms there against
+    2-3 ms flat (wave228).
+    """
     if dst.shape != src.shape:
-        return False
+        return None
+    if dst.is_contiguous() and src.is_contiguous():
+        return dst, src
+    if dst.stride() != src.stride():
+        return None
+    if not (
+        torch.ops.aten.is_non_overlapping_and_dense(dst)
+        and torch.ops.aten.is_non_overlapping_and_dense(src)
+    ):
+        return None
+    n = dst.numel()
+    return (
+        dst.as_strided((n,), (1,), dst.storage_offset()),
+        src.as_strided((n,), (1,), src.storage_offset()),
+    )
+
+
+def _fast_pair(dst, src):
+    """Flat views for the direct kernel, or None when the pair cannot use it."""
+    if not isinstance(src, torch.Tensor):
+        return None
+    if dst.layout != torch.strided or src.layout != torch.strided:
+        return None
+    if dst.device != src.device:
+        return None
+    if dst.dtype not in _ALLOWED_DTYPES or src.dtype not in _ALLOWED_DTYPES:
+        return None
+    if not _cast_ok(dst.dtype, src.dtype):
+        return None
+    if dst.is_quantized or src.is_quantized:
+        return None
+    if dst.shape != src.shape:
+        return None
+    pair = _flat_pair(dst, src)
+    if pair is None:
+        return None
     n = dst.numel()
     if n == 0 or n > 2**31 - 1:
-        return False
+        return None
     try:
         if torch._C._is_alias_of(dst, src):
-            return False
+            return None
         if dst._is_zerotensor() or src._is_zerotensor():
-            return False
+            return None
     except Exception:
-        return False
-    return True
+        return None
+    return pair
+
+
+def _fast_path_ok(dst, src):
+    return _fast_pair(dst, src) is not None
 
 
 # wave226: non-contiguous destinations.  The pointwise copy_ keeps its int64
@@ -154,6 +191,12 @@ def _fast_path_ok(dst, src):
 # unit-stride dim is the second-to-last (what ``permute(..., i, j)`` produces).
 # Both cast on store, so the mul out= path (temporary + copy_ into a differently
 # typed view) stops paying for the pointwise fallback.
+#
+# wave228: the same two kernels take a non-contiguous source with a dense
+# destination.  The pointwise path is worse on that side than on the destination
+# side - a 4.19M f32 copy out of a transposed view costs 337 ms (0.1 GB/s) and
+# 395 ms through ``x.t().to(f32)`` - against 69 ms for the tiled transpose and
+# 1.1 ms for a row gather (``x[::2]``: 23 ms pointwise).
 _STRIDE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 _I32_MAX = 2**31 - 1
 
@@ -257,6 +300,24 @@ def _rows_plan(dst, src):
     return rows, w, dw, sw
 
 
+def _s2d_plan(dst, src):
+    """Dense destination, transposed source: the kernel's input side is dense.
+
+    copy_t2d_kernel reads a dense (n, m) matrix with the unit stride on its last
+    axis and writes a dense (m, n) destination; ``dst.copy_(src)`` with a dense
+    dst and a src whose ``transpose(-1, -2)`` is dense is the same pair with the
+    two roles swapped.  Leading dims are slabs on both sides.
+    """
+    if dst.dim() < 2 or not dst.is_contiguous():
+        return None
+    if not src.transpose(-1, -2).is_contiguous():
+        return None
+    m, n = dst.shape[-2], dst.shape[-1]  # kernel M = dp rows, N = dp columns
+    if src.stride()[-2] != 1 or src.stride()[-1] != m:
+        return None
+    return m, n
+
+
 def _strided_copy_ok(dst, src):
     if not isinstance(src, torch.Tensor):
         return False
@@ -266,7 +327,13 @@ def _strided_copy_ok(dst, src):
         return False
     if dst.dtype not in _STRIDE_DTYPES or src.dtype not in _STRIDE_DTYPES:
         return False
-    if not src.is_contiguous() or dst.is_contiguous():
+    if (src.dtype, dst.dtype) in _UNSAFE_CASTS:
+        return False
+    # wave228: the strided kernels now take a view on either side, so exactly one
+    # of the two must be dense.  Two strided sides stay on the pointwise path:
+    # nothing in the campaign has needed it, and the tiled kernels were only
+    # verified with a dense side.
+    if src.is_contiguous() == dst.is_contiguous():
         return False
     if dst.is_quantized or src.is_quantized:
         return False
@@ -278,6 +345,14 @@ def _strided_copy_ok(dst, src):
     span = sum((s - 1) * st for s, st in zip(dst.shape, dst.stride()))
     if span > _I32_MAX:
         return False
+    if not src.is_contiguous():
+        # Negative or zero source strides (flips, expand) are not covered by the
+        # plans below; the pointwise path keeps them.
+        if any(s <= 0 for s in src.stride()):
+            return False
+        sspan = sum((s - 1) * st for s, st in zip(src.shape, src.stride()))
+        if sspan > _I32_MAX:
+            return False
     if dst.is_conj() or dst.is_neg() or src.is_conj() or src.is_neg():
         return False
     try:
@@ -293,15 +368,27 @@ def _strided_copy_ok(dst, src):
 def _strided_copy(dst, src):
     if not _strided_copy_ok(dst, src):
         return False
-    plan = _t2d_plan(dst, src)
-    if plan is not None:
-        slabs, m, n = plan
-        tm = min(256, triton.next_power_of_2(m))
-        tn = min(32, triton.next_power_of_2(n))
-        grid = (slabs, triton.cdiv(m, tm), triton.cdiv(n, tn))
-        with torch_device_fn.device(dst.device):
-            copy_t2d_kernel[grid](src, dst, m, n, TM=tm, TN=tn)
-        return True
+    if src.is_contiguous():
+        plan = _t2d_plan(dst, src)
+        if plan is not None:
+            slabs, m, n = plan
+            tm = min(256, triton.next_power_of_2(m))
+            tn = min(32, triton.next_power_of_2(n))
+            grid = (slabs, triton.cdiv(m, tm), triton.cdiv(n, tn))
+            with torch_device_fn.device(dst.device):
+                copy_t2d_kernel[grid](src, dst, m, n, TM=tm, TN=tn)
+            return True
+    else:
+        plan = _s2d_plan(dst, src)
+        if plan is not None:
+            m, n = plan
+            tm = min(256, triton.next_power_of_2(m))
+            tn = min(32, triton.next_power_of_2(n))
+            slabs = dst.numel() // (m * n)
+            grid = (slabs, triton.cdiv(m, tm), triton.cdiv(n, tn))
+            with torch_device_fn.device(dst.device):
+                copy_t2d_kernel[grid](src.transpose(-1, -2), dst, m, n, TM=tm, TN=tn)
+            return True
     plan = _rows_plan(dst, src)
     if plan is None:
         return False
@@ -326,10 +413,12 @@ def _strided_copy(dst, src):
 
 
 def copy_(dst, src, non_blocking=False):
-    if _fast_path_ok(dst, src):
+    pair = _fast_pair(dst, src)
+    if pair is not None:
+        flat_dst, flat_src = pair
         n = dst.numel()
         with torch_device_fn.device(dst.device):
-            copy_direct_kernel[(triton.cdiv(n, _BLOCK),)](src, dst, n, BLOCK=_BLOCK)
+            copy_direct_kernel[(triton.cdiv(n, _BLOCK),)](flat_src, flat_dst, n, BLOCK=_BLOCK)
         return dst
     if _strided_copy(dst, src):
         return dst

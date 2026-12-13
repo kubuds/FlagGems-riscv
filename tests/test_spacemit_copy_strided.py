@@ -19,8 +19,8 @@ slice, against 1.8 ms for the contiguous direct kernel.  The backend now has a
 row kernel (dense rows, per-row scalar base) and a tiled transpose kernel (dst
 unit-stride dim second-to-last, leading dims dense).  These tests pin the value
 contract against torch's own copy_, including dtype casts, and pin the gate so
-the cases that must stay generic (non-contiguous source, alias, expanded dst,
-non-float dtypes) keep falling through.
+the cases that must stay generic (two differently strided sides, alias, expanded dst,
+non-float dtypes) keep falling through.  wave228 added the source side; these tests keep the destination contract.
 """
 
 import importlib

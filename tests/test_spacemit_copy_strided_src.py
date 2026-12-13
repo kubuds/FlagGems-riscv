@@ -1,0 +1,328 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""copy_ out of a non-contiguous source (wave228).
+
+wave226 taught copy_ to write into a strided destination; the source side was
+still all-or-nothing (``src.is_contiguous()`` required), so ``x.t().contiguous()``
+spent 337 ms on 4.19M f32 (0.1 GB/s) and ``x[::2]`` 23 ms.  The same two kernels
+now take either side: the tiled transpose runs with its input and output roles
+swapped when ``src.transpose(-1, -2)`` is dense, and the row kernel covers a
+source whose unit-stride axis is the last one.  These tests pin the value
+contract against torch's own copy_ (bit for bit) and pin the gate so that the
+cases outside the two plans - both sides strided, flipped or expanded sources,
+the unsafe casts - keep falling through.
+"""
+
+import importlib
+
+import pytest
+import torch
+
+import flag_gems
+
+sm_copy = importlib.import_module(
+    "flag_gems.runtime.backend._spacemit.ops.copy"
+)
+
+pytestmark = pytest.mark.skipif(
+    getattr(flag_gems, "vendor_name", "spacemit") != "spacemit",
+    reason="the strided copy kernels live in the spacemit backend copy_",
+)
+
+F16, BF16, F32, F64 = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+)
+
+
+def _bits(t):
+    w = {2: torch.int16, 4: torch.int32, 8: torch.int64}[t.element_size()]
+    return t.contiguous().view(w)
+
+
+def _src(shape, dtype):
+    t = torch.randn(shape, dtype=torch.float32).to(dtype)
+    flat = t.view(-1)
+    if flat.numel() >= 8:
+        flat[1] = float("nan")
+        flat[3] = float("inf")
+        flat[5] = float("-inf")
+        flat[7] = -0.0
+        if flat.numel() >= 9:
+            flat[8] = 0.0
+    return t
+
+
+def _ref(dst_shape, dst_stride, dtype, src):
+    ref = torch.empty_strided(dst_shape, dst_stride, dtype=dtype)
+    ref.copy_(src)
+    return ref
+
+
+# (name, base shape, view builder, dst dtype, src dtype)
+CASES = [
+    ("t2d_src_2d_f32", (256, 192), lambda b: b.t(), F32, F32),
+    ("t2d_src_2d_f16", (256, 192), lambda b: b.t(), F16, F16),
+    ("t2d_src_2d_bf16", (256, 192), lambda b: b.t(), BF16, BF16),
+    ("t2d_src_2d_f64", (96, 64), lambda b: b.t(), F64, F64),
+    ("t2d_src_f16_f32", (256, 192), lambda b: b.t(), F32, F16),
+    ("t2d_src_f32_f16", (256, 192), lambda b: b.t(), F16, F32),
+    ("t2d_src_bf16_f32", (128, 96), lambda b: b.t(), F32, BF16),
+    ("t2d_src_f32_f64", (128, 96), lambda b: b.t(), F64, F32),
+    ("t2d_src_odd_127x65", (127, 65), lambda b: b.t(), F32, F32),
+    ("t2d_src_odd_1023x513", (1023, 513), lambda b: b.t(), F16, F16),
+    ("t2d_src_slab_3d", (3, 64, 48), lambda b: b.permute(0, 2, 1), F32, F32),
+    ("rows_src_slab_4d", (2, 8, 32, 64), lambda b: b.permute(0, 2, 1, 3), F16, F16),
+    ("rows_src_slab_4d_f32", (2, 8, 32, 64), lambda b: b.permute(0, 2, 1, 3), F32, F16),
+    ("rows_src_rowstep2", (512, 256), lambda b: b[::2], F32, F32),
+    ("rows_src_rowstep3_f16", (768, 192), lambda b: b[::3], F16, F16),
+    ("rows_src_rowstep2_f16_f32", (512, 256), lambda b: b[::2], F32, F16),
+    ("rows_src_colstep2", (512, 512), lambda b: b[:, ::2], F32, F32),
+    ("rows_src_colstep3_f16", (512, 513), lambda b: b[:, ::3], F16, F16),
+    ("rows_src_colstep2_f32_f16", (512, 512), lambda b: b[:, ::2], F16, F32),
+    ("rows_src_offset_slice", (384, 320), lambda b: b[3:379, 5:313], F32, F32),
+    ("rows_src_3d_rowstep", (8, 96, 64), lambda b: b[:, ::2], F32, F32),
+    ("rows_src_3d_deep", (256, 64, 32), lambda b: b[::2], F16, F16),
+]
+
+
+@pytest.mark.parametrize("name,base_shape,mk,ddt,sdt", CASES)
+def test_src_strided_bits(name, base_shape, mk, ddt, sdt):
+    base = _src(base_shape, sdt)
+    src = mk(base)
+    dst = torch.empty(src.shape, dtype=ddt)
+    ref = _ref(dst.shape, dst.stride(), ddt, src)
+    with flag_gems.use_gems():
+        dst.zero_()
+        out = dst.copy_(src)
+        assert out is dst
+    assert torch.equal(_bits(dst), _bits(ref)), name
+
+
+@pytest.mark.parametrize("name,base_shape,mk,ddt,sdt", CASES)
+def test_src_strided_gate_takes_fast_path(name, base_shape, mk, ddt, sdt):
+    base = torch.empty(base_shape, dtype=ddt)
+    src = mk(base)
+    dst = torch.empty(src.shape, dtype=ddt)
+    assert sm_copy._strided_copy_ok(dst, src), name
+    assert (
+        sm_copy._s2d_plan(dst, src) is not None
+        or sm_copy._rows_plan(dst, src) is not None
+    ), name
+
+
+def test_src_transposed_plan_is_the_dense_matrix():
+    base = torch.randn(1500, 2000)
+    src = base.t()
+    dst = torch.empty(2000, 1500)
+    assert sm_copy._s2d_plan(dst, src) == (2000, 1500)
+    with flag_gems.use_gems():
+        dst.copy_(src)
+    assert torch.equal(_bits(dst), _bits(base.t().contiguous()))
+
+
+def test_src_gate_rejections():
+    f32 = torch.randn(256, 256)
+    # both sides strided stays generic
+    assert not sm_copy._strided_copy_ok(torch.empty(256, 512)[:, ::2], f32[:, ::2].t())
+    # expanded source (stride 0) is not covered by the plans
+    assert not sm_copy._strided_copy_ok(
+        torch.zeros(64, 128), torch.zeros(1, 128).expand(64, 128)
+    )
+    # flipped source (negative stride)
+    assert not sm_copy._strided_copy_ok(torch.empty(64, 128), torch.empty(64, 128).flip(1))
+    # the unsafe cast pairs keep the pointwise route
+    assert not sm_copy._strided_copy_ok(torch.empty(256, 256, dtype=F16), f32.to(F64))
+    assert not sm_copy._strided_copy_ok(torch.empty(256, 256, dtype=torch.uint8), f32)
+    # integer dtypes are outside _STRIDE_DTYPES
+    assert not sm_copy._strided_copy_ok(torch.empty(256, 256, dtype=torch.int32), f32.to(torch.int32))
+    # below the size floor
+    assert not sm_copy._strided_copy_ok(torch.empty(8, 8), torch.randn(8, 8).t())
+
+
+def test_src_both_strided_falls_back():
+    base_d = torch.empty(512, 512, dtype=torch.float32)
+    dst = base_d[:, ::2]
+    base_s = torch.empty(512, 512, dtype=torch.float32)
+    src = base_s.t()[:, ::2]
+    ref = _ref(dst.shape, dst.stride(), dst.dtype, src)
+    with flag_gems.use_gems():
+        dst.copy_(src)
+    assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_src_permute_inner_stride_is_rows():
+    """permute(0, 2, 1, 3) keeps a dense inner dim, so the row kernel takes it -
+    each row is 64 contiguous elements with a 2048-element stride between."""
+    a = torch.randn(2, 32, 96, 64)
+    p = a.permute(0, 2, 1, 3)
+    dst = torch.empty(p.shape)
+    assert sm_copy._s2d_plan(dst, p) is None
+    assert sm_copy._rows_plan(dst, p) is not None
+    ref = p.contiguous().clone()
+    with flag_gems.use_gems():
+        dst.copy_(p)
+    assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_src_permute_0_3_2_1_falls_back():
+    """The unit-stride dim ends up in the middle: no plan covers it yet."""
+    a = torch.randn(2, 32, 96, 64)
+    p = a.permute(0, 3, 2, 1)
+    dst = torch.empty(p.shape)
+    assert sm_copy._s2d_plan(dst, p) is None
+    assert sm_copy._rows_plan(dst, p) is None
+    ref = p.contiguous().clone()
+    with flag_gems.use_gems():
+        dst.copy_(p)
+    assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_src_alias_falls_through():
+    """dst and src sharing storage: the gate refuses and torch refuses too."""
+    base = torch.randn(512, 512, dtype=torch.float32)
+    assert not sm_copy._strided_copy_ok(base, base.t())
+    with flag_gems.use_gems():
+        with pytest.raises(RuntimeError):
+            base.copy_(base.t())
+    # a non-overlapping half-slice pair still goes through the generic path
+    a = torch.randn(512, 512, dtype=torch.float32)
+    ref = a.clone()
+    ref[::2].copy_(ref[1::2])
+    with flag_gems.use_gems():
+        a[::2].copy_(a[1::2])
+    assert torch.equal(_bits(a), _bits(ref))
+
+
+def test_src_transposed_public_entries():
+    """x.t().contiguous() and x.t().to(f32) against native, bit for bit."""
+    xh = torch.randn(512, 768, dtype=torch.float16)
+    for name, fn in (("contiguous", lambda t: t.t().contiguous()),
+                     ("to_f32", lambda t: t.t().to(torch.float32))):
+        ref = fn(xh)
+        with flag_gems.use_gems():
+            out = fn(xh)
+        assert torch.equal(_bits(out), _bits(ref)), name
+
+
+def test_src_specials_roundtrip():
+    """NaN/inf/subnormals survive the transposed-source cast in both directions."""
+    for sdt, ddt in ((F32, F16), (F16, F32), (F32, BF16), (F64, F32)):
+        vals = [
+            0.0, -0.0, 1.0, -1.0, 65504.0, 6.103515625e-05,
+            5.960464477539063e-08, float("inf"), float("-inf"), float("nan"),
+            3.4028234663852886e38, -1.1754943508222875e-38,
+        ]
+        t = torch.tensor(vals, dtype=sdt)
+        src = t.repeat(192)[:2048].reshape(32, 64).t()
+        dst = torch.empty(64, 32, dtype=ddt)
+        ref = _ref(dst.shape, dst.stride(), ddt, src)
+        with flag_gems.use_gems():
+            dst.copy_(src)
+        assert torch.equal(_bits(dst), _bits(ref)), (sdt, ddt)
+
+
+def test_src_tail_shape_below_tile():
+    """A source smaller than one tile still lands every element."""
+    for shape in ((1, 4096), (4096, 1), (33, 33), (17, 1024)):
+        src = torch.randn(*shape).t()
+        dst = torch.empty(src.shape)
+        ref = _ref(dst.shape, dst.stride(), dst.dtype, src)
+        with flag_gems.use_gems():
+            dst.copy_(src)
+        assert torch.equal(_bits(dst), _bits(ref)), shape
+
+
+def test_same_walk_flat_pair():
+    """Identical stride patterns on both sides: one flat pass, no transpose."""
+    base = torch.randn(512, 768, dtype=torch.float16)
+    src = base.t()
+    dst = torch.empty(512, 768, dtype=torch.float32).t()
+    assert dst.stride() == src.stride()
+    pair = sm_copy._fast_pair(dst, src)
+    assert pair is not None and pair[0].stride() == (1,)
+    with flag_gems.use_gems():
+        dst.copy_(src)
+    assert torch.equal(_bits(dst), _bits(base.t().to(torch.float32)))
+
+
+def test_same_walk_flat_pair_4d():
+    a = torch.randn(2, 32, 96, 64)
+    p = a.permute(0, 2, 1, 3)
+    dst = torch.empty(2, 32, 96, 64).permute(0, 2, 1, 3)
+    assert dst.stride() == p.stride()
+    with flag_gems.use_gems():
+        dst.copy_(p)
+    assert torch.equal(_bits(dst), _bits(p.contiguous()))
+
+
+def test_same_walk_rejections():
+    # different stride patterns are not a flat walk
+    assert sm_copy._fast_pair(torch.empty(256, 256).t(), torch.randn(256, 256)) is None
+    # gapped layouts are not dense
+    assert sm_copy._fast_pair(torch.empty(256, 512)[:, ::2], torch.randn(256, 256)) is None
+
+
+def test_to_copy_noncontig_sources():
+    """to() out of a transposed or permuted source, against native bits."""
+    x = torch.randn(256, 512)
+    xh = x.to(torch.float16)
+    cases = [
+        (xh.t(), torch.float32),
+        (xh.t(), torch.float64),
+        (x.t(), torch.float16),
+        (x.t(), torch.float64),
+        (x[:, ::2], torch.float16),
+        (torch.randn(2, 32, 96, 64).permute(0, 2, 1, 3), torch.float32),
+        (torch.randn(2, 32, 96, 64)[:, 3:19], torch.float16),
+    ]
+    for src, dt in cases:
+        ref = src.to(dt)
+        with flag_gems.use_gems():
+            out = src.to(dt)
+        assert out.stride() == ref.stride(), (src.shape, dt)
+        assert torch.equal(_bits(out), _bits(ref)), (src.shape, src.stride(), dt)
+
+
+def test_to_copy_fallbacks():
+    """Everything the fast path does not own keeps the generic behaviour."""
+    x = torch.randn(64, 96)
+    # same dtype through to() hands back the same tensor (no copy at all)
+    assert x.to(torch.float32) is x
+    # complex goes through the generic fallback
+    c = torch.randn(32, 32, dtype=torch.complex64)
+    ref = c.to(torch.complex128)
+    with flag_gems.use_gems():
+        out = c.to(torch.complex128)
+    assert out.dtype is torch.complex128
+    assert torch.equal(
+        out.view(torch.float64), ref.view(torch.float64)
+    )
+    # dtype None keeps the tensor
+    with flag_gems.use_gems():
+        assert x.to(dtype=None).data_ptr() == x.data_ptr()
+
+
+def test_src_to_copy_dtype_matrix():
+    """to() out of a transposed source against native, bit for bit."""
+    x = torch.randn(256, 512)
+    for sdt, ddt in [(F32, F16), (F32, BF16), (F32, F64), (F16, F32), (F16, BF16),
+                     (BF16, F32), (F16, F64)]:
+        xt = x.to(sdt)
+        ref = xt.t().to(ddt)
+        with flag_gems.use_gems():
+            out = xt.t().to(ddt)
+        assert torch.equal(_bits(out), _bits(ref)), (sdt, ddt)
