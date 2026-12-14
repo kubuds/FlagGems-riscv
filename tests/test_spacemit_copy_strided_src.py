@@ -45,6 +45,12 @@ rows.  When m*4 B is 64 lines or more (m a multiple of 1024) the 256-lane
 launch lands every lane on four sets and collapses - 1024x8192 93.8 -> 31.7 ms,
 1024x16384 185 -> 63.5, 2048x8192 200 -> 66.5, 2x1024x8192 185.6 -> 63.9 - by
 narrowing BN to 8192/g and taking BM = 128.
+
+wave235: a tall narrow f32 plane (n <= 512) leaves the 256x32 default for a tile
+whose TM follows m (256..1024) and whose TN is 8 when m is a multiple of 1024
+and 16 otherwise: 3001x117 1.36 -> 0.91 ms, 1024x117 0.97 -> 0.58, 1536x256
+1.97 -> 1.06, 512x512 1.86 -> 0.90; the 512-column corner with m a multiple of
+1024 keeps 512x64, and the 640..960 band keeps 256x32.
 """
 
 import importlib
@@ -602,6 +608,62 @@ def test_t2d_16bit_large_m_tile_bits():
                 out = base.t().contiguous()
             assert torch.equal(_bits(out), _bits(base.t().contiguous())), (
                 dt, m, n, "src")
+
+
+def test_t2d_f32_narrow_n_tile_bits():
+    """wave235's narrow-n f32 tiles through both public entries, bit for bit.
+
+    A tall narrow plane (n <= 512) replaces the 256x32 default with a TM that
+    follows m and a TN of 8 (m a multiple of 1024) or 16; the n = 512 corner
+    with m a multiple of 1024 keeps 512x64.  Every source carries NaN, inf,
+    -inf and -0.
+    """
+    expect = {
+        (512, 117): (256, 16), (512, 512): (256, 16),
+        (1024, 32): (512, 8), (1024, 117): (512, 8),
+        (1024, 384): (512, 8), (1024, 512): (512, 64),
+        (1536, 256): (512, 16), (1536, 512): (512, 16),
+        (2048, 64): (1024, 8), (2048, 384): (1024, 8),
+        (2048, 512): (512, 64),
+        (3001, 17): (1024, 16), (3001, 117): (1024, 16),
+        (3001, 256): (1024, 16), (3001, 512): (1024, 16),
+        (4096, 117): (1024, 8), (4096, 512): (512, 64),
+        # guards: small m, the 640..960 band, wide n stay on the old tiles
+        (129, 117): (256, 32), (256, 117): (256, 32),
+        (640, 48): (256, 32), (640, 512): (256, 32),
+        (768, 512): (256, 32), (896, 256): (256, 32),
+        (256, 8192): (256, 32), (1024, 576): (512, 64),
+    }
+    for (m, n), tile in expect.items():
+        assert sm_copy._t2d_tile(m, n, 4) == tile, (m, n)
+    # unfolded slabs, 16-bit, f64 and a cast keep the old tile
+    assert sm_copy._t2d_tile(1536, 256, 4, False) == (256, 32)
+    assert sm_copy._t2d_tile(1024, 117, 2) == (512, 16)
+    assert sm_copy._t2d_tile(1024, 117, 8) == (256, 32)
+    assert sm_copy._t2d_tile(1024, 117, 4, True, 2) == (256, 32)
+    for m, n in ((512, 117), (1024, 117), (1536, 256), (2048, 384),
+                 (3001, 512), (4096, 117)):
+        base = _src((n, m), F32)          # dense (N, M)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "dst")
+        with flag_gems.use_gems():
+            out = base.t().contiguous()
+        assert torch.equal(_bits(out), _bits(base.t().contiguous())), (
+            m, n, "src")
+    # the narrow rule also rides one launch per slab on a big slabbed plane
+    s, m, n = 2, 1024, 512
+    base = _src((s, n, m), F32)
+    dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+    ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+    ref.copy_(base)
+    assert sm_copy._t2d_plan(dst, base) == (s, m, n)
+    with flag_gems.use_gems():
+        dst.zero_()
+        dst.copy_(base)
+    assert torch.equal(_bits(dst), _bits(ref))
 
 
 def test_t2d_16bit_tile_slabbed():

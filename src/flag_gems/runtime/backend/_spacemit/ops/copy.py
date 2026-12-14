@@ -490,6 +490,27 @@ _T2D_16B_ELEMS = 8192
 # (5.9 vs 5.3) and collapse at m = 2048 (57 -> 70).
 _T2D_16B_ALIAS_M = 1792
 
+# wave235: a tall, narrow f32 plane (n <= 512) is not served by the 256x32
+# default: the short axis splits into only a few column blocks and the cores
+# work on small tiles.  Measured on the board, interleaved A/B, min of 7-9 (ms,
+# shipped -> this rule): 3001x117 1.36 -> 0.91 (1024x16), 3001x256 2.40 -> 1.56,
+# 3001x512 4.44 -> 3.06, 3001x64 1.01 -> 0.61, 1024x117 0.97 -> 0.58 (512x8),
+# 1024x32 0.91 -> 0.33, 1536x256 1.97 -> 1.06 (512x16), 512x117 0.62 -> 0.40
+# (256x16), 512x512 1.86 -> 0.90, 4096x117 3.02 -> 2.18 (1024x8), 640x48
+# 0.38 -> 0.32, 3001x17 0.86 -> 0.59.  TM is half the highest power of two not
+# above m, clamped to 256..1024; TN is 8 when m is a multiple of 1024 and 16
+# otherwise (the same L1 set stride that narrows the 16-bit tile above).  The
+# n = 512 corner with m a multiple of 1024 keeps the 512x64 tile (the narrow
+# tile loses 0.94x at 1024x512, 0.95x at 2048x512, 0.93x at 4096x512).  The
+# rule stops at m = 1024 except for m = 512: 640..960 keep 256x32 (640x512
+# 0.94 -> 1.12, 768x512 1.11 -> 1.27, 896x256 0.70 -> 0.76) while 512 wins
+# 1.6-2.1x at every n.  n > 512 is untouched, as are m < 512 (129x117 and
+# 256x117 unchanged), 16-bit, f64, casts and the unfolded slabbed launches.
+def _t2d_f32_narrow_tile(m, n):
+    tm = min(1024, max(256, 1 << (m.bit_length() - 2)))
+    tn = 8 if m % 1024 == 0 else 16
+    return tm, min(tn, triton.next_power_of_2(n))
+
 
 def _t2d_tile(m, n, esz, fold=True, desz=None):
     # The rule is measured on the folded grid.  An unfolded slabbed launch
@@ -516,6 +537,10 @@ def _t2d_tile(m, n, esz, fold=True, desz=None):
             if tn < 64 or m * n >= (1 << 18):
                 tm = 256 if tn == 64 else _T2D_16B_ELEMS // tn
                 return min(tm, triton.next_power_of_2(m)), max(16, tn)
+    if (esz == 4 and desz == 4 and fold and n <= 512
+            and (m >= 1024 or m == 512)
+            and not (n == 512 and m % 1024 == 0)):
+        return _t2d_f32_narrow_tile(m, n)
     # 512x64 is two f32 registers per lane and spills at 8 bytes an element.
     if m >= 1024 and n >= 512 and esz <= 4:
         return 512, 64
