@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from math import gcd
 
 import torch
 import triton
@@ -430,10 +431,29 @@ def _t2d_fold(slabs, m, n):
 #   256x8192 7.1 -> 2.9, 256x4096 3.4 -> 1.9, 256x16384 18.4 -> 7.0,
 #   128x8192 3.5 -> 1.3, 128x4096 1.8 -> 0.75, 64x16384 3.5 -> 1.0,
 #   384x8192 4.9 -> 3.8, 200x3000 2.5 -> 1.0, 255x1025 1.0 -> 0.47.
-# The rule stops paying at m = 480 (1.07x), ties at 500-511 and collapses at
-# m = 512 (5.6 -> 13.9), so the gate stays at 384.  f32 is untouched: its TN=32
-# store is already a full line and the same rule loses 0.5x.
+# The rule stops paying at m = 480 (1.07x) where TM would have to exceed 128,
+# ties at 500-511 and collapses at m = 512 (5.6 -> 13.9): the 8192-element
+# shape alone does not carry past 384.  wave233 replaces the upper gate with
+# the aliasing rule below rather than extending this branch.
+# f32 is untouched: its TN=32 store is already a full line and the same rule
+# loses 0.5x.
 _T2D_16B_ELEMS = 8192
+
+# wave233: past m = 384 the 8192-element tile is not the whole story.  L1d here
+# is 64 KB, 4-way, 256 sets, 64 B lines.  A tile holds TN source rows, each
+# starting m*2 B further on, so when m is a multiple of 32 the rows land
+# m/32 lines apart and TN * gcd(m/32, 256) / 256 of them share one L1 set.
+# Measured on n = 8192, interleaved A/B, min of 5-9 (ms, shipped -> this rule):
+#   416 5.0 -> 3.3, 448 4.7 -> 3.5, 496 6.7 -> 5.2, 640 7.3 -> 5.9,
+#   768 8.2 -> 6.9, 896 11.9 -> 8.1, 1024 31.9 -> 22.5 (1.42x, TN must be 16),
+#   1088 18.3 -> 16.6, 1280 19.3 -> 18.1, 1536 35.2 -> 24.9 (1.41x, TN 32),
+#   1792 27.4 -> 26.1; small n is no worse (1024x512 2.1 -> 0.9, 2.4x) and the
+#   folded slabbed path follows: 2x1024x8192 62.2 -> 44.9, 3x1536x4096 1.46x.
+# m = 2048 is the wall (2048/32 = 64 lines, every row of a 64-row tile hits one
+# set, 57 ms no matter the tile) and stays on 512x64; 1792 is the measured edge.
+# The tile is capped at 256 columns once TN = 64: 512-column tiles lose at 544
+# (5.9 vs 5.3) and collapse at m = 2048 (57 -> 70).
+_T2D_16B_ALIAS_M = 1792
 
 
 def _t2d_tile(m, n, esz, fold=True, desz=None):
@@ -443,10 +463,24 @@ def _t2d_tile(m, n, esz, fold=True, desz=None):
     # a 32-bit store holds 48 KB of a 8192-element tile and spills (f32 -> f16
     # 256x8192: 4.1 -> 20.7 ms), so casts keep the old tile.
     desz = esz if desz is None else desz
-    if esz == 2 and desz == 2 and m <= 384 and fold:
-        tm = min(128, max(8, triton.next_power_of_2(m) // 2))
-        return tm, max(16, min(_T2D_16B_ELEMS // tm,
-                               triton.next_power_of_2(n)))
+    if esz == 2 and desz == 2 and fold:
+        if m <= 384:
+            tm = min(128, max(8, triton.next_power_of_2(m) // 2))
+            return tm, max(16, min(_T2D_16B_ELEMS // tm,
+                                   triton.next_power_of_2(n)))
+        if m <= _T2D_16B_ALIAS_M:
+            g = gcd(m // 32, 256) if m % 32 == 0 else 1
+            # next_power_of_2(n) would round 40 up to a 64-wide tile and lose
+            # 14% on a 0.2 ms shape; round down instead when n < 64.
+            ncap = (triton.next_power_of_2(n) if n >= 64
+                    else max(16, 1 << (int(n).bit_length() - 1)))
+            tn = min(64, max(16, 512 // g), ncap)
+            # A 64-row tile is wave232's store-width win; below 256 Ki elements
+            # the old 32-row tile is as good (400x64: 0.21 vs 0.24 ms) and the
+            # grid is too thin to fill the cores either way.
+            if tn < 64 or m * n >= (1 << 18):
+                tm = 256 if tn == 64 else _T2D_16B_ELEMS // tn
+                return min(tm, triton.next_power_of_2(m)), max(16, tn)
     # 512x64 is two f32 registers per lane and spills at 8 bytes an element.
     if m >= 1024 and n >= 512 and esz <= 4:
         return 512, 64

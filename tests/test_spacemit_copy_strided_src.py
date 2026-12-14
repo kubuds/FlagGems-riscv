@@ -426,6 +426,20 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_tile(256, 8192, 2, True, 4) == (256, 32)
     assert sm_copy._t2d_tile(256, 8192, 4, True, 2) == (256, 32)
     assert sm_copy._t2d_tile(256, 8192, 2, True, 2) == (128, 64)
+    # wave233: past 384 the tile's source rows share L1 sets, so TN is capped
+    # at 512 // gcd(m/32, 256) (L1d is 4-way, 256 sets, 64 B lines)
+    assert sm_copy._t2d_tile(400, 8192, 2) == (256, 64)
+    assert sm_copy._t2d_tile(640, 8192, 2) == (256, 64)
+    assert sm_copy._t2d_tile(896, 8192, 2) == (256, 64)
+    assert sm_copy._t2d_tile(1024, 8192, 2) == (512, 16)   # 32 lines apart
+    assert sm_copy._t2d_tile(1024, 512, 2) == (512, 16)    # small n follows
+    assert sm_copy._t2d_tile(1536, 8192, 2) == (256, 32)   # 48 lines apart
+    assert sm_copy._t2d_tile(1792, 8192, 2) == (256, 64)   # measured edge
+    assert sm_copy._t2d_tile(2048, 8192, 2) == (512, 64)   # the wall
+    # unfolded slabbed launches and casts keep the old tile there too
+    assert sm_copy._t2d_tile(1024, 8192, 2, False) == (512, 64)
+    assert sm_copy._t2d_tile(1024, 8192, 2, True, 4) == (512, 64)
+    assert sm_copy._t2d_tile(1024, 8192, 4, True, 2) == (512, 64)
 
 
 def test_t2d_rows_kernel_bits():
@@ -505,11 +519,41 @@ def test_t2d_16bit_tile_bits():
                 dt, m, n, "src")
 
 
+def test_t2d_16bit_large_m_tile_bits():
+    """wave233's large-m tiles through both public entries, bit for bit.
+
+    Past m = 384 the tile's TN follows the L1 aliasing rule, so 1024 keeps a
+    16-row tile and 1536 a 32-row one; 2048 is past the measured edge and keeps
+    512x64.  Every source carries NaN, inf, -inf and -0.
+    """
+    expect = {
+        (400, 900): (256, 64),
+        (640, 1024): (256, 64),
+        (1024, 512): (512, 16),
+        (1024, 2048): (512, 16),
+        (1536, 1024): (256, 32),
+        (2048, 1024): (512, 64),
+    }
+    for dt in (F16, BF16):
+        for (m, n), tile in expect.items():
+            base = _src((n, m), dt)       # dense (N, M)
+            assert sm_copy._t2d_tile(m, n, 2) == tile, (m, n)
+            dst = torch.empty_strided((n, m), (1, n), dtype=dt)
+            with flag_gems.use_gems():
+                dst.zero_()
+                dst.copy_(base)
+            assert torch.equal(_bits(dst), _bits(base)), (dt, m, n, "dst")
+            with flag_gems.use_gems():
+                out = base.t().contiguous()
+            assert torch.equal(_bits(out), _bits(base.t().contiguous())), (
+                dt, m, n, "src")
+
+
 def test_t2d_16bit_tile_slabbed():
     """The 16-bit tile rule also applies per slab when a 3-D tensor is slabbed."""
     for dt in (F16, BF16):
         for s, m, n in ((2, 256, 4096), (3, 128, 8192), (2, 384, 4096),
-                        (4, 256, 2048)):
+                        (4, 256, 2048), (2, 1024, 4096), (2, 1536, 2048)):
             base = _src((s, n, m), dt)
             dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=dt)
             ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=dt)
