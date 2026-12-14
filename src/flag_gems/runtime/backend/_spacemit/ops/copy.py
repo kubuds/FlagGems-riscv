@@ -400,9 +400,44 @@ def _s2d_plan(dst, src):
 _T2D_ROWS_BM = 32
 _T2D_ROWS_BN = 256
 
+# wave234: BN=256 on the rows route is only safe while the strided load keeps
+# enough L1 sets busy.  Source rows sit m*esz B apart, i.e. gcd(m*esz/64, 256)
+# lines, so a BN-lane load puts BN*g/256 lines on each of the 256/g sets it
+# touches.  At g = 64 (m a multiple of 1024 for f32) that is 4 sets holding 64
+# lines each and the route collapses.  Measured on the board, f32, n = 8192,
+# min of 7, shipped (32, 256) -> this rule (ms):
+#   1024 91.3 -> 31.3 (128x128), 2048 200.8 -> 66.5 (128x64),
+#   1280 37.5 and 1536 45.9 keep BN=256.  At g <= 32 the shipped (32, 256) is
+#   within 10% of the best BM x BN combo at every measured m (256 3.7, 384 6.6,
+#   512 10.7, 640 19.2, 768 22.7, 896 26.4), so that branch is left alone.
+# End to end f32 (ms, old -> new): 1024x4096 47.5 -> 16.3, 1024x8192 93.8 ->
+# 31.7, 1024x16384 185 -> 63.5, 2x1024x8192 185.6 -> 63.9, 2048x8192 69.0 ->
+# 67.7, 2x2048x8192 138.8 -> 135.3.  Past m = 1024 the route only pays when the
+# source rows are at least 16 lines apart: 1280x8192 44.8 -> 38.4 (g=16),
+# 1536x8192 48.8 -> 47.1 (g=32), while 1152x4608 (g=8) loses 18.4 -> 19.4 and
+# keeps the tile.  The gate stops at m = 2048: past it n >= 4m needs a 64 MB+
+# plane that the campaign never had.
+_T2D_ROWS_M_MAX = 2048
+_T2D_ROWS_ELEMS = 8192
 
-def _t2d_rows_ok(m, n):
-    return m >= 64 and m <= 1024 and n >= 4 * m and m * n >= (1 << 18)
+
+def _t2d_rows_g(m, esz):
+    """Source row stride in L1 lines, folded onto the 256 sets."""
+    lines = m * esz // 64
+    return gcd(lines, 256) if lines else 1
+
+
+def _t2d_rows_ok(m, n, esz=4):
+    if m < 64 or m > _T2D_ROWS_M_MAX or n < 4 * m or m * n < (1 << 18):
+        return False
+    return m <= 1024 or _t2d_rows_g(m, esz) >= 16
+
+
+def _t2d_rows_cfg(m, esz):
+    """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
+    g = _t2d_rows_g(m, esz)
+    bn = min(_T2D_ROWS_BN, max(32, _T2D_ROWS_ELEMS // g))
+    return (128 if bn < _T2D_ROWS_BN else _T2D_ROWS_BM), bn
 
 
 def _t2d_fold(slabs, m, n):
@@ -493,19 +528,20 @@ def _t2d_launch(sp, dp, slabs, m, n):
     # The rows route was measured on 4-byte elements only: f16 floats at 2048x512
     # lose 0.67x and at 4096x512 0.79x (a 32-lane strided load of 2-byte words
     # uses half of each line), while f32 wins 2.0-2.4x on the same shapes.
-    if _t2d_rows_ok(m, n) and esz == 4 and slabs <= 4:
-        grid = (triton.cdiv(m, _T2D_ROWS_BM), triton.cdiv(n, _T2D_ROWS_BN))
+    if _t2d_rows_ok(m, n, esz) and esz == 4 and slabs <= 4:
+        bm, bn = _t2d_rows_cfg(m, esz)
+        grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
         with torch_device_fn.device(dp.device):
             if slabs == 1:
                 copy_t2d_rows_kernel[grid](sp, dp, m, n,
-                                           BM=_T2D_ROWS_BM, BN=_T2D_ROWS_BN)
+                                           BM=bm, BN=bn)
             else:
                 # One launch per slab: a 3-D grid that reads program_id(2)
                 # measured up to 15x slower on some shapes, and the slab axis
                 # is exactly the one the row kernel does not need.
                 for k in range(slabs):
                     copy_t2d_rows_kernel[grid](sp[k], dp[k], m, n,
-                                               BM=_T2D_ROWS_BM, BN=_T2D_ROWS_BN)
+                                               BM=bm, BN=bn)
         return
     fold = _t2d_fold(slabs, m, n)
     tm, tn = _t2d_tile(m, n, esz, fold, dp.element_size())
