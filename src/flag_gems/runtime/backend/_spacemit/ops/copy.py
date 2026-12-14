@@ -414,13 +414,26 @@ _T2D_ROWS_BN = 256
 # 31.7, 1024x16384 185 -> 63.5, 2x1024x8192 185.6 -> 63.9, 2048x8192 69.0 ->
 # 67.7, 2x2048x8192 138.8 -> 135.3.  Past m = 1024 the route only pays when the
 # source rows are at least 16 lines apart: 1280x8192 44.8 -> 38.4 (g=16),
-# 1536x8192 48.8 -> 47.1 (g=32), while 1152x4608 (g=8) loses 18.4 -> 19.4 and
-# keeps the tile.  The gate stops at m = 2048: past it n >= 4m needs a 64 MB+
-# plane that the campaign never had.
+# 1536x8192 48.8 -> 47.1 (g=32); 1152x4608 (g=8) lost 18.4 -> 19.4 with the
+# 256-lane launch and kept the tile until wave236 fixed its cfg below.
+# The gate stops at m = 2048: past it n >= 4m needs a 64 MB+ plane that the
+# campaign never had (2176x8704 g=8 measures 58.4 tile -> 42.3 with wave236's
+# cfg, but g >= 16 launches there are still off their best and stay on the tile).
 _T2D_ROWS_M_MAX = 2048
 _T2D_ROWS_ELEMS = 8192
 
-
+# wave236: at g = 8 the 256-lane launch is not merely mis-sized, the whole
+# shape is 10-30% off its best.  Splitting the destination rows into four
+# equal blocks (BM = m/4, always a multiple of 32 since g = 8 means m is a
+# multiple of 128) with BN = 64 measured best at every g = 8 row count the
+# gate can see.  Measured on the board, interleaved A/B, min of 7-9 (ms,
+# shipped rows / tile -> this rule): 384x16384 12.7 -> 11.3, 640x8192 19.6 ->
+# 12.2, 896x8192 27.1 -> 16.0, 896x4000 13.0 -> 8.2, 1152x4608 17.9 (tile) ->
+# 11.3, 1152x8192 32.7 -> 20.5, 1408x8192 33.7 -> 25.0, 1664x8192 43.7 ->
+# 29.1, 1920x8192 44.6 -> 33.6, 1920x8000 44.5 -> 34.3.  m = 128 keeps the
+# old 32x256 (4 blocks of 32 rows x 64 lanes lose 1.2 -> 1.4 ms: too small a
+# program), so the branch starts at m = 384.  The g >= 16 launches keep
+# wave234's BN = 8192/g rule: 128x128 stays best at 1024x8192 (31.3 ms).
 def _t2d_rows_g(m, esz):
     """Source row stride in L1 lines, folded onto the 256 sets."""
     lines = m * esz // 64
@@ -430,12 +443,14 @@ def _t2d_rows_g(m, esz):
 def _t2d_rows_ok(m, n, esz=4):
     if m < 64 or m > _T2D_ROWS_M_MAX or n < 4 * m or m * n < (1 << 18):
         return False
-    return m <= 1024 or _t2d_rows_g(m, esz) >= 16
+    return m <= 1024 or _t2d_rows_g(m, esz) >= 8
 
 
 def _t2d_rows_cfg(m, esz):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     g = _t2d_rows_g(m, esz)
+    if g == 8 and m >= 384:
+        return m // 4, 64
     bn = min(_T2D_ROWS_BN, max(32, _T2D_ROWS_ELEMS // g))
     return (128 if bn < _T2D_ROWS_BN else _T2D_ROWS_BM), bn
 

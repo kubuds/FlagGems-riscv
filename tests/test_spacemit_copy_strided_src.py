@@ -51,6 +51,12 @@ whose TM follows m (256..1024) and whose TN is 8 when m is a multiple of 1024
 and 16 otherwise: 3001x117 1.36 -> 0.91 ms, 1024x117 0.97 -> 0.58, 1536x256
 1.97 -> 1.06, 512x512 1.86 -> 0.90; the 512-column corner with m a multiple of
 1024 keeps 512x64, and the 640..960 band keeps 256x32.
+
+wave236: the g = 8 rows launches (m a multiple of 128) take BN = 64 and split
+the destination rows into four equal blocks (BM = m/4, m >= 384), and the gate
+admits g = 8 past m = 1024: 896x8192 27.1 -> 16.0 ms, 640x8192 19.6 -> 12.2,
+1152x4608 17.9 (tile) -> 11.3, 1408x8192 33.7 -> 25.0, 1920x8192 44.6 -> 33.6;
+m = 128 keeps the old 32x256.
 """
 
 import importlib
@@ -457,14 +463,24 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(128, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(512, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(768, 4) == (32, 256)
-    assert sm_copy._t2d_rows_cfg(896, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(1536, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(1024, 4) == (128, 128)   # 64 lines apart
     assert sm_copy._t2d_rows_cfg(2048, 4) == (128, 64)    # 128 lines apart
+    # wave236: g = 8 takes BN = 64 and four equal row blocks (BM = m/4);
+    # m = 128 keeps the old launch, and the gate is open past m = 1024
+    assert sm_copy._t2d_rows_cfg(128, 4) == (32, 256)
+    assert sm_copy._t2d_rows_cfg(384, 4) == (96, 64)
+    assert sm_copy._t2d_rows_cfg(640, 4) == (160, 64)
+    assert sm_copy._t2d_rows_cfg(896, 4) == (224, 64)
+    assert sm_copy._t2d_rows_cfg(1152, 4) == (288, 64)
+    assert sm_copy._t2d_rows_cfg(1408, 4) == (352, 64)
+    assert sm_copy._t2d_rows_cfg(1664, 4) == (416, 64)
+    assert sm_copy._t2d_rows_cfg(1920, 4) == (480, 64)
     assert ok(1024, 8192) and ok(2048, 8192) and ok(1536, 6144)
+    assert ok(1152, 4608) and ok(1408, 5632) and ok(1664, 8192)
+    assert ok(1920, 8192)
     assert not ok(4096, 16384)    # past the measured edge
-    assert not ok(1152, 4608)     # g = 8: the tile wins 18.4 vs 19.4 ms
-    assert not ok(1408, 5632)     # g = 8 as well
+    assert not ok(1152, 4607)     # n < 4m keeps the tile
 
 
 def test_t2d_rows_kernel_bits():
@@ -523,6 +539,46 @@ def test_t2d_rows_wide_m_bits():
         assert torch.equal(_bits(out), _bits(base.t().contiguous())), (m, n, "src")
     # the same rule rides one launch per slab
     s, m, n = 2, 1024, 4096
+    base = _src((s, n, m), F32)
+    dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+    ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+    ref.copy_(base)
+    assert sm_copy._t2d_plan(dst, base) == (s, m, n)
+    with flag_gems.use_gems():
+        dst.zero_()
+        dst.copy_(base)
+    assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_t2d_rows_g8_bits():
+    """wave236's g = 8 rows launches through both public entries, bit for bit.
+
+    g = 8 means m is a multiple of 128: past m = 384 the launch takes BM = m/4
+    and BN = 64 and the gate opens past m = 1024; m = 128 keeps 32x256 and an
+    n below 4m keeps the tile.  Every source carries NaN, inf, -inf and -0.
+    """
+    expect = {
+        (128, 4096): (32, 256), (384, 4096): (96, 64),
+        (640, 4096): (160, 64), (896, 4000): (224, 64),
+        (1152, 4608): (288, 64), (1408, 5632): (352, 64),
+        (1664, 8192): (416, 64), (1920, 8192): (480, 64),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
+        base = _src((n, m), F32)          # dense (N, M)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "dst")
+        with flag_gems.use_gems():
+            out = base.t().contiguous()
+        assert torch.equal(_bits(out), _bits(base.t().contiguous())), (m, n, "src")
+    # the same rule rides one launch per slab
+    s, m, n = 2, 4096, 896
     base = _src((s, n, m), F32)
     dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
     ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
