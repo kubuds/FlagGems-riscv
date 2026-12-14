@@ -57,6 +57,13 @@ the destination rows into four equal blocks (BM = m/4, m >= 384), and the gate
 admits g = 8 past m = 1024: 896x8192 27.1 -> 16.0 ms, 640x8192 19.6 -> 12.2,
 1152x4608 17.9 (tile) -> 11.3, 1408x8192 33.7 -> 25.0, 1920x8192 44.6 -> 33.6;
 m = 128 keeps the old 32x256.
+
+wave237: the f32 tile's load side aliases when the dense source rows are a
+multiple of 16 cache lines apart (g = gcd(m/16, 256) >= 16); copying the source
+into rows padded by 16 elements (one 64 B line) and transposing from there wins
+1024x1024 4.5 -> 3.2 ms, 2048x2048 17.4 -> 12.1, 4096x4096 68.5 -> 46.9,
+4096x8192 164 -> 99, 8192x8192 405 -> 201; g <= 8 keeps the plain tile, and
+the 256x32 tile also pads at g = 32 (m = 512) for n >= 768: 512x1536 5.5 -> 2.8.
 """
 
 import importlib
@@ -481,6 +488,28 @@ def test_t2d_launch_gates():
     assert ok(1920, 8192)
     assert not ok(4096, 16384)    # past the measured edge
     assert not ok(1152, 4607)     # n < 4m keeps the tile
+    # wave237: the padded-source route is 2-D, same-dtype f32 only, and opens
+    # at g = gcd(m/16, 256) >= 16 on the 512x64 tile or g = 32 on 256x32
+    pad_ok = sm_copy._t2d_pad_ok
+    assert pad_ok(4096, 4096, 4, 4, True, 1, 512, 64)
+    assert pad_ok(1024, 1024, 4, 4, True, 1, 512, 64)   # g = 64
+    assert pad_ok(2304, 8192, 4, 4, True, 1, 512, 64)   # g = 16
+    assert pad_ok(1280, 1024, 4, 4, True, 1, 512, 64)   # g = 16
+    assert not pad_ok(1152, 2048, 4, 4, True, 1, 512, 64)  # g = 8
+    assert not pad_ok(2176, 8704, 4, 4, True, 1, 512, 64)  # g = 8
+    assert not pad_ok(1040, 2048, 4, 4, True, 1, 512, 64)  # g = 1
+    assert not pad_ok(3001, 4096, 4, 4, True, 1, 512, 64)
+    assert pad_ok(512, 1024, 4, 4, True, 1, 256, 32)    # g = 32
+    assert not pad_ok(512, 640, 4, 4, True, 1, 256, 32)  # n < 768
+    assert not pad_ok(768, 1024, 4, 4, True, 1, 256, 32)  # g = 16
+    assert not pad_ok(512, 512, 4, 4, True, 1, 256, 16)   # narrow-n tile
+    assert pad_ok(1024, 512, 4, 4, True, 1, 512, 64)      # 512-col corner
+    assert not pad_ok(2048, 384, 4, 4, True, 1, 1024, 8)  # narrow-n tile
+    assert not pad_ok(1024, 1024, 4, 4, True, 2, 512, 64)  # slabbed
+    assert not pad_ok(1024, 1024, 4, 4, False, 1, 512, 64)  # unfolded
+    assert not pad_ok(1024, 1024, 4, 2, True, 1, 512, 64)  # cast
+    assert not pad_ok(1024, 1024, 2, 2, True, 1, 512, 64)  # 16-bit
+    assert not pad_ok(1024, 1024, 8, 8, True, 1, 512, 64)  # f64
 
 
 def test_t2d_rows_kernel_bits():
@@ -740,3 +769,46 @@ def test_t2d_16bit_tile_slabbed():
                 out = base.transpose(-1, -2).contiguous()
             assert torch.equal(_bits(out),
                                _bits(base.transpose(-1, -2).contiguous()))
+
+
+def test_t2d_f32_padded_tile_bits():
+    """wave237's padded-source f32 tile through both public entries, bit for bit.
+
+    g = gcd(m/16, 256) >= 16 on the 512x64 tile and g = 32 on the 256x32 tile
+    (m = 512, n >= 768) take the pad copy; g <= 8, the narrow-n tiles and a
+    slabbed plane keep the plain tile.  Every source carries NaN, inf, -inf
+    and -0.
+    """
+    padded = [(1024, 1024), (1024, 1025), (1024, 513), (1024, 512),
+              (1280, 1024), (1280, 1025), (2304, 1024), (512, 768),
+              (512, 1024), (512, 1536)]
+    plain = [(1152, 1024), (1040, 1024), (768, 1024), (2048, 384),
+             (512, 512), (1024, 117)]
+    for m, n in padded:
+        tm, tn = sm_copy._t2d_tile(m, n, 4, True, 4)
+        assert sm_copy._t2d_pad_ok(m, n, 4, 4, True, 1, tm, tn), (m, n)
+    for m, n in plain:
+        tm, tn = sm_copy._t2d_tile(m, n, 4, True, 4)
+        assert not sm_copy._t2d_pad_ok(m, n, 4, 4, True, 1, tm, tn), (m, n)
+    for m, n in padded + plain:
+        base = _src((n, m), F32)          # dense (N, M)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "dst")
+        with flag_gems.use_gems():
+            out = base.t().contiguous()
+        assert torch.equal(_bits(out), _bits(base.t().contiguous())), (
+            m, n, "src")
+    # a slabbed plane keeps the plain folded tile (the padded route is 2-D)
+    s, m, n = 2, 1024, 1024
+    base = _src((s, n, m), F32)
+    dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+    ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+    ref.copy_(base)
+    assert sm_copy._t2d_plan(dst, base) == (s, m, n)
+    with flag_gems.use_gems():
+        dst.zero_()
+        dst.copy_(base)
+    assert torch.equal(_bits(dst), _bits(ref))

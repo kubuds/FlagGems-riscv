@@ -297,6 +297,31 @@ def copy_t2d_kernel(sp, dp, M, N, NT, TM: tl.constexpr, TN: tl.constexpr,
 
 @libentry()
 @triton.jit
+def copy_t2d_pad_kernel(sp, dp, M, N, SM, TM: tl.constexpr, TN: tl.constexpr):
+    """Transpose a dense (M, N) destination out of a padded dense source.
+
+    Same tile as copy_t2d_kernel, but the source row stride is SM instead of
+    M.  wave237: a dense f32 source whose rows start on the same L1/L2 sets
+    (row stride a multiple of 16 cache lines) loses up to 2x; the caller
+    copies the source into a buffer whose row stride is round_up(M, TM) + 16
+    elements (one 64 B line, an odd line stride) and padded to whole tile
+    blocks on both axes, then passes that buffer here.  Two-dimensional only.
+    """
+    pn = tl.program_id(0)
+    pm = tl.program_id(1)
+    ms = pm * TM + tl.arange(0, TM)
+    ns = pn * TN + tl.arange(0, TN)
+    mm = ms < M
+    nm = ns < N
+    v = tl.load(sp + ns[:, None] * SM + ms[None, :],
+                mask=nm[:, None] & mm[None, :])
+    vt = tl.trans(v)
+    tl.store(dp + ms[:, None] * N + ns[None, :], vt,
+             mask=mm[:, None] & nm[None, :])
+
+
+@libentry()
+@triton.jit
 def copy_t2d_rows_kernel(sp, dp, M, N, BM: tl.constexpr, BN: tl.constexpr):
     """Transpose a dense (M, N) matrix into its (N, M) view, row by row.
 
@@ -562,6 +587,42 @@ def _t2d_tile(m, n, esz, fold=True, desz=None):
     return min(256, triton.next_power_of_2(m)), min(32, triton.next_power_of_2(n))
 
 
+# wave237: the f32 tile's load side aliases when the dense source rows are a
+# multiple of 16 cache lines apart (g = gcd(m/16, 256) >= 16): every row of the
+# (TN, TM) block starts on the same L1 (256 sets) and L2 (4096 sets) sets, and
+# the 2-D block reads at 1.8-2.6 GB/s instead of 3.0-3.3.  Padding the source
+# rows by 16 f32 (one 64 B line, SM = round_up(m, TM) + 16, an odd line stride
+# when g >= 16) and transposing from that copy fixes it.  Measured on the
+# board, interleaved, min of 4-5 (ms, shipped tile -> pad copy + padded tile):
+#   1024x1024 4.51 -> 3.23 (1.40x), 1024x2048 8.84 -> 6.15, 1536x1536 9.17 ->
+#   6.93, 2048x1024 8.85 -> 6.21, 2048x2048 17.35 -> 12.05, 2048x4096 34.4 ->
+#   23.9, 2304x8192 75.2 -> 60.2 (1.25x), 2560x2048 20.0 -> 14.9, 3072x3072
+#   38.7 -> 26.3, 4096x2048 34.3 -> 23.3, 4096x4096 68.5 -> 46.9 (1.46x),
+#   4096x8192 164 -> 99 (1.66x), 8192x8192 405 -> 201 (2.01x), 1024x513
+#   3.26 -> 2.45, 1280x513 4.49 -> 3.62, 1280x1024 5.79 -> 4.60,
+#   1024x512 2.32 -> 1.81.
+# g <= 8 does not repay the pad copy (the rows kernel already breaks even
+# there): 1152x2048 7.87 -> 8.60 (0.91x), 1408x1024 4.18 -> 4.69, 1088x2048
+# 7.55 -> 8.45, 1056x2048 7.25 -> 8.39, 1040x2048 7.60 -> 8.33, 2176x4096
+# 26.3 -> 28.6, 2176x8704 58.1 -> 62.3, 3001x4096 30.3 -> 39.8, 4100x4096
+# 47.9 -> 52.8.
+# The 256x32 default tile also gains when its rows are 32 lines apart (m =
+# 512, g = 32) and n >= 768: 512x768 2.82 -> 1.52, 512x1024 3.77 -> 2.00,
+# 512x1536 5.47 -> 2.75 (1.85-1.99x); 512x512 is narrow-n (256x16) and keeps
+# its tile, and 768x1024/768x2048 (g = 16) lose 0.90-0.92x.  Slabs, casts,
+# 16-bit, f64, the narrow-n tiles and the rows route are untouched.
+_T2D_PAD = 16
+
+
+def _t2d_pad_ok(m, n, esz, desz, fold, slabs, tm, tn):
+    if esz != 4 or desz != 4 or not fold or slabs != 1 or m % 16:
+        return False
+    g = gcd(m * 4 // 64, 256)
+    if tm == 512 and tn == 64:
+        return g >= 16
+    return tm == 256 and tn == 32 and g >= 32 and n >= 768
+
+
 def _t2d_launch(sp, dp, slabs, m, n):
     """sp: dense (slabs?, N, M); dp: (slabs?, N, M), dense or stride (1, N)."""
     esz = sp.element_size()
@@ -585,6 +646,21 @@ def _t2d_launch(sp, dp, slabs, m, n):
         return
     fold = _t2d_fold(slabs, m, n)
     tm, tn = _t2d_tile(m, n, esz, fold, dp.element_size())
+    if _t2d_pad_ok(m, n, esz, dp.element_size(), fold, slabs, tm, tn):
+        nt = triton.cdiv(n, tn)
+        mt = triton.cdiv(m, tm)
+        # Round both axes up to the tile.  The masked lanes of the last block
+        # still compute an address: on the padded source they must stay inside
+        # the buffer (an m = 4096, n = 4100 tail read past the allocation
+        # segfaulted inside the spine launcher).  The +16 keeps the row stride
+        # one 64 B line above a multiple of 16 lines, so the lines stay odd.
+        sm = mt * tm + _T2D_PAD
+        pad = torch.empty((nt * tn, sm), dtype=sp.dtype, device=sp.device)
+        pad[:n, :m].copy_(sp.reshape(n, m))
+        with torch_device_fn.device(dp.device):
+            copy_t2d_pad_kernel[(nt, mt, 1)](
+                pad, dp, m, n, sm, TM=tm, TN=tn)
+        return
     mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
     grid = (nt * slabs, mt, 1) if fold else (slabs, mt, nt)
     with torch_device_fn.device(dp.device):
