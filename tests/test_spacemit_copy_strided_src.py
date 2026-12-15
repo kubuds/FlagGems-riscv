@@ -476,10 +476,15 @@ def test_t2d_launch_gates():
     # rows; at g = gcd(m*4/64, 256) >= 64 the (32, 256) launch collapses
     assert sm_copy._t2d_rows_cfg(128, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(512, 4) == (32, 256)
-    assert sm_copy._t2d_rows_cfg(768, 4) == (32, 256)
-    assert sm_copy._t2d_rows_cfg(1536, 4) == (32, 256)
-    assert sm_copy._t2d_rows_cfg(1024, 4) == (128, 128)   # 64 lines apart
-    assert sm_copy._t2d_rows_cfg(2048, 4) == (128, 64)    # 128 lines apart
+    # wave239: g >= 16 and m >= 768 also take BM = m/4 (BN 64 at g = 16/128,
+    # 128 at g = 32/64); m = 256/512 keep the old launch
+    assert sm_copy._t2d_rows_cfg(256, 4) == (32, 256)
+    assert sm_copy._t2d_rows_cfg(768, 4) == (192, 64)
+    assert sm_copy._t2d_rows_cfg(1024, 4) == (256, 128)   # 64 lines apart
+    assert sm_copy._t2d_rows_cfg(1280, 4) == (320, 64)
+    assert sm_copy._t2d_rows_cfg(1536, 4) == (384, 128)
+    assert sm_copy._t2d_rows_cfg(1792, 4) == (448, 64)
+    assert sm_copy._t2d_rows_cfg(2048, 4) == (512, 64)    # 128 lines apart
     # wave236: g = 8 takes BN = 64 and four equal row blocks (BM = m/4);
     # m = 128 keeps the old launch, and the gate is open past m = 1024
     assert sm_copy._t2d_rows_cfg(128, 4) == (32, 256)
@@ -519,23 +524,32 @@ def test_t2d_launch_gates():
     assert not pad_ok(1024, 1024, 2, 2, True, 1, 512, 64)  # 16-bit n < 2048
     assert not pad_ok(1024, 1024, 8, 8, True, 1, 512, 64)  # f64
     # wave238: 16-bit gates -- m >= 2048 n >= 192, m = 1024 n >= 2048;
-    # 512, 1536 and g <= 8 stay plain
+    # wave239: m = 1536 joins at n >= 2048, m = 512 at n >= 4096 (2-D, g_n >= 32)
     assert pad_ok(2048, 256, 2, 2, True, 1, 512, 64)
     assert pad_ok(2048, 8192, 2, 2, True, 1, 512, 64)
     assert not pad_ok(2048, 128, 2, 2, True, 1, 512, 64)   # n < 192
     assert pad_ok(1024, 2048, 2, 2, True, 1, 512, 16)
     assert not pad_ok(1024, 1792, 2, 2, True, 1, 512, 16)
-    assert not pad_ok(512, 1024, 2, 2, True, 1, 256, 32)   # m = 512 plain
-    assert not pad_ok(512, 8192, 2, 2, True, 1, 256, 32)
-    assert not pad_ok(1536, 8192, 2, 2, True, 1, 256, 32)
+    assert pad_ok(1536, 2048, 2, 2, True, 1, 256, 32)
+    assert not pad_ok(1536, 1792, 2, 2, True, 1, 256, 32)
+    assert pad_ok(512, 4096, 2, 2, True, 1, 256, 32)
+    assert pad_ok(512, 8192, 2, 2, True, 1, 256, 32)
+    assert not pad_ok(512, 1024, 2, 2, True, 1, 256, 32)
+    assert not pad_ok(512, 2048, 2, 2, True, 1, 256, 32)   # n < 4096
+    assert not pad_ok(512, 4608, 2, 2, True, 1, 256, 32)   # g_n = 16
     assert not pad_ok(768, 8192, 2, 2, True, 1, 256, 64)   # g = 8
     assert not pad_ok(2304, 8192, 2, 2, True, 1, 512, 64)  # g = 8
     assert pad_ok(1024, 2048, 2, 2, True, 2, 512, 16)      # slabbed
     assert pad_ok(2048, 512, 2, 2, True, 2, 512, 64)       # slabbed
+    assert pad_ok(1536, 4096, 2, 2, True, 2, 256, 32)      # slabbed 1536
     assert not pad_ok(512, 2048, 2, 2, True, 2, 256, 32)   # slabbed m=512
+    assert not pad_ok(512, 4096, 2, 2, True, 2, 256, 32)
     assert not pad_ok(2048, 512, 2, 2, False, 2, 512, 64)  # unfolded
     assert sm_copy._t2d_pad_tile(2048, 512, 2) == (512, 64)
-    assert sm_copy._t2d_pad_tile(1024, 2048, 2) == (512, 64)
+    assert sm_copy._t2d_pad_tile(1024, 2048, 2) == (128, 256)
+    assert sm_copy._t2d_pad_tile(2048, 2560, 2) == (512, 64)   # g_n = 16
+    assert sm_copy._t2d_pad_tile(1536, 2048, 2) == (128, 256)
+    assert sm_copy._t2d_pad_tile(512, 4096, 2) == (128, 256)
     assert sm_copy._t2d_pad_tile(2048, 512, 4) is None
 
 
@@ -571,17 +585,19 @@ def test_t2d_rows_public_entries():
 
 
 def test_t2d_rows_wide_m_bits():
-    """wave234's wide-m rows launches through both public entries, bit for bit.
+    """wave234/239's wide-m rows launches through both public entries, bit for bit.
 
     At m = 1024 and 2048 the source rows are 64 and 128 L1 lines apart, so the
     256-lane launch that the tall shapes use puts every lane on four sets; the
-    rule narrows BN to 128 and 64.  Every source carries NaN, inf, -inf and -0.
+    rule narrows BN and takes BM = m/4 from m = 768.  Every source carries NaN,
+    inf, -inf and -0.
     """
-    for m, n in ((1024, 4096), (1024, 8192), (1280, 5120), (2048, 8192)):
-        if m in (1024, 2048):
-            assert sm_copy._t2d_rows_cfg(m, 4)[1] < 256
-        else:
-            assert sm_copy._t2d_rows_cfg(m, 4) == (32, 256)
+    expect = {
+        (1024, 4096): (256, 128), (1024, 8192): (256, 128),
+        (1280, 5120): (320, 64), (2048, 8192): (512, 64),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
         base = _src((n, m), F32)          # dense (N, M)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
         ref = torch.empty_strided((n, m), (1, n), dtype=F32)
@@ -879,16 +895,17 @@ def test_t2d_f32_padded_slab_bits():
 
 
 def test_t2d_16bit_padded_tile_bits():
-    """wave238's 16-bit padded route through both public entries, bit for bit.
+    """wave238/239's 16-bit padded route through both public entries, bit for bit.
 
-    m >= 2048 opens at g >= 16 and n >= 192, m = 1024 at n >= 2048; 1536,
-    g <= 8, m = 512 and the small-n shapes keep the plain tile.  Slabbed
-    16-bit follows the m = 1024 / m >= 2048 classes.  Every source carries
-    NaN, inf, -inf and -0.
+    m >= 2048 opens at g >= 16 and n >= 192, m = 1024/1536 at n >= 2048, m = 512
+    at n >= 4096 with g_n >= 32 (2-D only); g <= 8 and the small-n shapes keep
+    the plain tile.  Slabbed 16-bit follows the m = 1024/1536/m >= 2048 classes.
+    Every source carries NaN, inf, -inf and -0.
     """
-    padded = [(2048, 256), (2048, 1024), (4096, 512), (1024, 2048)]
-    plain = [(1536, 2048), (768, 2048), (1024, 1536), (512, 1024),
-             (512, 2048), (2048, 128)]
+    padded = [(2048, 256), (2048, 1024), (4096, 512), (1024, 2048),
+              (1536, 2048), (2048, 2304), (512, 4096), (512, 8192)]
+    plain = [(1536, 1792), (768, 2048), (1024, 1536), (512, 1024),
+             (512, 2048), (512, 4608), (2048, 128)]
     for dt in (F16, BF16):
         for m, n in padded:
             tm, tn = sm_copy._t2d_tile(m, n, 2, True, 2)
@@ -907,8 +924,8 @@ def test_t2d_16bit_padded_tile_bits():
                 out = base.t().contiguous()
             assert torch.equal(_bits(out), _bits(base.t().contiguous())), (
                 dt, m, n, "src")
-        # slabbed: the m = 1024 and m >= 2048 classes pad, m = 512 stays plain
-        for s, m, n in ((2, 2048, 512), (2, 1024, 2048)):
+        # slabbed: the m = 1024/1536 and m >= 2048 classes pad, m = 512 stays plain
+        for s, m, n in ((2, 2048, 512), (2, 1024, 2048), (2, 1536, 4096)):
             tm, tn = sm_copy._t2d_tile(m, n, 2, True, 2)
             assert sm_copy._t2d_pad_ok(m, n, 2, 2, True, s, tm, tn), (s, m, n)
             base = _src((s, n, m), dt)
@@ -927,3 +944,5 @@ def test_t2d_16bit_padded_tile_bits():
                                    dt, s, m, n, "src")
         tm, tn = sm_copy._t2d_tile(512, 2048, 2, True, 2)
         assert not sm_copy._t2d_pad_ok(512, 2048, 2, 2, True, 2, tm, tn)
+        tm, tn = sm_copy._t2d_tile(512, 8192, 2, True, 2)
+        assert not sm_copy._t2d_pad_ok(512, 8192, 2, 2, True, 2, tm, tn)

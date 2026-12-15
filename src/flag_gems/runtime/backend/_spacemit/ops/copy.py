@@ -473,11 +473,23 @@ def _t2d_rows_ok(m, n, esz=4):
     return m <= 1024 or _t2d_rows_g(m, esz) >= 8
 
 
+# wave239: the g >= 16 launches also want four equal row blocks once m >= 768.
+# Measured at the public entry, interleaved A/B, min of 15 (ms, shipped ->
+# this rule): 768x3072 8.93 -> 8.27 (1.08), 768x8192 23.16 -> 21.51, 1024x8192
+# 32.04 -> 31.25 (1.02, BN = 128), 1280x5120 24.09 -> 21.29 (1.13), 1280x8192
+# 38.19 -> 33.84, 1536x6144 34.64 -> 31.68 (1.09), 1536x8192 46.65 -> 42.12
+# (1.11), 1792x7168 46.90 -> 40.77 (1.15), 1792x8192 53.17 -> 46.57, 2048x8192
+# 67.23 -> 61.60 (1.09); slabbed follows: 2x1280x5120 1.13, 2x1536x6144 1.11,
+# 2x1792x7168 1.14, 2x2048x8192 1.10.  BN = 128 at g = 32/64 and 64 at
+# g = 16/128; BM = m/2 loses (0.58-0.61) and so does m/4 at m = 256/512 (256x8192
+# 4.02 -> 8.28, 512x8192 11.11 -> 16.12), so the branch starts at m = 768.
 def _t2d_rows_cfg(m, esz):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     g = _t2d_rows_g(m, esz)
     if g == 8 and m >= 384:
         return m // 4, 64
+    if g >= 16 and m >= 768:
+        return m // 4, (128 if g in (32, 64) else 64)
     bn = min(_T2D_ROWS_BN, max(32, _T2D_ROWS_ELEMS // g))
     return (128 if bn < _T2D_ROWS_BN else _T2D_ROWS_BM), bn
 
@@ -652,6 +664,19 @@ _T2D_PAD = 16
 #     m = 512 is not taken (2x512x2048 2.68 -> 2.67).
 # The 16-bit padded tile is 512x64 for every class taken (within 2% of
 # 128x128 on the m >= 1024 shapes measured).
+# wave239: the padded 16-bit tile 512x64 is not the only tile.  128x256 (the
+# same 64 KB of halves) is 1.02-1.16x faster on the padded source when the
+# destination row stride is a multiple of 2 KB (gcd(n/32, 256) >= 32) and
+# n >= 2048; at g_n <= 16 it loses badly (1536x2304 0.83, 2048x2560 0.86,
+# both g_n <= 16) so those n keep 512x64.  m = 1536 joins at
+# n >= 2048 (512x64 1.03-1.07, 128x256 1.07-1.16: 1536x2048 1.07, 1536x3072
+# 1.09, 1536x4096 1.10, 1536x5120 1.09, 1536x6144 1.11, 1536x7168 1.12,
+# 1536x8192 1.16), and m = 512 at n >= 4096 with g_n >= 32: 512x4096 1.00-1.48,
+# 512x5120 1.06, 512x6144 1.08, 512x7168 1.35, 512x8192 1.11-1.41 (bf16 1.30
+# at 4096, 1.18 at 8192).  The 512x64 padded tile collapses on m = 512
+# (0.36-0.47) and slabbed m = 512 stays plain (2x512x4096 0.95, 2x512x8192
+# 1.07).  Already-padded classes gain 128x256 on big n: 2048x8192 1.06-1.08,
+# 4096x8192 1.07, 2560x8192 1.07, 1024x8192 1.05, 2048x2048 1.02.
 _T2D_PAD16 = 32
 
 
@@ -672,13 +697,19 @@ def _t2d_pad_ok(m, n, esz, desz, fold, slabs, tm, tn):
             return False
         if m >= 2048:
             return n >= 192
-        return m == 1024 and n >= 2048
+        if m in (1024, 1536):
+            return n >= 2048
+        if m == 512:
+            return slabs == 1 and n >= 4096 and gcd(n // 32, 256) >= 32
+        return False
     return False
 
 
 def _t2d_pad_tile(m, n, esz):
     """Tile of the padded 16-bit route; f32 keeps the plain path's tile."""
     if esz == 2:
+        if n >= 2048 and gcd(n // 32, 256) >= 32:
+            return (128, 256)
         return (512, 64)
     return None
 
