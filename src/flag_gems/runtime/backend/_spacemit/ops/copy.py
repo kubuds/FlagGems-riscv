@@ -752,12 +752,29 @@ def _t2d_pad_ok(m, n, esz, desz, fold, slabs, tm, tn):
     return False
 
 
+# wave241: the f32 padded route also wants 256x128 when the destination row
+# stride is a multiple of 2 KB (n % 512 == 0, n >= 1024), the same condition
+# wave239 found on the 16-bit padded route.  Public entry, interleaved A/B,
+# min of 15 (ms, pad 512x64/256x32 -> pad 256x128): 1024x1024 3.12 -> 3.09,
+# 1024x2048 5.92 -> 5.80, 2048x1024 6.08 -> 5.80, 2048x2048 11.67 -> 11.12,
+# 2304x8192 51.7 -> 47.7 (1.08x), 3072x3072 24.3 -> 23.8, 4096x4096 43.4 ->
+# 41.3 (1.05x), 4096x8192 87.3 -> 83.6 (1.04x), 512x1024 1.94 -> 1.76 (1.11x),
+# 512x1536 2.68 -> 2.35 (1.14x), 2x1024x1024 1.02, 2x2048x2048 23.6 -> 22.1
+# (1.07x), 2x2048x4096 1.06, 2x4096x4096 1.06, 4x1024x1024 1.01, 3x1536x4096
+# 1.04.  Widths that are 128 multiples but not 2 KB rows lose 0.89-0.90x
+# (1024x1280, 2048x1280, 2x1024x1280, 1024x1152) and n < 1024 loses 0.64-0.97x
+# (1024x512, 1024x513, 2x1024x513, 512x768), so the gate keeps the 512x64 /
+# 256x32 tile there.  128x256 was rejected: it loses at n = 513 (0.68) and
+# 2x2048x512 (0.61).  Direct kernel sweep (min of 7) shows 256x128 and 128x256
+# 1.03-1.08x ahead of 512x64 on the same big shapes.
 def _t2d_pad_tile(m, n, esz):
-    """Tile of the padded 16-bit route; f32 keeps the plain path's tile."""
+    """Tile of the padded route: 16-bit (wave239), f32 2 KB rows (wave241)."""
     if esz == 2:
         if n >= 2048 and gcd(n // 32, 256) >= 32:
             return (128, 256)
         return (512, 64)
+    if esz == 4 and n >= 1024 and n % 512 == 0:
+        return (256, 128)
     return None
 
 

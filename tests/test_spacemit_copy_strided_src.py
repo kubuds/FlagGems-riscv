@@ -559,7 +559,19 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_pad_tile(2048, 2560, 2) == (512, 64)   # g_n = 16
     assert sm_copy._t2d_pad_tile(1536, 2048, 2) == (128, 256)
     assert sm_copy._t2d_pad_tile(512, 4096, 2) == (128, 256)
+    # wave241: f32 padded route takes 256x128 when the destination row stride
+    # is a multiple of 2 KB (n % 512 == 0, n >= 1024); otherwise the plain
+    # path's tile
     assert sm_copy._t2d_pad_tile(2048, 512, 4) is None
+    assert sm_copy._t2d_pad_tile(1024, 513, 4) is None
+    assert sm_copy._t2d_pad_tile(1024, 1152, 4) is None      # 128 x 9
+    assert sm_copy._t2d_pad_tile(1024, 1280, 4) is None      # 128 x 10
+    assert sm_copy._t2d_pad_tile(512, 768, 4) is None        # n < 1024
+    assert sm_copy._t2d_pad_tile(1024, 1024, 4) == (256, 128)
+    assert sm_copy._t2d_pad_tile(512, 1024, 4) == (256, 128)
+    assert sm_copy._t2d_pad_tile(1536, 1536, 4) == (256, 128)
+    assert sm_copy._t2d_pad_tile(2048, 1024, 4) == (256, 128)
+    assert sm_copy._t2d_pad_tile(4096, 8192, 4) == (256, 128)
 
 
 def test_t2d_rows_kernel_bits():
@@ -983,3 +995,48 @@ def test_t2d_swap_address_orientation_bits():
         with flag_gems.use_gems():
             out = base.t().to(ddt)
         assert torch.equal(_bits(out), _bits(ref_src)), (sdt, ddt, "src")
+
+
+def test_t2d_f32_pad_tile_256x128_bits():
+    """wave241: the f32 padded route's 256x128 tile (2 KB destination rows),
+    bit for bit through both public entries.  Widths that are not 2 KB rows
+    (1152, 1280) keep the old tile.  Every source carries NaN, inf, -inf, -0.
+    """
+    tiles = [(1024, 1024), (512, 1024), (2048, 1024), (2048, 2048),
+             (512, 1536), (1024, 2048), (1536, 1536)]
+    for m, n in tiles:
+        tm, tn = sm_copy._t2d_tile(m, n, 4, True, 4)
+        assert sm_copy._t2d_pad_ok(m, n, 4, 4, True, 1, tm, tn), (m, n)
+        assert sm_copy._t2d_pad_tile(m, n, 4) == (256, 128), (m, n)
+    for m, n in tiles:
+        base = _src((n, m), F32)          # dense (N, M)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "dst")
+        with flag_gems.use_gems():
+            out = base.t().contiguous()
+        assert torch.equal(_bits(out), _bits(base.t().contiguous())), (
+            m, n, "src")
+    # slabbed planes take the same tile; 1152/1280 widths keep the old one
+    for s, m, n, tile in ((2, 1024, 1024, (256, 128)),
+                          (2, 2048, 2048, (256, 128)),
+                          (2, 1024, 1280, None)):
+        base = _src((s, n, m), F32)
+        dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+        ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+        ref.copy_(base)
+        assert sm_copy._t2d_plan(dst, base) == (s, m, n)
+        tm, tn = sm_copy._t2d_tile(m, n, 4, True, 4)
+        assert sm_copy._t2d_pad_ok(m, n, 4, 4, True, s, tm, tn), (s, m, n)
+        assert sm_copy._t2d_pad_tile(m, n, 4) == tile, (s, m, n)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (s, m, n, "dst")
+        with flag_gems.use_gems():
+            out = base.transpose(-1, -2).contiguous()
+        assert torch.equal(_bits(out),
+                           _bits(base.transpose(-1, -2).contiguous())), (
+                               s, m, n, "src")
