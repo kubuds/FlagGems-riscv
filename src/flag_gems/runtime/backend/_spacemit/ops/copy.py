@@ -305,7 +305,9 @@ def copy_t2d_pad_kernel(sp, dp, M, N, SM, TM: tl.constexpr, TN: tl.constexpr):
     (row stride a multiple of 16 cache lines) loses up to 2x; the caller
     copies the source into a buffer whose row stride is round_up(M, TM) + 16
     elements (one 64 B line, an odd line stride) and padded to whole tile
-    blocks on both axes, then passes that buffer here.  Two-dimensional only.
+    blocks on both axes, then passes that buffer here.  wave238: the same
+    padding also breaks the 16-bit alias (32 B line step, pad by 32 halfs) and
+    is launched one slab at a time out of a single padded slab buffer.
     """
     pn = tl.program_id(0)
     pm = tl.program_id(1)
@@ -613,14 +615,72 @@ def _t2d_tile(m, n, esz, fold=True, desz=None):
 # 16-bit, f64, the narrow-n tiles and the rows route are untouched.
 _T2D_PAD = 16
 
+# wave238: the same pad two-pass pays on folded slabbed f32 planes and on
+# 16-bit 2-D planes.  Slabbed f32 (one slab buffer, one launch per slab;
+# interleaved A/B, min of 15, ms shipped tile -> pad): 2x4096x4096 138.9 ->
+# 99.1 (1.40x), 2x2048x2048 34.7 -> 25.9, 2x1024x1024 8.7 -> 7.3, 4x1024x1024
+# 17.2 -> 14.8, 3x1536x4096 71.8 -> 57.8, 2x2048x4096 69.0 -> 50.3,
+# 2x4096x2048 67.7 -> 50.1, 2x1024x512 4.5 -> 4.0, 2x2048x512 8.8 -> 6.9,
+# 2x1024x513 9.3 -> 5.3, 2x6144x6144 308 -> 216.  Only the 512x64 class
+# (g >= 16) is taken: the 256x32 slabbed class loses (4x512x2048 11.8 ->
+# 16.1, 2x512x2048 5.8 -> 7.9) and folded/unfolded slabs do not differ.
+#
+# 16-bit (element 2 B, source row stride m/32 lines): g = gcd(m/32, 256) is
+# the L1 set stride again, and the pad is one full 64 B line = 32 halfs
+# (round_up(m, TM) + 32 keeps the line stride odd).  Measured interleaved A/B,
+# min of 15 (ms, shipped tile -> padded tile):
+#   m >= 2048, g >= 16 (512x64 padded tile): 2048x8192 57.5 -> 32.5,
+#     4096x8192 114.7 -> 63.6, 8192x8192 232 -> 129, 2560x8192 59.9 -> 39.1,
+#     3584x8192 84.0 -> 54.5, 6144x8192 169 -> 98.2, 2048x256 2.14 -> 1.37,
+#     2048x192 2.09 -> 1.29, 2048x224 2.11 -> 1.40, 4096x256 4.11 -> 2.36,
+#     2048x512 3.74 -> 2.28; 2048x128 ties (1.25 -> 1.24), so n starts at 192.
+#     m = 1536 (the 256x32 tile, 48-line stride) only gets 1.02-1.10x and is
+#     left on the plain tile; g <= 8 loses: 640x8192 6.1 -> 6.5, 768x8192
+#     7.4 -> 7.9, 896x8192 8.6 -> 12.7, 1280x8192 18.0 -> 19.0, 1792x8192
+#     25.9 -> 26.7, 2304x8192 35.4 -> 34.8.
+#   m = 1024 (shipped 512x16), n >= 2048: 1024x8192 22.3 -> 15.3,
+#     1024x4096 11.2 -> 7.7, 1024x2048 5.64 -> 4.06 (1.39x); n = 1792 loses
+#     3.14 -> 3.54 and n = 1536 loses 2.95 -> 3.16.
+#   m = 512 (shipped 256x32) does not repay the pad at the public entry:
+#     512x1024 0.77 -> 1.09 (0.70x), 512x2048 1.35 -> 1.65 (0.82x), 512x8192
+#     5.68 -> 5.23 (1.09x), so it stays on the plain tile (a direct-launch
+#     probe had shown 512x1024 1.84 -> 1.00, which the public entry did not
+#     reproduce).
+#   slabs follow the m = 1024 / m >= 2048 classes (2x1024x8192 43.9 -> 30.5,
+#     2x2048x4096 57.2 -> 31.4, 4x1024x4096 44.1 -> 31.5, 2x4096x4096 115 ->
+#     63.2, 3x2048x4096 85.0 -> 47.1, 2x1024x2048 11.3 -> 8.2); slabbed
+#     m = 512 is not taken (2x512x2048 2.68 -> 2.67).
+# The 16-bit padded tile is 512x64 for every class taken (within 2% of
+# 128x128 on the m >= 1024 shapes measured).
+_T2D_PAD16 = 32
+
 
 def _t2d_pad_ok(m, n, esz, desz, fold, slabs, tm, tn):
-    if esz != 4 or desz != 4 or not fold or slabs != 1 or m % 16:
+    if not fold or esz != desz:
         return False
-    g = gcd(m * 4 // 64, 256)
-    if tm == 512 and tn == 64:
-        return g >= 16
-    return tm == 256 and tn == 32 and g >= 32 and n >= 768
+    if esz == 4:
+        if m % 16:
+            return False
+        g = gcd(m * 4 // 64, 256)
+        if slabs != 1:
+            return tm == 512 and tn == 64 and g >= 16
+        if tm == 512 and tn == 64:
+            return g >= 16
+        return tm == 256 and tn == 32 and g >= 32 and n >= 768
+    if esz == 2:
+        if m % 32 or gcd(m // 32, 256) < 16:
+            return False
+        if m >= 2048:
+            return n >= 192
+        return m == 1024 and n >= 2048
+    return False
+
+
+def _t2d_pad_tile(m, n, esz):
+    """Tile of the padded 16-bit route; f32 keeps the plain path's tile."""
+    if esz == 2:
+        return (512, 64)
+    return None
 
 
 def _t2d_launch(sp, dp, slabs, m, n):
@@ -647,19 +707,29 @@ def _t2d_launch(sp, dp, slabs, m, n):
     fold = _t2d_fold(slabs, m, n)
     tm, tn = _t2d_tile(m, n, esz, fold, dp.element_size())
     if _t2d_pad_ok(m, n, esz, dp.element_size(), fold, slabs, tm, tn):
-        nt = triton.cdiv(n, tn)
-        mt = triton.cdiv(m, tm)
+        ptm, ptn = _t2d_pad_tile(m, n, esz) or (tm, tn)
+        padw = _T2D_PAD16 if esz == 2 else _T2D_PAD
+        nt = triton.cdiv(n, ptn)
+        mt = triton.cdiv(m, ptm)
         # Round both axes up to the tile.  The masked lanes of the last block
         # still compute an address: on the padded source they must stay inside
         # the buffer (an m = 4096, n = 4100 tail read past the allocation
-        # segfaulted inside the spine launcher).  The +16 keeps the row stride
+        # segfaulted inside the spine launcher).  The pad keeps the row stride
         # one 64 B line above a multiple of 16 lines, so the lines stay odd.
-        sm = mt * tm + _T2D_PAD
-        pad = torch.empty((nt * tn, sm), dtype=sp.dtype, device=sp.device)
-        pad[:n, :m].copy_(sp.reshape(n, m))
+        sm = mt * ptm + padw
+        pad = torch.empty((nt * ptn, sm), dtype=sp.dtype, device=sp.device)
         with torch_device_fn.device(dp.device):
-            copy_t2d_pad_kernel[(nt, mt, 1)](
-                pad, dp, m, n, sm, TM=tm, TN=tn)
+            if slabs == 1:
+                pad[:n, :m].copy_(sp.reshape(n, m))
+                copy_t2d_pad_kernel[(nt, mt, 1)](
+                    pad, dp, m, n, sm, TM=ptm, TN=ptn)
+            else:
+                # One padded slab buffer, one launch per slab: the plane is
+                # exactly the padded shape and dp[k] already points at slab k.
+                for k in range(slabs):
+                    pad[:n, :m].copy_(sp[k])
+                    copy_t2d_pad_kernel[(nt, mt, 1)](
+                        pad, dp[k], m, n, sm, TM=ptm, TN=ptn)
         return
     mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
     grid = (nt * slabs, mt, 1) if fold else (slabs, mt, nt)
