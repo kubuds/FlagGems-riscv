@@ -71,6 +71,15 @@ buffer, one launch per slab; 2x4096x4096 138.9 -> 99.1 ms, 4x1024x1024
 m >= 2048 with g = gcd(m/32, 256) >= 16 and n >= 192 (2048x8192 57.5 ->
 32.5), m = 1024 with n >= 2048 (22.3 -> 15.3); 1536, g <= 8 and m = 512 keep
 the plain tile.
+
+wave240: both tile kernels load the block already in the destination
+orientation (TM rows of TN strided source elements) and store it
+row-contiguously instead of loading row-contiguously and calling tl.trans;
+the swap removes the backend's scratch-buffer transpose (four scalar memory
+ops per element -> two) and measures 1.09-1.41x at the public entry
+(4096x8192 f32 102.3 -> 89.5, 1152x2048 f32 8.0 -> 5.7, 4096x8192 f16
+61.0 -> 55.9, 2304x8192 f16 35.96 -> 30.44).  The f64 -> f16/bf16 cast keeps
+the old orientation (contiguous f64 load is 1.5x faster there).
 """
 
 import importlib
@@ -479,11 +488,11 @@ def test_t2d_launch_gates():
     # wave239: g >= 16 and m >= 768 also take BM = m/4 (BN 64 at g = 16/128,
     # 128 at g = 32/64); m = 256/512 keep the old launch
     assert sm_copy._t2d_rows_cfg(256, 4) == (32, 256)
-    assert sm_copy._t2d_rows_cfg(768, 4) == (192, 64)
+    assert sm_copy._t2d_rows_cfg(768, 4) == (192, 32)    # 48 lines apart, g = 16
     assert sm_copy._t2d_rows_cfg(1024, 4) == (256, 128)   # 64 lines apart
-    assert sm_copy._t2d_rows_cfg(1280, 4) == (320, 64)
+    assert sm_copy._t2d_rows_cfg(1280, 4) == (320, 32)
     assert sm_copy._t2d_rows_cfg(1536, 4) == (384, 128)
-    assert sm_copy._t2d_rows_cfg(1792, 4) == (448, 64)
+    assert sm_copy._t2d_rows_cfg(1792, 4) == (448, 32)
     assert sm_copy._t2d_rows_cfg(2048, 4) == (512, 64)    # 128 lines apart
     # wave236: g = 8 takes BN = 64 and four equal row blocks (BM = m/4);
     # m = 128 keeps the old launch, and the gate is open past m = 1024
@@ -594,7 +603,7 @@ def test_t2d_rows_wide_m_bits():
     """
     expect = {
         (1024, 4096): (256, 128), (1024, 8192): (256, 128),
-        (1280, 5120): (320, 64), (2048, 8192): (512, 64),
+        (1280, 5120): (320, 32), (2048, 8192): (512, 64),
     }
     for (m, n), cfg in expect.items():
         assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
@@ -924,8 +933,10 @@ def test_t2d_16bit_padded_tile_bits():
                 out = base.t().contiguous()
             assert torch.equal(_bits(out), _bits(base.t().contiguous())), (
                 dt, m, n, "src")
-        # slabbed: the m = 1024/1536 and m >= 2048 classes pad, m = 512 stays plain
-        for s, m, n in ((2, 2048, 512), (2, 1024, 2048), (2, 1536, 4096)):
+        # slabbed: the m = 1024/1536, m >= 2048 and m = 512 n >= 8192 classes
+        # pad; m = 512 at n = 4096 stays plain
+        for s, m, n in ((2, 2048, 512), (2, 1024, 2048), (2, 1536, 4096),
+                        (2, 512, 8192)):
             tm, tn = sm_copy._t2d_tile(m, n, 2, True, 2)
             assert sm_copy._t2d_pad_ok(m, n, 2, 2, True, s, tm, tn), (s, m, n)
             base = _src((s, n, m), dt)
@@ -945,4 +956,30 @@ def test_t2d_16bit_padded_tile_bits():
         tm, tn = sm_copy._t2d_tile(512, 2048, 2, True, 2)
         assert not sm_copy._t2d_pad_ok(512, 2048, 2, 2, True, 2, tm, tn)
         tm, tn = sm_copy._t2d_tile(512, 8192, 2, True, 2)
-        assert not sm_copy._t2d_pad_ok(512, 8192, 2, 2, True, 2, tm, tn)
+        assert sm_copy._t2d_pad_ok(512, 8192, 2, 2, True, 2, tm, tn)
+        # wave240: slabbed m = 512 pads from n = 8192, not at 4096
+        tm, tn = sm_copy._t2d_tile(512, 4096, 2, True, 2)
+        assert not sm_copy._t2d_pad_ok(512, 4096, 2, 2, True, 2, tm, tn)
+        assert sm_copy._t2d_pad_ok(512, 4096, 2, 2, True, 1, tm, tn)
+
+
+def test_t2d_swap_address_orientation_bits():
+    """wave240: the tile kernels load in the destination orientation (no
+    tl.trans); the f64 -> f16/bf16 cast keeps the old contiguous-load
+    orientation.  Both public entries, every stride dtype pair, bit for bit.
+    """
+    pairs = [(F32, F32), (F16, F16), (BF16, BF16), (F64, F64),
+             (F32, F16), (F16, F32), (F64, F32), (F64, F16), (F64, BF16)]
+    for sdt, ddt in pairs:
+        base = _src((512, 512), sdt)       # dense (N, M)
+        dst = torch.empty_strided((512, 512), (1, 512), dtype=ddt)
+        ref = torch.empty_strided((512, 512), (1, 512), dtype=ddt)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (sdt, ddt, "dst")
+        ref_src = base.t().to(ddt).contiguous()
+        with flag_gems.use_gems():
+            out = base.t().to(ddt)
+        assert torch.equal(_bits(out), _bits(ref_src)), (sdt, ddt, "src")

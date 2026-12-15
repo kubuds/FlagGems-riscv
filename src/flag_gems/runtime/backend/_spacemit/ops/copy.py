@@ -269,6 +269,21 @@ def copy_t2d_kernel(sp, dp, M, N, NT, TM: tl.constexpr, TN: tl.constexpr,
     arithmetic.  Slabbed tensors already draw their parallelism from the
     leading dim and measured 1.5-3x slower under the folded grid, so they keep
     the old layout.
+
+    wave240: no tl.trans.  spine-opt lowers a 2-D transpose through a
+    per-thread heap scratch buffer with two scalar copy loops (load ->
+    scratch -> store, four scalar memory ops per element); loading the block
+    already in the destination orientation (TM rows of TN strided source
+    elements) and storing it row-contiguously does one scalar load and one
+    scalar store per element.  Measured at the public entry, interleaved A/B,
+    min of 15 (ms, old -> new): 4096x8192 f32 102.3 -> 89.5, 2048x4096 f32
+    25.7 -> 22.7, 1152x2048 f32 8.0 -> 5.7, 2176x8704 f32 59.4 -> 46.3,
+    3001x4096 f32 32.8 -> 28.4, 3001x117 0.83 -> 0.68, 1024x32 0.31 -> 0.27,
+    2x512x512 1.79 -> 1.57, 1024x1024 f32f16 4.44 -> 4.09, f16f32 4.02 ->
+    3.87, f64 6.92 -> 6.34, 768x8192 f16 7.20 -> 6.24, 2304x8192 f16 35.96 ->
+    30.44, 256x4096 f16 1.25 -> 1.04.  The f64 -> f16/bf16 cast keeps the old
+    orientation: the contiguous f64 load is 1.5x faster there (1024x1024
+    3.68 vs 5.70 ms), while f64 -> f32/f64 gain 1.07-1.10x.
     """
     if FOLD:
         pid = tl.program_id(0)
@@ -283,16 +298,20 @@ def copy_t2d_kernel(sp, dp, M, N, NT, TM: tl.constexpr, TN: tl.constexpr,
     ns = pn * TN + tl.arange(0, TN)
     mm = ms < M
     nm = ns < N
-    v = tl.load(sp + ps * M * N + ns[:, None] * M + ms[None, :],
-                mask=nm[:, None] & mm[None, :])
-    if sp.dtype.element_ty == tl.float64:
-        if dp.dtype.element_ty == tl.float16:
-            v = v.to(tl.float32)
-        if dp.dtype.element_ty == tl.bfloat16:
-            v = v.to(tl.float32)
-    vt = tl.trans(v)
-    tl.store(dp + ps * M * N + ms[:, None] * N + ns[None, :],
-             vt.to(dp.dtype.element_ty), mask=mm[:, None] & nm[None, :])
+    if sp.dtype.element_ty == tl.float64 and (
+            dp.dtype.element_ty == tl.float16
+            or dp.dtype.element_ty == tl.bfloat16):
+        v = tl.load(sp + ps * M * N + ns[:, None] * M + ms[None, :],
+                    mask=nm[:, None] & mm[None, :])
+        v = v.to(tl.float32)
+        tl.store(dp + ps * M * N + ms[:, None] * N + ns[None, :],
+                 tl.trans(v).to(dp.dtype.element_ty),
+                 mask=mm[:, None] & nm[None, :])
+    else:
+        v = tl.load(sp + ps * M * N + ns[None, :] * M + ms[:, None],
+                    mask=mm[:, None] & nm[None, :])
+        tl.store(dp + ps * M * N + ms[:, None] * N + ns[None, :],
+                 v.to(dp.dtype.element_ty), mask=mm[:, None] & nm[None, :])
 
 
 @libentry()
@@ -308,6 +327,13 @@ def copy_t2d_pad_kernel(sp, dp, M, N, SM, TM: tl.constexpr, TN: tl.constexpr):
     blocks on both axes, then passes that buffer here.  wave238: the same
     padding also breaks the 16-bit alias (32 B line step, pad by 32 halfs) and
     is launched one slab at a time out of a single padded slab buffer.
+
+    wave240: swapped-address form, no tl.trans (see copy_t2d_kernel).
+    Direct kernel timing, min of 5 (ms, old -> new): 4096x8192 f32 97.6 ->
+    75.9, 2048x4096 f32 24.5 -> 18.8, 2048x8192 f32 50.9 -> 38.0, 2048x4096
+    f16 15.7 -> 12.4, 2048x8192 f16 31.3 -> 24.9.  Public entry, min of 15:
+    4096x8192 f32 102.3 -> 89.5, 1024x513 f32 2.74 -> 2.06, 4096x8192 f16
+    61.0 -> 55.9, 512x8192 f16 5.03 -> 4.35, 1024x8192 f16 14.6 -> 13.4.
     """
     pn = tl.program_id(0)
     pm = tl.program_id(1)
@@ -315,10 +341,9 @@ def copy_t2d_pad_kernel(sp, dp, M, N, SM, TM: tl.constexpr, TN: tl.constexpr):
     ns = pn * TN + tl.arange(0, TN)
     mm = ms < M
     nm = ns < N
-    v = tl.load(sp + ns[:, None] * SM + ms[None, :],
-                mask=nm[:, None] & mm[None, :])
-    vt = tl.trans(v)
-    tl.store(dp + ms[:, None] * N + ns[None, :], vt,
+    v = tl.load(sp + ns[None, :] * SM + ms[:, None],
+                mask=mm[:, None] & nm[None, :])
+    tl.store(dp + ms[:, None] * N + ns[None, :], v,
              mask=mm[:, None] & nm[None, :])
 
 
@@ -474,8 +499,8 @@ def _t2d_rows_ok(m, n, esz=4):
 
 
 # wave239: the g >= 16 launches also want four equal row blocks once m >= 768.
-# Measured at the public entry, interleaved A/B, min of 15 (ms, shipped ->
-# this rule): 768x3072 8.93 -> 8.27 (1.08), 768x8192 23.16 -> 21.51, 1024x8192
+# Measured at the public entry, interleaved A/B, min of 15 (ms, shipped -> this
+# rule): 768x3072 8.93 -> 8.27 (1.08), 768x8192 23.16 -> 21.51, 1024x8192
 # 32.04 -> 31.25 (1.02, BN = 128), 1280x5120 24.09 -> 21.29 (1.13), 1280x8192
 # 38.19 -> 33.84, 1536x6144 34.64 -> 31.68 (1.09), 1536x8192 46.65 -> 42.12
 # (1.11), 1792x7168 46.90 -> 40.77 (1.15), 1792x8192 53.17 -> 46.57, 2048x8192
@@ -483,13 +508,25 @@ def _t2d_rows_ok(m, n, esz=4):
 # 2x1792x7168 1.14, 2x2048x8192 1.10.  BN = 128 at g = 32/64 and 64 at
 # g = 16/128; BM = m/2 loses (0.58-0.61) and so does m/4 at m = 256/512 (256x8192
 # 4.02 -> 8.28, 512x8192 11.11 -> 16.12), so the branch starts at m = 768.
+# wave240: g = 16 wants BN = 32, not 64 (that g reads 2 lines per L1 set
+# instead of 4).  Public entry, interleaved A/B, min of 15 (ms, BN 64 -> 32):
+# 768x3072 8.14 -> 6.53 (1.25), 768x4096 10.77 -> 8.65 (1.25), 768x8192 21.63
+# -> 17.77 (1.22), 1280x5120 21.16 -> 16.27 (1.30), 1280x8192 33.69 -> 26.47
+# (1.27), 1792x7168 40.68 -> 30.77 (1.32), 1792x8192 46.51 -> 35.51 (1.31);
+# slabbed follows: 2x768x3072 1.23, 2x1280x5120 1.31, 2x1792x7168 1.32.
+# BN = 16 loses to 32 at every one of these shapes (768x8192 21.79 vs 18.21,
+# 1280 33.79 vs 28.20, 1792 39.20 vs 37.63).  g = 32/64 keep 128 (1536x8192
+# 41.60 vs 44.04 at 32; 1024x8192 30.32 vs 34.90) and g = 128 keeps 64
+# (2048x8192 61.43 vs 66.13).  BM = m/4 wins at every g = 16 shape measured
+# and m/8 / m/2 lose (m=1280 32.63/41.07 vs 28.20; 768 22.31/29.94 vs 18.21).
 def _t2d_rows_cfg(m, esz):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     g = _t2d_rows_g(m, esz)
     if g == 8 and m >= 384:
         return m // 4, 64
     if g >= 16 and m >= 768:
-        return m // 4, (128 if g in (32, 64) else 64)
+        bn = 32 if g == 16 else (128 if g in (32, 64) else 64)
+        return m // 4, bn
     bn = min(_T2D_ROWS_BN, max(32, _T2D_ROWS_ELEMS // g))
     return (128 if bn < _T2D_ROWS_BN else _T2D_ROWS_BM), bn
 
@@ -677,6 +714,14 @@ _T2D_PAD = 16
 # (0.36-0.47) and slabbed m = 512 stays plain (2x512x4096 0.95, 2x512x8192
 # 1.07).  Already-padded classes gain 128x256 on big n: 2048x8192 1.06-1.08,
 # 4096x8192 1.07, 2560x8192 1.07, 1024x8192 1.05, 2048x2048 1.02.
+# wave240: after the tile kernel lost tl.trans the slabbed m = 512 class
+# wins at n >= 8192 and stays flat below it (public entry, min of 15, ms,
+# plain -> padded): 2x512x8192 10.13 -> 8.46 (1.20), 2x512x12288 14.32 ->
+# 12.12, 2x512x16384 23.01 -> 15.83 (1.45), earlier run 2x512x8192 9.61 ->
+# 8.46, 2x512x16384 25.88 -> 16.12 (1.61), 3x512x8192 20.07 -> 12.81,
+# 4x512x8192 25.03 -> 17.07; n = 4096 stays flat and unstable
+# (2x512x4096 0.95/1.01/0.98, 3x512x4096 1.42/1.02, 4x512x4096 1.39/0.98)
+# so the slabbed branch starts at n = 8192.
 _T2D_PAD16 = 32
 
 
@@ -700,7 +745,9 @@ def _t2d_pad_ok(m, n, esz, desz, fold, slabs, tm, tn):
         if m in (1024, 1536):
             return n >= 2048
         if m == 512:
-            return slabs == 1 and n >= 4096 and gcd(n // 32, 256) >= 32
+            if slabs == 1:
+                return n >= 4096 and gcd(n // 32, 256) >= 32
+            return n >= 8192 and gcd(n // 32, 256) >= 32
         return False
     return False
 
