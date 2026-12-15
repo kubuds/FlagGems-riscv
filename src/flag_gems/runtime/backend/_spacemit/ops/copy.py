@@ -379,6 +379,69 @@ def copy_t2d_rows_kernel(sp, dp, M, N, BM: tl.constexpr, BN: tl.constexpr):
         tl.store(dp + m * N + ns, v.to(dp.dtype.element_ty), mask=ok)
 
 
+@libentry()
+@triton.jit
+def copy_p4_kernel(sp, dp, TOT, C, CS, CD, SI1, DO0, I, J, NI, NJ, GX,
+                   TI: tl.constexpr, TJ: tl.constexpr, CLAMP: tl.constexpr):
+    """Copy a trailing perm(0, 3, 2, 1) view against its dense partner.
+
+    sp/dp go in with the source/destination roles; the caller picks which side
+    is the permuted view (see _p4_plan) and passes the two inner strides and
+    the two base offsets.  For a fixed outer slab and middle axis c the copy is
+    a (B, D) <-> (D, B) block transpose, so the same block loop as the t2d
+    kernels moves it: axis0 ``ii`` is unit-stride on the source side, axis1
+    ``jj`` is unit-stride on the destination side.
+
+    wave242: the permuted (A, D, C, B) view of a dense (A, B, C, D) tensor has
+    strides (B*C*D, 1, D, C*D); both copy directions are this kernel with the
+    roles of B and D swapped.  The measured geometry is TI = 128 along the D
+    axis and TJ = 32 along the B axis (16 KB of f32).  A 1-D grid runs 3x
+    slower on the spine launcher (gridX is split by stream_threads, so a 2-D
+    grid with both axes >= 4 is required); public entry (16,32,64,128) f32
+    123.1 -> 18.6 ms (6.6x), (8,16,128,128) 60.5 -> 10.7, (4,32,96,64) 29.8 ->
+    4.5, (1,32,256,128) 30.7 -> 5.4.  CLAMP=True handles dims the tile does not
+    divide; the exact tile path needs no masks and is ~20% faster (18.4 vs
+    23.6 ms on the 4.19M shape).  f64 -> f16/bf16 takes the same explicit
+    float32 step as copy_t2d_kernel so the rounding matches aten.
+    """
+    pid = tl.program_id(0) + tl.program_id(1) * GX
+    nblk = C * NI * NJ
+    ab = pid // nblk
+    r = pid % nblk
+    tj = r % NJ
+    r2 = r // NJ
+    ti = r2 % NI
+    cc = r2 // NI
+    base = ab * TOT
+    base_s = base + cc * CS
+    base_d = base + cc * CD
+    ii = ti * TI + tl.arange(0, TI)
+    jj = tj * TJ + tl.arange(0, TJ)
+    if CLAMP:
+        mi = ii < I
+        mj = jj < J
+        iic = tl.minimum(ii, I - 1)
+        jjc = tl.minimum(jj, J - 1)
+        v = tl.load(sp + base_s + jjc[None, :] * SI1 + iic[:, None],
+                    mask=mi[:, None] & mj[None, :])
+        if sp.dtype.element_ty == tl.float64:
+            if dp.dtype.element_ty == tl.float16:
+                v = v.to(tl.float32)
+            if dp.dtype.element_ty == tl.bfloat16:
+                v = v.to(tl.float32)
+        tl.store(dp + base_d + iic[:, None] * DO0 + jjc[None, :],
+                 v.to(dp.dtype.element_ty), mask=mi[:, None] & mj[None, :])
+    else:
+        v = tl.load(sp + base_s + jj[None, :] * SI1 + ii[:, None])
+        if sp.dtype.element_ty == tl.float64:
+            if dp.dtype.element_ty == tl.float16:
+                v = v.to(tl.float32)
+            if dp.dtype.element_ty == tl.bfloat16:
+                v = v.to(tl.float32)
+        tl.store(dp + base_d + ii[:, None] * DO0 + jj[None, :],
+                 v.to(dp.dtype.element_ty))
+
+
 def _t2d_plan(dst, src):
     shape = dst.shape
     if len(shape) < 2:
@@ -438,6 +501,108 @@ def _s2d_plan(dst, src):
     if src.stride()[-2] != 1 or src.stride()[-1] != m:
         return None
     return m, n
+
+
+def _p4_plan(dst, src):
+    """Trailing perm(0, 3, 2, 1) view against a dense partner.
+
+    The permuted view (..., A, D, C, B) of a dense (..., A, B, C, D) tensor has
+    strides (..., B*C*D, 1, D, C*D) on its last four axes.  A 3-D
+    perm(0, 2, 1) (..., A, D, B) is the same shape with C = 1.  Leading axes
+    must be dense slabs in the same order and are folded into A.  One side must
+    be contiguous (the caller's gate already guarantees that); the result is
+    (A, B, C, D, src_side) where src_side says the source is the permuted view.
+    """
+    shape = dst.shape
+    nd = len(shape)
+    if nd < 3:
+        return None
+    if src.is_contiguous() == dst.is_contiguous():
+        return None
+    src_side = not src.is_contiguous()
+    strides = src.stride() if src_side else dst.stride()
+    if nd == 3:
+        a, d, b = shape
+        if (strides[0], strides[1], strides[2]) != (b * d, 1, d):
+            return None
+        return a, b, 1, d, src_side
+    _, d, c, b = shape[-4:]
+    if (strides[-4], strides[-3], strides[-2], strides[-1]) != (
+        d * c * b, 1, d, d * c
+    ):
+        return None
+    suffix = 1
+    for i in range(nd - 1, -1, -1):
+        if i <= nd - 5 and strides[i] != suffix:
+            return None
+        suffix *= shape[i]
+    return suffix // (d * c * b), b, c, d, src_side
+
+
+_P4_TD = 128
+_P4_TB = 32
+
+
+def _p4_axis(x, cap, min_tile=8):
+    """(tile, masked) for one block axis.
+
+    Use the largest power-of-two divisor of x up to cap when one of at least
+    min_tile exists (the exact path has no masks), otherwise cap it at the
+    power-of-two covering x and let the kernel clamp and mask the tail.  The D
+    axis wants min_tile = 32: an 8-wide D tile collapsed 5x12x48x72 to 0.52x.
+    """
+    t = cap
+    while t > min_tile and x % t:
+        t //= 2
+    if t >= min_tile and x % t == 0:
+        return t, False
+    return min(cap, triton.next_power_of_2(x)), True
+
+
+def _p4_grid(total):
+    """Split the program count into a 2-D grid with both axes >= 4 when possible.
+
+    The spine launcher splits gridX into stream_threads-wide chunks inside a
+    nested dispatch; a 1-D grid (or a 2-D grid with a tiny axis) ran 3x slower
+    on the 4.19M shape (56.6 vs 19.3 ms for the same kernel and tiles).
+    """
+    gy = 1
+    for d in range(4, min(total // 4, 256) + 1):
+        if total % d == 0:
+            gy = d
+    if gy == 1:
+        for d in range(2, min(total // 4, 256) + 1):
+            if total % d == 0:
+                gy = d
+    return total // gy, gy
+
+
+def _p4_launch(sp, dp, a, b, c, d, src_side):
+    if src_side:
+        i, j = d, b
+        si1, do0, cs, cd = c * d, c * b, d, b
+        ti, mi = _p4_axis(d, _P4_TD, 32)
+        tj, mj = _p4_axis(b, _P4_TB, 8)
+    else:
+        i, j = b, d
+        si1, do0, cs, cd = c * b, c * d, b, d
+        ti, mi = _p4_axis(b, _P4_TB, 8)
+        tj, mj = _p4_axis(d, _P4_TD, 32)
+    ni = triton.cdiv(i, ti)
+    nj = triton.cdiv(j, tj)
+    total = a * c * ni * nj
+    # Tiny blocks and tiny grids are faster on the pointwise path (the 5-D
+    # 3072-element shape has 8x4 blocks: 0.80x; the 3-D 4096-element shape has
+    # 4 programs: 0.99x).  Keep the p4 route once a block holds 64 elements and
+    # the grid has 16 programs.
+    if ti * tj < 64 or total < 16:
+        return False
+    gx, gy = _p4_grid(total)
+    with torch_device_fn.device(dp.device):
+        copy_p4_kernel[(gx, gy, 1)](
+            sp, dp, b * c * d, c, cs, cd, si1, do0, i, j, ni, nj, gx,
+            TI=ti, TJ=tj, CLAMP=mi or mj)
+    return True
 
 
 # wave231: launch shape for the transposed copy.  m is the number of
@@ -895,6 +1060,9 @@ def _strided_copy(dst, src):
             slabs = dst.numel() // (m * n)
             _t2d_launch(src.transpose(-1, -2), dst, slabs, m, n)
             return True
+    plan = _p4_plan(dst, src)
+    if plan is not None and _p4_launch(src, dst, *plan):
+        return True
     plan = _rows_plan(dst, src)
     if plan is None:
         return False

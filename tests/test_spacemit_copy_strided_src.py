@@ -237,17 +237,121 @@ def test_src_permute_inner_stride_is_rows():
     assert torch.equal(_bits(dst), _bits(ref))
 
 
-def test_src_permute_0_3_2_1_falls_back():
-    """The unit-stride dim ends up in the middle: no plan covers it yet."""
+def test_src_permute_0_3_2_1_takes_p4():
+    """The unit-stride dim sits in the middle: the p4 block kernel takes it."""
     a = torch.randn(2, 32, 96, 64)
     p = a.permute(0, 3, 2, 1)
     dst = torch.empty(p.shape)
     assert sm_copy._s2d_plan(dst, p) is None
     assert sm_copy._rows_plan(dst, p) is None
+    assert sm_copy._p4_plan(dst, p) == (2, 32, 96, 64, True)
     ref = p.contiguous().clone()
     with flag_gems.use_gems():
         dst.copy_(p)
     assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_p4_plan_cases():
+    """4-D both directions, 3-D perm(0,2,1), 5-D folded, and rejections."""
+    a = torch.randn(3, 16, 8, 32)
+    p = a.permute(0, 3, 2, 1)
+    dense = torch.empty(p.shape)
+    assert sm_copy._p4_plan(dense, p) == (3, 16, 8, 32, True)
+    dview = torch.empty(a.shape).permute(0, 3, 2, 1)
+    src = torch.empty(dview.shape)
+    assert sm_copy._p4_plan(dview, src) == (3, 16, 8, 32, False)
+    # 3-D perm(0,2,1): C = 1
+    b = torch.randn(4, 16, 32)
+    p3 = b.permute(0, 2, 1)
+    assert sm_copy._p4_plan(torch.empty(p3.shape), p3) == (4, 16, 1, 32, True)
+    # 5-D: leading axes fold into A
+    c = torch.randn(2, 3, 4, 16, 8)
+    p5 = c.permute(0, 1, 4, 3, 2)
+    assert sm_copy._p4_plan(torch.empty(p5.shape), p5) == (6, 4, 16, 8, True)
+    # other permutations fall through
+    q = torch.randn(2, 8, 16, 32)
+    assert sm_copy._p4_plan(torch.empty(q.shape), q.permute(0, 1, 3, 2)) is None
+    assert sm_copy._p4_plan(torch.empty(q.shape), q.permute(0, 2, 1, 3)) is None
+    # both sides dense is not a plan
+    assert sm_copy._p4_plan(torch.empty(9, 9), torch.empty(9, 9)) is None
+
+
+def test_p4_tile_and_grid_rules():
+    assert sm_copy._p4_axis(128, 128) == (128, False)
+    assert sm_copy._p4_axis(96, 128) == (32, False)
+    assert sm_copy._p4_axis(100, 128) == (128, True)
+    assert sm_copy._p4_axis(48, 32) == (16, False)
+    assert sm_copy._p4_axis(24, 32) == (8, False)
+    assert sm_copy._p4_axis(12, 32) == (16, True)
+    # the D axis refuses a narrow exact tile: 72 wants the masked 128 tile
+    assert sm_copy._p4_axis(72, 128, 32) == (128, True)
+    assert sm_copy._p4_axis(96, 128, 32) == (32, False)
+    assert sm_copy._p4_axis(64, 128, 32) == (64, False)
+    assert sm_copy._p4_axis(16, 128, 32) == (16, True)
+    assert sm_copy._p4_grid(1024) == (4, 256)
+    assert sm_copy._p4_grid(256) == (4, 64)
+    assert sm_copy._p4_grid(96) == (4, 24)
+    assert sm_copy._p4_grid(16) == (4, 4)
+    assert sm_copy._p4_grid(8) == (4, 2)
+
+
+# (name, base shape, dtype pair, permutation dims)
+P4_BITS = [
+    ("p4_4d_f32", (2, 32, 96, 64), F32, F32, (0, 3, 2, 1)),
+    ("p4_4d_f16", (4, 16, 32, 128), F16, F16, (0, 3, 2, 1)),
+    ("p4_4d_bf16", (3, 32, 24, 64), BF16, BF16, (0, 3, 2, 1)),
+    ("p4_4d_f64", (2, 16, 32, 64), F64, F64, (0, 3, 2, 1)),
+    ("p4_4d_f16_f32", (2, 32, 48, 64), F32, F16, (0, 3, 2, 1)),
+    ("p4_4d_f32_f16", (2, 32, 48, 64), F16, F32, (0, 3, 2, 1)),
+    ("p4_4d_f64_f16", (2, 16, 32, 64), F16, F64, (0, 3, 2, 1)),
+    ("p4_4d_f64_bf16", (2, 16, 32, 64), BF16, F64, (0, 3, 2, 1)),
+    # masked path: the block dims are not tile multiples
+    ("p4_4d_mask_odd", (2, 48, 33, 65), F32, F32, (0, 3, 2, 1)),
+    ("p4_4d_mask_24", (3, 24, 40, 100), F32, F32, (0, 3, 2, 1)),
+    ("p4_4d_mask_f16", (2, 20, 16, 50), F16, F16, (0, 3, 2, 1)),
+    # 3-D perm(0,2,1) (C = 1), and a folded 5-D
+    ("p4_3d_f32", (4, 16, 64), F32, F32, (0, 2, 1)),
+    ("p4_3d_f16_f32", (3, 32, 64), F32, F16, (0, 2, 1)),
+    ("p4_5d_f32", (2, 3, 4, 16, 8), F32, F32, (0, 1, 4, 3, 2)),
+]
+
+
+@pytest.mark.parametrize("name,base_shape,ddt,sdt,mk", P4_BITS)
+def test_p4_bits(name, base_shape, ddt, sdt, mk):
+    base = _src(base_shape, sdt)
+    if mk == (0, 2, 1):
+        src = base.permute(0, 2, 1)
+    else:
+        src = base.permute(*mk)
+    dst = torch.empty(src.shape, dtype=ddt)
+    ref = _ref(dst.shape, dst.stride(), ddt, src)
+    with flag_gems.use_gems():
+        dst.zero_()
+        dst.copy_(src)
+    assert torch.equal(_bits(dst), _bits(ref)), name
+
+
+@pytest.mark.parametrize("name,base_shape,ddt,sdt,mk", [
+    ("p4_dst_f32", (2, 32, 96, 64), F32, F32, (0, 3, 2, 1)),
+    ("p4_dst_f16", (4, 16, 32, 128), F16, F16, (0, 3, 2, 1)),
+    ("p4_dst_f32_bf16", (2, 32, 48, 64), F32, BF16, (0, 3, 2, 1)),
+    ("p4_dst_mask_odd", (2, 48, 33, 65), F32, F32, (0, 3, 2, 1)),
+    ("p4_dst_3d", (4, 16, 64), F32, F32, (0, 2, 1)),
+    ("p4_dst_5d", (2, 3, 4, 16, 8), F32, F32, (0, 1, 4, 3, 2)),
+])
+def test_p4_dst_bits(name, base_shape, ddt, sdt, mk):
+    """The permuted view is the destination, the dense source fills it."""
+    if mk == (0, 2, 1):
+        view = torch.empty(base_shape, dtype=ddt).permute(0, 2, 1)
+    else:
+        view = torch.empty(base_shape, dtype=ddt).permute(*mk)
+    src = _src(view.shape, sdt)
+    ref = torch.empty_strided(view.shape, view.stride(), dtype=ddt)
+    ref.copy_(src)
+    with flag_gems.use_gems():
+        view.zero_()
+        view.copy_(src)
+    assert torch.equal(_bits(view), _bits(ref)), name
 
 
 def test_src_alias_falls_through():
