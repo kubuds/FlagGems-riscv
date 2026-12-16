@@ -824,9 +824,19 @@ def test_t2d_launch_gates():
     assert r16c(640, 4096) and r16c(1024, 4096) and r16c(1152, 4096)
     assert r16c(1920, 4096) and r16c(2336, 4096) and r16c(5152, 4096)
     assert not r16c(256, 4096) and not r16c(512, 4096)
-    assert not r16c(768, 4096) and not r16c(1280, 4096)
-    assert not r16c(1536, 4096) and not r16c(1792, 4096)
-    assert not r16c(2048, 4096) and not r16c(4096, 4096)
+    assert not r16c(1280, 4096) and not r16c(1792, 4096)
+    assert not r16c(4096, 4096)
+    # wave247: f16/bf16 -> f32 cast classes m = 768 (g = 8) and the g = 16 /
+    # 32 / 64 ladder above 1024, with n floors (1024 for 768 and g = 32/64,
+    # 2048 for g = 16)
+    assert r16c(768, 4096) and r16c(1536, 4096) and r16c(2048, 4096)
+    assert r16c(2560, 4096) and r16c(3072, 4096) and r16c(4608, 4096)
+    assert r16c(6144, 4096) and r16c(7680, 4096)
+    assert not r16c(768, 512) and r16c(768, 1024)
+    assert not r16c(1536, 1024) and r16c(1536, 2048)
+    assert not r16c(2048, 512) and r16c(2048, 1024)
+    assert not r16c(2560, 1024) and r16c(2560, 2048)
+    assert not r16c(8192, 4096)     # g = 256 stays on the cast tile
     assert not r16c(100, 4096) and not r16c(8224, 4096)
     assert not sm_copy._t2d_rows16_ok(192, 4096, 2, 8)
     assert sm_copy._t2d_rows_cfg(96, 2, 4) == (32, 256)
@@ -835,6 +845,17 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(544, 2, 4) == (136, 128)
     assert sm_copy._t2d_rows_cfg(1024, 2, 4) == (64, 256)
     assert sm_copy._t2d_rows_cfg(1152, 2, 4) == (288, 128)
+    # wave247 cfg: 768 -> m/8 x 512; g = 16 -> m/8 x 256 (1536: x 512);
+    # g = 32/64 -> m/4 x 128; the m = 1024 class takes 32x256 for n >= 512
+    assert sm_copy._t2d_rows_cfg(768, 2, 4) == (96, 512)
+    assert sm_copy._t2d_rows_cfg(1536, 2, 4) == (192, 512)
+    assert sm_copy._t2d_rows_cfg(2560, 2, 4) == (320, 256)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4) == (576, 256)
+    assert sm_copy._t2d_rows_cfg(2048, 2, 4) == (512, 128)
+    assert sm_copy._t2d_rows_cfg(3072, 2, 4) == (768, 128)
+    assert sm_copy._t2d_rows_cfg(6144, 2, 4) == (1536, 128)
+    assert sm_copy._t2d_rows_cfg(1024, 2, 4, 512) == (32, 256)
+    assert sm_copy._t2d_rows_cfg(1024, 2, 4, 128) == (64, 256)
 
 
 def test_t2d_rows_kernel_bits():
@@ -1190,8 +1211,8 @@ def test_t2d_rows_16bit_cast_bits():
                 out2.zero_()
                 out2.copy_(base.t())
             assert torch.equal(_bits(out2), _bits(ref2)), (sdt, m, n, "src")
-    for m, n in ((256, 4096), (512, 4096), (768, 4096), (1280, 4096),
-                 (1792, 4096), (2048, 4096)):
+    for m, n in ((256, 4096), (512, 4096), (1280, 4096), (1792, 4096),
+                 (4096, 4096)):
         assert not sm_copy._t2d_rows16_ok(m, n, 2, 4)
         base = _src((n, m), F16)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
@@ -1210,6 +1231,53 @@ def test_t2d_rows_16bit_cast_bits():
         dst.zero_()
         dst.copy_(base)
     assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_t2d_rows_16bit_cast_wide_bits():
+    """wave247: f16/bf16 -> f32 cast rows gate on the g = 16/32/64 classes.
+
+    m = 768 (g = 8) and the g = 16/32/64 ladder above 1024 (n floors 1024 /
+    2048), both public entries, slabs, NaN/inf/-inf/-0 sources.
+    """
+    shapes = ((768, 4096), (768, 1024), (1536, 2048), (2048, 1024),
+              (2560, 4096), (3072, 4096), (4608, 4096), (6144, 4096))
+    for sdt in (F16, BF16):
+        for m, n in shapes:
+            assert sm_copy._t2d_rows16_ok(m, n, 2, 4), (m, n)
+            base = _src((n, m), sdt)
+            dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+            ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+            ref.copy_(base)
+            with flag_gems.use_gems():
+                dst.zero_()
+                dst.copy_(base)
+            assert torch.equal(_bits(dst), _bits(ref)), (sdt, m, n, "dst")
+            ref2 = base.t().to(F32)
+            out2 = torch.empty(m, n, dtype=F32)
+            with flag_gems.use_gems():
+                out2.zero_()
+                out2.copy_(base.t())
+            assert torch.equal(_bits(out2), _bits(ref2)), (sdt, m, n, "src")
+    for m, n in ((768, 512), (1536, 1024), (2048, 512), (2560, 1024),
+                 (8192, 4096)):
+        assert not sm_copy._t2d_rows16_ok(m, n, 2, 4)
+        base = _src((n, m), F16)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n)
+    for s, m, n in ((2, 768, 4096), (2, 1536, 2048), (2, 2048, 1024)):
+        base = _src((s, n, m), F16)
+        dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+        ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (s, m, n)
 
 
 def test_t2d_fold_slabbed_destination():

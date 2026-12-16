@@ -829,6 +829,33 @@ def _t2d_rows32cast_ok(m, n):
 # 768x4096 4.72 vs 7.85 rows, 1280 8.89 vs 14.03, 1792 12.82 vs 17.68, 4096
 # 57.35 vs 62.77.  The 64x256 cfg that wave244 shipped for the small-m band
 # stays for same-width m < 384 only.
+#
+# wave247: the f16/bf16 -> f32 cast classes with g > 4 are not all tile-bound.
+# Direct rows kernel vs the public entry (tile), min of 3x3, bit exact (ms,
+# tile -> rows, cfg): 768x4096 (g = 8) 3.95 -> 2.97 (1.33, m/8 x 512),
+# 768x8192 10.18 -> 6.14 (1.66), 768x16384 23.56 -> 12.19 (1.93), 768x1024
+# 1.03 -> 0.94 (1.10); g = 16: 1536x4096 17.82 -> 16.02 (1.11, m/8 x 512),
+# 1536x16384 78.39 -> 66.29 (1.18), 2560x4096 29.49 -> 26.84 (1.10,
+# m/8 x 256), 2560x16384 130.85 -> 108.49 (1.21), 3584x4096 41.08 -> 37.08
+# (1.11), 3584x16384 184.41 -> 152.52 (1.21), 4608x4096 52.99 -> 47.37
+# (1.12), 5632x8192 135.80 -> 116.04 (1.17), 6656x8192 157.12 -> 138.10
+# (1.14), 7680x4096 88.08 -> 78.83 (1.12); g = 32/64: 2048x4096 29.23 ->
+# 25.61 (1.14, m/4 x 128), 2048x16384 115.29 -> 105.75 (1.09), 3072x4096
+# 39.42 -> 34.70 (1.14), 5120x4096 65.18 -> 57.56 (1.13), 6144x4096 84.93 ->
+# 73.09 (1.16), 7168x4096 91.39 -> 79.72 (1.15).  g = 8 above 1024 (1280,
+# 1792, 2304, 2816, 3328, 3840) still loses (0.73-0.82 tile -> rows), as do
+# 4096 (g = 128, 57.5 vs 68.9) and 8192 (g = 256), so the gate takes only
+# g = 16/32/64 and only above 1024.  m = 768 is the one g = 8 class below
+# 1024 that wins (the cast tile there is 256x32); 512 (g = 16) keeps the tile
+# (3.13 vs 3.41).  Small n loses (768x512 0.60 vs 0.89, 1536x256 0.78 vs 7.75,
+# 2048x512 3.54 vs 4.77), so the new classes carry a floor: n >= 1024 for
+# 768 and g = 32/64, n >= 2048 for g = 16 (all positive from there: 768x1024
+# 1.10, 2560x1024 1.11, 3072x1024 1.14, 5120x1024 1.16, 6144x1024 1.19,
+# 7168x1024 1.17, 7680x1024 1.05).  bf16 follows (768x4096 4.18 -> 3.40,
+# 2048x4096 28.77 -> 25.38, 3072x4096 39.33 -> 34.64).  The m = 1024 cast
+# class moves from 64x256 to 32x256 for n >= 512: 1024x4096 9.66 -> 8.73
+# (1.11), 1024x8192 19.35 -> 17.78 (1.09), 1024x2048 4.94 -> 4.41 (1.12),
+# 1024x512 1.46 -> 1.37 (1.07), while n = 128/256 keep 64x256 (0.99 vs 1.09).
 def _t2d_rows16_ok(m, n, esz=2, desz=2):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)."""
     if m < 96 or m > _T2D_ROWS16_M_MAX or m % 32:
@@ -840,7 +867,15 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2):
         return False
     if m == 1024:
         return True
-    return g <= 4
+    if g <= 4:
+        return True
+    if m == 768:
+        return n >= 1024
+    if g in (32, 64):
+        return m > 1024 and n >= 1024
+    if g == 16:
+        return m > 1024 and n >= 2048
+    return False
 
 
 # wave239: the g >= 16 launches also want four equal row blocks once m >= 768.
@@ -864,7 +899,7 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2):
 # 41.60 vs 44.04 at 32; 1024x8192 30.32 vs 34.90) and g = 128 keeps 64
 # (2048x8192 61.43 vs 66.13).  BM = m/4 wins at every g = 16 shape measured
 # and m/8 / m/2 lose (m=1280 32.63/41.07 vs 28.20; 768 22.31/29.94 vs 18.21).
-def _t2d_rows_cfg(m, esz, desz=None):
+def _t2d_rows_cfg(m, esz, desz=None, n=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     desz = esz if desz is None else desz
     if esz == 2:
@@ -873,7 +908,15 @@ def _t2d_rows_cfg(m, esz, desz=None):
         if desz == 4 and m < 128:
             return 32, 256
         if desz == 4 and m == 1024:
-            return 64, 256
+            return (32 if n is not None and n >= 512 else 64), 256
+        if desz == 4 and m == 768:
+            return m // 8, 512
+        if desz == 4 and m > 1024:
+            g = _t2d_rows_g(m, esz)
+            if g in (32, 64):
+                return m // 4, 128
+            if g == 16:
+                return m // 8, (512 if m <= 1536 else 256)
         return m // 4, 128
     g = _t2d_rows_g(m, esz)
     if desz == 2:
@@ -1150,7 +1193,7 @@ def _t2d_launch(sp, dp, slabs, m, n):
     rows = (esz == 4 and _t2d_rows_ok(m, n, esz, desz)) or (
         esz == 2 and desz in (2, 4) and _t2d_rows16_ok(m, n, esz, desz))
     if rows and slabs <= 4:
-        bm, bn = _t2d_rows_cfg(m, esz, desz)
+        bm, bn = _t2d_rows_cfg(m, esz, desz, n)
         grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
         with torch_device_fn.device(dp.device):
             if slabs == 1:
