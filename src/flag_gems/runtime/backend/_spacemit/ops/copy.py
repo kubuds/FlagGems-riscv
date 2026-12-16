@@ -700,6 +700,31 @@ def _t2d_rows_ok(m, n, esz=4):
     return m <= 1024 or _t2d_rows_g(m, esz) >= 8
 
 
+# wave244: the rows kernel also pays on 16-bit small-m planes.  The 16-bit
+# gate is separate from the f32 one: m must be a multiple of 32 (source rows
+# then start on 64 B lines, m*2 B), m <= 384 (the 16-bit tile's 128x64 band;
+# above it the tile is 256x64 and rows only ties), and its L1 set stride
+# g = gcd(m/32, 256) must be <= 2.  m a multiple of 128 (g >= 4) keeps the
+# 16-bit tile, which wins there.  Direct rows vs public entry, min of 9-15
+# (ms): 96x4096 0.60 -> 0.45 (1.32), 160 1.01 -> 0.56 (1.81), 192x4096
+# 1.08 -> 0.67 (1.61), 224 1.13 -> 0.60 (1.89), 288 1.57 -> 1.32 (1.19),
+# 320 1.68 -> 1.42 (1.19), 352 1.72 -> 1.28 (1.34); public-entry A/B
+# (gate off vs on, min of 15) 96 1.03-1.13, 160 1.28-1.33, 192 1.21-1.36
+# (n >= 512), 224 1.39, 288 1.29, 320 1.11-1.15, 352 1.28.  The 128
+# multiples lose in the kernel (128 0.59, 256 0.61, 384 0.57, 512 0.75,
+# 640 0.50, 768 0.60, 896 0.62 at n = 4096); m not a multiple of 32 is mixed
+# (100 0.30, 350 0.88); m = 64 loses past n = 4096; m >= 416 rows ties
+# (0.96-1.12 public A/B), so all stay on the tile.  BM = 64, BN = 256 at
+# m >= 160, 32x256 below (m = 96); slabs <= 4 keeps the f32 limit.  Same-width
+# 16-bit only (f16/bf16 pairs measured bit-exact); casts and wider stores keep
+# the tile.
+def _t2d_rows16_ok(m, n, esz=2):
+    """16-bit rows gate: m multiple of 32 in [96, 384] with g <= 2."""
+    if m < 96 or m > 384 or m % 32:
+        return False
+    return _t2d_rows_g(m, esz) <= 2
+
+
 # wave239: the g >= 16 launches also want four equal row blocks once m >= 768.
 # Measured at the public entry, interleaved A/B, min of 15 (ms, shipped -> this
 # rule): 768x3072 8.93 -> 8.27 (1.08), 768x8192 23.16 -> 21.51, 1024x8192
@@ -723,6 +748,8 @@ def _t2d_rows_ok(m, n, esz=4):
 # and m/8 / m/2 lose (m=1280 32.63/41.07 vs 28.20; 768 22.31/29.94 vs 18.21).
 def _t2d_rows_cfg(m, esz):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
+    if esz == 2:
+        return (32 if m < 160 else 64), 256
     g = _t2d_rows_g(m, esz)
     if g == 8 and m >= 384:
         return m // 4, 64
@@ -983,10 +1010,14 @@ def _t2d_pad_tile(m, n, esz):
 def _t2d_launch(sp, dp, slabs, m, n):
     """sp: dense (slabs?, N, M); dp: (slabs?, N, M), dense or stride (1, N)."""
     esz = sp.element_size()
-    # The rows route was measured on 4-byte elements only: f16 floats at 2048x512
-    # lose 0.67x and at 4096x512 0.79x (a 32-lane strided load of 2-byte words
-    # uses half of each line), while f32 wins 2.0-2.4x on the same shapes.
-    if _t2d_rows_ok(m, n, esz) and esz == 4 and slabs <= 4:
+    # wave231 measured the rows route on 4-byte elements only: f16 floats at
+    # 2048x512 lose 0.67x and at 4096x512 0.79x, while f32 wins 2.0-2.4x on the
+    # same shapes.  wave244 adds a separate 16-bit gate for the small-m classes
+    # where the 16-bit tile route was slow (see _t2d_rows16_ok); casts and
+    # slabs > 4 keep the tile.
+    rows = (esz == 4 and _t2d_rows_ok(m, n, esz)) or (
+        esz == 2 and dp.element_size() == 2 and _t2d_rows16_ok(m, n))
+    if rows and slabs <= 4:
         bm, bn = _t2d_rows_cfg(m, esz)
         grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
         with torch_device_fn.device(dp.device):
