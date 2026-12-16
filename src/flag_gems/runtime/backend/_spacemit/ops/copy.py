@@ -677,6 +677,9 @@ _T2D_ROWS_M_MAX = 2048
 _T2D_ROWS_ELEMS = 8192
 # wave245: the 16-bit rows gate has its own (wider) cap; see _t2d_rows16_ok.
 _T2D_ROWS16_M_MAX = 8192
+# wave246: f32 rows with g <= 4 (and g = 8 above 2048) runs to 4096; measured
+# to 4032 (g = 4) and 3968 (g = 8).
+_T2D_ROWS32_M_MAX = 4096
 
 # wave236: at g = 8 the 256-lane launch is not merely mis-sized, the whole
 # shape is 10-30% off its best.  Splitting the destination rows into four
@@ -696,10 +699,86 @@ def _t2d_rows_g(m, esz):
     return gcd(lines, 256) if lines else 1
 
 
-def _t2d_rows_ok(m, n, esz=4):
-    if m < 64 or m > _T2D_ROWS_M_MAX or n < 4 * m or m * n < (1 << 18):
+# wave246: the f32 rows gate opens the g <= 4 classes above m = 1024 too,
+# and (above the old 2048 cap) g <= 4 and g = 8 up to 4096.  Geometry is
+# BM = m/4, BN = 128 for g <= 4 and BM = m/4, BN = 64 for g = 8 (wave236's
+# rule), the same row-block split wave245 shipped for 16-bit.  Direct kernel
+# vs the tile path, min of 3x3, bit exact (ms, tile -> rows):
+#   1088x8192 22.1 -> 19.4 (1.14), 1216 24.5 -> 21.5 (1.14), 1600 31.9 ->
+#   28.0 (1.14), 1984 38.9 -> 34.3 (1.13); n near 4m: 1088x4608 12.1 -> 11.1
+#   (1.09), 1216x6144 17.8 -> 16.1 (1.10), 1984x8192 39.2 -> 34.4 (1.14);
+#   above 2048 (n = 16384): 2080 90.0 -> 72.3 (1.25), 2112 92.1 -> 75.3
+#   (1.22), 2336 99.8 -> 80.6 (1.24), 2752 119.8 -> 97.3 (1.23), 3008 129.2
+#   -> 107.2 (1.21), 3520 151.3 -> 124.6 (1.21), 4032 173.2 -> 142.0 (1.22);
+#   n near 4m: 2112x9216 46.1 -> 41.1 (1.12), 2752x11776 76.2 -> 68.9 (1.11);
+#   g = 8 above 2048: 2176x8704 46.7 -> 42.5 (1.10), 2432x9728 58.1 -> 53.1
+#   (1.10), 2688x10752 70.5 -> 64.6 (1.09), 3200x12800 101.1 -> 93.9 (1.08),
+#   3456x16384 155.3 -> 136.5 (1.14), 3968x16384 177.9 -> 156.0 (1.14),
+#   3968x15872 156.9 -> 151.2 (1.04); g >= 16 above 2048 stays on the tile
+#   (2560x10240 69.3 tile vs 85.8 rows, 3072x12288 100.1 vs 133.9) and 4224
+#   g = 8 only gains 1.04, so the cap sits at 4096.
+# The same geometry also replaces the old 32x256 launch on the g <= 4 classes
+# below 1024: public entry (shipped rows -> m/4 x 128), min of 3x3 (ms):
+#   192x8192 3.68 -> 2.22 (1.66), 320 6.31 -> 2.65 (2.38), 448 7.71 -> 3.89
+#   (1.98), 576 19.63 -> 10.24 (1.92), 704 22.03 -> 12.25 (1.80), 832 25.49
+#   -> 14.25 (1.79), 960 28.88 -> 16.46 (1.75); g = 2 band n = 8192 288 1.38,
+#   352 1.31, 416 1.24, 480 1.15, 544 1.30, 608 1.24, 672 1.29, 736 1.21,
+#   800 1.30, 864 1.25, 928 1.29, 992 1.26; n = 4096 160 1.28, 224 1.15,
+#   288 1.47, 352 1.42, 416 1.33, 480 1.19.  m = 64/96 keep 32x256 (m/4 below
+#   32 rows loses 0.92 at 96x4096), m = 128 (g = 8) keeps 32x256 (1.03), and
+#   g >= 8 keeps the existing g = 8 / g >= 16 launches.
+#
+# wave246 narrowing cast gate (desz == 2, f32 -> f16/bf16): the old f32 gate
+# sent every narrowing cast to rows with the same-width cfg, which loses at
+# 384x4096 2.52 -> 3.64 (0.69), 768x8192 17.84 -> 22.13 (0.81), 832 9.50 ->
+# 12.94 (0.73), 960x4096 10.66 -> 14.69 (0.73), 2048x8192 63.0 -> 69.8 (0.90)
+# because half-width stores are only 64 B at BN = 32 and the 32x256 launch is
+# wrong for g = 4.  A dedicated gate takes g <= 4 (m % 32 == 0, 96..2048) with
+# BM = m/4, BN = 128, the power-of-two m <= 1024 classes (m = 128/256/512/1024,
+# 32x256 below 1024) where the cast tile collapses (256x8192 tile 21.2 -> rows 4.1,
+# 512x8192 21.1 -> 11.0), and above 1024 the g = 16 / 32 classes (m = 1280,
+# 1536, 1792) with the wave239/240 f32 cfg (1280x8192 tile 34.7 -> 32.3, 1536
+# 44.6 -> 41.8, 1792 48.4 -> 43.4).  Public entry (tile -> rows, min of 9-15):
+# 96x4096 1.28 -> 0.78 (1.64), 128 1.73 -> 1.35 (1.28), 160 1.87 -> 1.04
+# (1.81), 192 2.36 -> 1.86 (1.27), 224 2.47 -> 1.26 (1.97), 256 7.35 -> 2.33
+# (3.16), 512 11.35 -> 5.58 (2.03), 320x4096 with m/4x128 1.49 vs tile 2.29
+# (1.54), 448 1.89 vs 3.42 (1.81), 704 6.15 vs 8.02 (1.30), 832 7.24 vs 9.86
+# (1.36), 960 8.35 vs 11.06 (1.32), 192 m/4x128 1.10 vs 2.43 (2.21); g <= 4
+# above 1024: 1088x8192 20.2 -> 18.4 (1.10), 1984 35.4 -> 33.1 (1.07),
+# 1088x16384 42.5 -> 36.2 (1.17), 1984x16384 76.5 -> 65.4 (1.17).  g = 8
+# above 1024 stays on the tile (1152x8192 21.7 tile vs 25.4 rows, 1408 26.6
+# vs 30.9, 1664 31.4 vs 36.2, 1920 36.0 vs 41.4), as do m = 2048 (63.0 vs
+# 69.8) and m = 1024; non-power-of-two g >= 8 below 1024 also stays on the
+# tile (384 2.58 vs rows 4.10, 640 7.39 vs 7.78, 768 8.53 vs 10.66, 896
+# 10.35 vs 10.65; 384/768 flip to rows-faster only in the sense that the tile
+# is faster).  m = 96 keeps 32x256 (m/4 = 24 rows loses 0.79 -> 0.94).
+# src side follows (512x4096 10.54 -> 5.80, 256 7.19 -> 2.45, 128 2.24 ->
+# 1.72, 192 2.52 -> 2.11).
+def _t2d_rows_ok(m, n, esz=4, desz=4):
+    if m < 64 or n < 4 * m or m * n < (1 << 18):
         return False
-    return m <= 1024 or _t2d_rows_g(m, esz) >= 8
+    g = _t2d_rows_g(m, esz)
+    if desz == 2:
+        return _t2d_rows32cast_ok(m, n) if esz == 4 else False
+    if desz != 4:
+        return m <= _T2D_ROWS_M_MAX and (m <= 1024 or g >= 8)
+    if m <= _T2D_ROWS_M_MAX:
+        return True
+    return m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8)
+
+
+def _t2d_rows32cast_ok(m, n):
+    """wave246: f32 -> f16/bf16 narrowing casts on the rows route."""
+    if m < 96 or m % 32 or n < 4 * m or m * n < (1 << 18):
+        return False
+    g = _t2d_rows_g(m, 4)
+    if m <= 1024:
+        if g <= 4:
+            return True
+        return (m & (m - 1)) == 0
+    if m > 2048:
+        return False
+    return g <= 4 or g in (16, 32)
 
 
 # wave244: the rows kernel also pays on 16-bit small-m planes.  The 16-bit
@@ -785,8 +864,9 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2):
 # 41.60 vs 44.04 at 32; 1024x8192 30.32 vs 34.90) and g = 128 keeps 64
 # (2048x8192 61.43 vs 66.13).  BM = m/4 wins at every g = 16 shape measured
 # and m/8 / m/2 lose (m=1280 32.63/41.07 vs 28.20; 768 22.31/29.94 vs 18.21).
-def _t2d_rows_cfg(m, esz, desz=2):
+def _t2d_rows_cfg(m, esz, desz=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
+    desz = esz if desz is None else desz
     if esz == 2:
         if desz == 2 and m < 384:
             return (32 if m < 160 else 64), 256
@@ -796,6 +876,11 @@ def _t2d_rows_cfg(m, esz, desz=2):
             return 64, 256
         return m // 4, 128
     g = _t2d_rows_g(m, esz)
+    if desz == 2:
+        if g <= 4:
+            return (m // 4, 128) if m >= 128 else (32, 256)
+    if desz == 4 and g <= 4 and m >= 128:
+        return m // 4, 128
     if g == 8 and m >= 384:
         return m // 4, 64
     if g >= 16 and m >= 768:
@@ -1062,7 +1147,7 @@ def _t2d_launch(sp, dp, slabs, m, n):
     # (g <= 4) and to f16/bf16 -> f32 casts (see _t2d_rows16_ok).  Slabs > 4
     # keep the tile.
     desz = dp.element_size()
-    rows = (esz == 4 and _t2d_rows_ok(m, n, esz)) or (
+    rows = (esz == 4 and _t2d_rows_ok(m, n, esz, desz)) or (
         esz == 2 and desz in (2, 4) and _t2d_rows16_ok(m, n, esz, desz))
     if rows and slabs <= 4:
         bm, bn = _t2d_rows_cfg(m, esz, desz)
