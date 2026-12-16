@@ -539,8 +539,43 @@ def _p4_plan(dst, src):
     return suffix // (d * c * b), b, c, d, src_side
 
 
+# wave243: the B-axis tile cap was 32 only because wave242 tuned on the
+# (16,32,64,128) shape where B itself is 32.  On shapes with B > 32 that cap
+# held the tile to 32 x 32 (1024 elements) whenever D was small, leaving 4x
+# the program count and narrow stores.  Measured at the kernel level,
+# interleaved min of 15 (ms, cap 32 -> new cap):
+#   f32 (16,128,64,32) 28.8 -> 18.7, (8,128,64,64) 22.7 -> 17.2,
+#       (4,128,32,128) 9.7 -> 8.6, (16,128,64,128) 81.6 -> 67.4;
+#   f16 (16,128,64,32) 25.9 -> 16.5, (8,128,64,64) 19.6 -> 15.0,
+#       (16,128,64,128) 68.8 -> 56.4; bf16 follows f16.
+# f64 keeps a 64-element B cap (128-wide tiles spilled on the source side:
+# 16x128x64x32 src 36.4 vs 31.4 ms; every measured shape still won 1.08-1.19x
+# over 32).  On the store side (src_side: destination is the dense partner, so
+# B is the contiguous store width) B > 128 wants the old 32 for 16-bit
+# (8x256x32x64 20.6 at 32 vs 22.9 at 64) and 64 for f32 (24.1 -> 23.1);
+# B <= 128 wants 128 for all three.  On the load side (dst_side: dense source,
+# B contiguous) 128 wins everywhere measured, including B = 256
+# (8x256x32x64 18.8 -> 14.9 f16, 22.8 -> 17.6 f32).  Masked B in 33..128
+# follows the same caps: (4,100,16,128) f32 5.9 -> 4.8, f16 5.4 -> 4.5.
+# Shapes at or below 512K elements keep the old 32 cap: the bigger tiles cut
+# the program count too far and lose there (2x256x16x64 f16 dst 2.52 -> 3.07,
+# f32 src 2.89 -> 3.18 at 64; 2x64x16x64 f16 dst 1.03 -> 1.05; measured on
+# three base offsets).  (4,100,16,128) at 819K elements still takes 128.
 _P4_TD = 128
-_P4_TB = 32
+_P4_TB = 128
+_P4_TB_F64 = 64
+_P4_TB_MIN = 1 << 19
+
+
+def _p4_tb_cap(src_side, b, esz, total):
+    """B-axis tile cap: 128 except f64, big-B store-side and tiny shapes."""
+    if total <= _P4_TB_MIN:
+        return 32
+    if esz >= 8:
+        return _P4_TB_F64
+    if src_side and b > 128:
+        return 32 if esz == 2 else 64
+    return _P4_TB
 
 
 def _p4_axis(x, cap, min_tile=8):
@@ -578,15 +613,17 @@ def _p4_grid(total):
 
 
 def _p4_launch(sp, dp, a, b, c, d, src_side):
+    esz = max(sp.element_size(), dp.element_size())
+    tb = _p4_tb_cap(src_side, b, esz, a * b * c * d)
     if src_side:
         i, j = d, b
         si1, do0, cs, cd = c * d, c * b, d, b
         ti, mi = _p4_axis(d, _P4_TD, 32)
-        tj, mj = _p4_axis(b, _P4_TB, 8)
+        tj, mj = _p4_axis(b, tb, 8)
     else:
         i, j = b, d
         si1, do0, cs, cd = c * b, c * d, b, d
-        ti, mi = _p4_axis(b, _P4_TB, 8)
+        ti, mi = _p4_axis(b, tb, 8)
         tj, mj = _p4_axis(d, _P4_TD, 32)
     ni = triton.cdiv(i, ti)
     nj = triton.cdiv(j, tj)

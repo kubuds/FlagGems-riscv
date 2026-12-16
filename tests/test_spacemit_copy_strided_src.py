@@ -293,6 +293,22 @@ def test_p4_tile_and_grid_rules():
     assert sm_copy._p4_grid(96) == (4, 24)
     assert sm_copy._p4_grid(16) == (4, 4)
     assert sm_copy._p4_grid(8) == (4, 2)
+    # wave243: B-axis cap follows direction, element size and data size
+    big = 1 << 20
+    assert sm_copy._p4_tb_cap(True, 32, 4, big) == 128
+    assert sm_copy._p4_tb_cap(True, 128, 4, big) == 128
+    assert sm_copy._p4_tb_cap(True, 256, 4, big) == 64
+    assert sm_copy._p4_tb_cap(False, 256, 4, big) == 128
+    assert sm_copy._p4_tb_cap(True, 128, 2, big) == 128
+    assert sm_copy._p4_tb_cap(True, 256, 2, big) == 32
+    assert sm_copy._p4_tb_cap(False, 256, 2, big) == 128
+    assert sm_copy._p4_tb_cap(True, 128, 8, big) == 64
+    assert sm_copy._p4_tb_cap(False, 256, 8, big) == 64
+    # tiny shapes keep 32; the 819K masked shape still takes 128
+    assert sm_copy._p4_tb_cap(False, 64, 4, 1 << 17) == 32
+    assert sm_copy._p4_tb_cap(False, 256, 2, 1 << 19) == 32
+    assert sm_copy._p4_tb_cap(True, 128, 4, 1 << 19) == 32
+    assert sm_copy._p4_tb_cap(False, 100, 2, 819200) == 128
 
 
 # (name, base shape, dtype pair, permutation dims)
@@ -352,6 +368,45 @@ def test_p4_dst_bits(name, base_shape, ddt, sdt, mk):
         view.zero_()
         view.copy_(src)
     assert torch.equal(_bits(view), _bits(ref)), name
+
+
+def test_p4_large_b_tile_bits():
+    """wave243: B > 32 shapes take the larger B-axis tile, bit for bit.
+
+    Covers both copy directions, f32/f16/bf16/f64, cast pairs, masked B
+    (50/100) and B = 256 where the store-side cap stays at 32/64.
+    """
+    cases = [
+        ((16, 128, 64, 32), F32, F32),
+        ((8, 128, 64, 64), F32, F32),
+        ((4, 128, 32, 128), F32, F32),
+        ((8, 64, 64, 128), F16, F16),
+        ((16, 64, 64, 64), BF16, BF16),
+        ((4, 128, 32, 128), F64, F64),
+        ((4, 50, 24, 64), F32, F32),
+        ((4, 100, 16, 128), F16, F16),
+        ((2, 256, 16, 64), F32, F32),
+        ((2, 256, 16, 64), F16, F16),
+        ((4, 256, 16, 64), F32, F32),
+        ((4, 256, 16, 64), F16, F16),
+        ((2, 64, 16, 64), F16, F64),
+    ]
+    for shape, ddt, sdt in cases:
+        base = _src(shape, sdt)
+        src = base.permute(0, 3, 2, 1)
+        dst = torch.empty(src.shape, dtype=ddt)
+        ref = _ref(dst.shape, dst.stride(), ddt, src)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(src)
+        assert torch.equal(_bits(dst), _bits(ref)), (shape, ddt, sdt, "src")
+        dview = torch.empty(shape, dtype=ddt).permute(0, 3, 2, 1)
+        s2 = _src(dview.shape, sdt)
+        ref2 = _ref(dview.shape, dview.stride(), ddt, s2)
+        with flag_gems.use_gems():
+            dview.zero_()
+            dview.copy_(s2)
+        assert torch.equal(_bits(dview), _bits(ref2)), (shape, ddt, sdt, "dst")
 
 
 def test_src_alias_falls_through():
