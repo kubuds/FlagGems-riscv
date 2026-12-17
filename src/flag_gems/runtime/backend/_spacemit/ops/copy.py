@@ -680,6 +680,9 @@ _T2D_ROWS16_M_MAX = 8192
 # wave246: f32 rows with g <= 4 (and g = 8 above 2048) runs to 4096; measured
 # to 4032 (g = 4) and 3968 (g = 8).
 _T2D_ROWS32_M_MAX = 4096
+# wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
+# 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
+_T2D_ROWS32CAST_M_MAX = 8192
 
 # wave236: at g = 8 the 256-lane launch is not merely mis-sized, the whole
 # shape is 10-30% off its best.  Splitting the destination rows into four
@@ -768,17 +771,31 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
 
 
 def _t2d_rows32cast_ok(m, n):
-    """wave246: f32 -> f16/bf16 narrowing casts on the rows route."""
+    """wave246: f32 -> f16/bf16 narrowing casts on the rows route.
+
+    wave248: above m = 2048 the g <= 4 class runs to 8192 (BM = m/4,
+    BN = 128; 1.09-1.13x at n = 4m and 1.16-1.20x at n = 16384 for bf16 and
+    f16), and the g = 16/32/64 classes join (g = 16 takes BN = 32 up to
+    6400, 1.04-1.17x; g = 32/64 take BN = 128, 1.04-1.12x).  g = 8 loses
+    (2176 0.79, 2432 0.79, 2944 0.81), 2048 (g = 128) stays on the cast tile
+    (0.82) and 4096/6144 (g = 128/256) stay off; measured to 8096.
+    """
     if m < 96 or m % 32 or n < 4 * m or m * n < (1 << 18):
+        return False
+    if m > _T2D_ROWS32CAST_M_MAX:
         return False
     g = _t2d_rows_g(m, 4)
     if m <= 1024:
         if g <= 4:
             return True
         return (m & (m - 1)) == 0
-    if m > 2048:
-        return False
-    return g <= 4 or g in (16, 32)
+    if m <= 2048:
+        return g <= 4 or g in (16, 32)
+    if g <= 4:
+        return True
+    if g == 16:
+        return m <= 6400
+    return g in (32, 64)
 
 
 # wave244: the rows kernel also pays on 16-bit small-m planes.  The 16-bit
@@ -856,6 +873,32 @@ def _t2d_rows32cast_ok(m, n):
 # class moves from 64x256 to 32x256 for n >= 512: 1024x4096 9.66 -> 8.73
 # (1.11), 1024x8192 19.35 -> 17.78 (1.09), 1024x2048 4.94 -> 4.41 (1.12),
 # 1024x512 1.46 -> 1.37 (1.07), while n = 128/256 keep 64x256 (0.99 vs 1.09).
+#
+# wave248: (1) the narrowing cast gate above m = 2048.  f32 -> bf16/f16,
+# direct rows kernel vs the cast tile (gate off), min of 3x3, bit exact,
+# valid n >= 4m shapes (tile -> rows, ms): 2080x8320 38.28 -> 34.67 (1.10),
+# 2336x9344 47.91 -> 42.51 (1.13), 3008x12032 79.14 -> 72.87 (1.09),
+# 4032x16128 149.51 -> 133.21 (1.12), 4128x16512 152.67 -> 133.20 (1.15),
+# 6112x24448 333.58 -> 294.63 (1.13), 8096x32384 598.03 -> 531.41 (1.13);
+# n = 16384: 2080 80.33 -> 67.09 (1.20), 3008 115.63 -> 98.58 (1.17),
+# 4032 154.73 -> 133.39 (1.16); f16 follows.  g = 16 takes BN = 32 (m/4)
+# through m = 6400: 2304x9216 70.11 -> 62.11 (1.13), 3840 196.57 -> 171.66
+# (1.15), 4864 317.16 -> 280.62 (1.13), 5376 387.64 -> 353.65 (1.10),
+# 5888 463.59 -> 438.75 (1.06), 6400 550.71 -> 527.40 (1.04), then 6912
+# only 1.02 and 7424/7936 0.99/0.97, so the class caps at 6400.  g = 32/64
+# take BN = 128: 2560x10240 1.08, 3584x14336 1.11, 5632x22528 1.12, 7680
+# 1.10, 3072 1.04, 5120 1.06, 7168 1.05.  g = 8 loses (2176x8704 0.79, 2432
+# 0.79, 2944 0.81), 2048 (g = 128) 0.82, 4096/6144 (g = 128/256) stay out;
+# cap 8192.
+# (2) f16/bf16 -> f32 cast g = 16 classes at n = 1024..1792: the wave247
+# n = 2048 floor was too high for m >= 4608.  n<2048 cfg: m/8 x 512 at 4608,
+# m/8 x 256 above (min of 8-10x3, tile -> rows): 4608x1024 1.03-1.05,
+# 4608x1536 1.04-1.07, 5632x1024 1.02-1.07, 6656x1024 1.05-1.09, 7680x1024
+# 1.04-1.07, 7680x1536 1.06-1.08.  m = 2560/3584 n=1024..1536 is mixed
+# (0.96-1.09 across runs) and m = 1536 unstable (1536x1024 repeated 60x: old
+# min 4.38 med 5.25, rows min 4.46 med 5.95), so those keep n >= 2048; n =
+# 512/768 keeps the tile (1536x512 0.66, 2560x512 0.71, 2560x768 0.93,
+# 1536x768 0.71).  n >= 2048 keeps the wave247 cfg (m/8 x 512 only at 1536).
 def _t2d_rows16_ok(m, n, esz=2, desz=2):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)."""
     if m < 96 or m > _T2D_ROWS16_M_MAX or m % 32:
@@ -874,7 +917,9 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2):
     if g in (32, 64):
         return m > 1024 and n >= 1024
     if g == 16:
-        return m > 1024 and n >= 2048
+        if m <= 1024:
+            return False
+        return n >= 1024 if m >= 4608 else n >= 2048
     return False
 
 
@@ -916,6 +961,8 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             if g in (32, 64):
                 return m // 4, 128
             if g == 16:
+                if n is not None and n < 2048:
+                    return m // 8, (512 if m <= 4608 else 256)
                 return m // 8, (512 if m <= 1536 else 256)
         return m // 4, 128
     g = _t2d_rows_g(m, esz)
