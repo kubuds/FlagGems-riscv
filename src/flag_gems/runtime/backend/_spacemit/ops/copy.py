@@ -941,6 +941,36 @@ def _t2d_rows32cast_ok(m, n):
 # 0.96), so the band ends at 4096.  m = 2560/3584 do not follow: only
 # 2560x2176 / 3584x2176 read 1.08 while 2048 and 2560..3072 are 0.98-1.01, so
 # they stay capped at n < 2048.  g = 8 / g <= 4 and cast routing unchanged.
+# wave251: the padded tile's destination-store side slows down whenever the
+# destination row stride (n elements, 2n bytes, n/32 cache lines) is 64 B
+# aligned but not 512 B aligned -- n % 32 == 0 and n % 256 != 0, i.e.
+# gcd(n/32, 256) <= 4.  On the m = 2560/3584 g = 16 classes that class loses
+# 2-12% from n = 2080 to n = 3200: direct rows kernel (m/4 x 32) vs the public
+# entry, min of 4x4, bit exact (ms, tile -> rows): 2560x2080 10.34 -> 9.86
+# (1.05), 2560x2112 10.84 -> 9.92 (1.09), 2560x2176 10.83 -> 10.15 (1.07),
+# 2560x2368 11.93 -> 11.01 (1.08), 2560x2400 11.92 -> 11.21 (1.06), 2560x2880
+# 14.18 -> 13.46 (1.05), 2560x3168 15.40 -> 14.99 (1.03), 2560x3200 15.43 ->
+# 14.87 (1.04), 3584x2080 14.16 -> 13.24 (1.07), 3584x2112 14.74 -> 13.26
+# (1.11), 3584x2176 14.72 -> 13.71 (1.07), 3584x2368 16.20 -> 14.90 (1.09),
+# 3584x2432 16.27 -> 15.22 (1.07), 3584x2880 19.39 -> 18.24 (1.06), 3584x3168
+# 21.17 -> 20.35 (1.04), 3584x3200 20.90 -> 20.35 (1.03).  The neighbours stay
+# out: n = 2048/2304/2560/2816/3072 (256-multiples, gcd >= 8) read 0.98-1.03
+# and n > 3200 falls back to 1.00-1.02 (3232 1.01, 3264 1.02, 3456 1.01-1.03,
+# 4128..4224 1.00-1.05, 5152..8320 1.00-1.01), so the band is 2048 <= n <= 3200
+# on that residue class.  The same residue class also keeps rows ahead on the
+# m >= 4608 g = 16 classes above n = 4096 (4608x4128 1.06, 4608x4224 1.08,
+# 4608x5152 1.07, 4608x6272 1.05, 4608x8320 1.07, 4608x8512 1.08, 6656x4128
+# 1.06, 6656x6272 1.04, 6656x8320 1.06, 6656x8512 1.07), so that branch has no
+# n cap; the 1024-multiples 8192/10240 stay flat (1.01, tile 128x256).
+# m = 1536 / 512 (also g = 16) are not touched: the m > 2048 guard keeps them
+# out.  Shipped public-entry A/B (old vs new gate, min of 3x3, bit exact, ms):
+# 2560x2112 10.97 -> 10.24 (1.07), 2560x2176 10.95 -> 10.55 (1.04), 2560x2400
+# 11.94 -> 11.71 (1.02), 3584x2112 14.94 -> 13.75 (1.09), 3584x2176 14.88 ->
+# 14.13 (1.05), 3584x2688 18.06 -> 17.41 (1.04), 3584x2880 19.72 -> 18.65
+# (1.06), 3584x3200 21.34 -> 20.85 (1.02), 4608x4128 37.50 -> 34.47 (1.09),
+# 4608x8320 74.09 -> 69.36 (1.07), 6656x4128 52.31 -> 48.41 (1.08), 6656x8320
+# 104.07 -> 97.50 (1.07); bf16 1.02-1.08, src side 1.03-1.08, slabbed 1.02-1.08.
+# g = 8 / g <= 4, casts and the other routes unchanged.
 def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
     plus wave249's g = 8 and g = 16 same-width classes."""
@@ -957,6 +987,9 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
                 return slabs == 1
             return m > 2048
         if g == 16 and m >= 4608 and 2048 <= n < 4096:
+            return True
+        if (g == 16 and m > 2048 and 2048 <= n and n % 32 == 0
+                and n % 256 != 0 and (m >= 4608 or n <= 3200)):
             return True
         return False
     if desz != 4:
