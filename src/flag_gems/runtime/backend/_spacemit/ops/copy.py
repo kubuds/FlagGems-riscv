@@ -899,13 +899,51 @@ def _t2d_rows32cast_ok(m, n):
 # min 4.38 med 5.25, rows min 4.46 med 5.95), so those keep n >= 2048; n =
 # 512/768 keeps the tile (1536x512 0.66, 2560x512 0.71, 2560x768 0.93,
 # 1536x768 0.71).  n >= 2048 keeps the wave247 cfg (m/8 x 512 only at 1536).
-def _t2d_rows16_ok(m, n, esz=2, desz=2):
-    """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)."""
+#
+# wave249: the same-width 16-bit gate only took g <= 4; the g = 8 and g = 16
+# classes the alias / padded tile serves are not all tile-bound.  Direct rows
+# kernel vs the public entry, min of 3x3, bit exact (ms, tile -> rows, cfg):
+# g = 8 at m = 1280/1792 and every g = 8 class above 2048 takes m/4 x 64 at
+# any n >= 128: 1280x4096 8.46 -> 7.89 (1.07), 1280x8192 16.86 -> 15.65
+# (1.08), 1280x16384 34.88 -> 31.87 (1.09), 1792x4096 12.45 -> 11.29 (1.10),
+# 1792x16384 52.47 -> 45.45 (1.15), 2304x4096 15.03 -> 13.86 (1.08),
+# 2304x16384 67.43 -> 55.67 (1.21), 4864x8192 64.29 -> 58.03 (1.11),
+# 6400x16384 186.33 -> 154.14 (1.21), 7936x4096 51.15 -> 46.75 (1.09);
+# small n keeps winning (2304x256 1.24 -> 0.78, 4864x128 1.31 -> 0.82,
+# 2304x192 1.08 -> 0.77) and so do slabbed cells (2x1280x8192 1.06,
+# 2x1792x4096 1.08, 2x2304x4096 1.02, 4x2304x4096 1.02).  m = 768 is the
+# exception: the direct kernel only wins at 768x128 (0.33 -> 0.30) while the
+# public entry loses 7-11% at 768x1024 / 768x2048 (0.89 / 0.88) and loses
+# slabbed (2x768x1024 0.80), so m = 768 stays on the tile; m/4 x 128 was
+# 21.6 ms at 2304x4096 where x 64 is 13.9.
+# g = 16 (2560, 3584, 4608, 5632, 6656, 7680 above 2048, and 1536): the
+# padded tile wins at large n, but rows at m/4 x 32 wins the small-n band
+# where the pad copy dominates: 2560x192 1.70 -> 0.92 (1.84), 2560x512 2.67
+# -> 2.34 (1.14), 2560x1024 4.83 -> 4.56 (1.06), 4608x256 3.35 -> 2.06
+# (1.63), 4608x1024 8.99 -> 7.81 (1.15), 6656x1536 18.19 -> 16.73 (1.09),
+# 7680x192 4.40 -> 2.51 (1.75); above 2048 the public entry turns negative at
+# n >= 3072 (2560x3072 0.96, 2560x4096 0.95, 6656x4096 0.97) and 2560x2048 is
+# borderline (0.95 in the 8x5 repeat), so the cap is n < 2048 for every class.
+# m = 1536 wins only below the pad floor (1536x128 1.11, 1536x512 1.15,
+# 1536x1536 1.09, 1536x2048 0.93), n < 2048 and slabs == 1 (2x1536x1024
+# 0.93); m = 512 (g = 16) wins only at n <= 256 and is left out.  Slabbed
+# g = 16 m > 2048 wins (2x5632x1024 1.15, 2x7680x1024 1.12, 4x4608x768 1.21).
+def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
+    """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
+    plus wave249's g = 8 and g = 16 same-width classes."""
     if m < 96 or m > _T2D_ROWS16_M_MAX or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
     if desz == 2:
-        return g <= (2 if m < 384 else 4)
+        if g <= (2 if m < 384 else 4):
+            return True
+        if g == 8 and m >= 1024 and n >= 128:
+            return True
+        if g == 16 and 128 <= n < 2048:
+            if m == 1536:
+                return slabs == 1
+            return m > 2048
+        return False
     if desz != 4:
         return False
     if m == 1024:
@@ -964,6 +1002,12 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                 if n is not None and n < 2048:
                     return m // 8, (512 if m <= 4608 else 256)
                 return m // 8, (512 if m <= 1536 else 256)
+        if desz == 2 and m >= 384:
+            g = _t2d_rows_g(m, esz)
+            if g == 8 and m >= 768:
+                return m // 4, 64
+            if g == 16 and m >= 1536:
+                return m // 4, 32
         return m // 4, 128
     g = _t2d_rows_g(m, esz)
     if desz == 2:
@@ -1238,7 +1282,7 @@ def _t2d_launch(sp, dp, slabs, m, n):
     # keep the tile.
     desz = dp.element_size()
     rows = (esz == 4 and _t2d_rows_ok(m, n, esz, desz)) or (
-        esz == 2 and desz in (2, 4) and _t2d_rows16_ok(m, n, esz, desz))
+        esz == 2 and desz in (2, 4) and _t2d_rows16_ok(m, n, esz, desz, slabs))
     if rows and slabs <= 4:
         bm, bn = _t2d_rows_cfg(m, esz, desz, n)
         grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
