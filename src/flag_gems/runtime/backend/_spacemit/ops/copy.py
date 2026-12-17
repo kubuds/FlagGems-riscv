@@ -928,6 +928,19 @@ def _t2d_rows32cast_ok(m, n):
 # 1536x1536 1.09, 1536x2048 0.93), n < 2048 and slabs == 1 (2x1536x1024
 # 0.93); m = 512 (g = 16) wins only at n <= 256 and is left out.  Slabbed
 # g = 16 m > 2048 wins (2x5632x1024 1.15, 2x7680x1024 1.12, 4x4608x768 1.21).
+# wave250: the n < 2048 cap was too tight for the larger g = 16 shapes.  At
+# m >= 4608 the padded tile also loses from n = 2048 through n = 4095; public
+# entry interleaved A/B, min of 3x3, bit exact (ms, tile -> rows): 4608x2048
+# 16.98 -> 16.05 (1.06), 4608x2176 19.67 -> 16.86 (1.17), 4608x2560 21.37 ->
+# 20.12 (1.06), 4608x3584 29.41 -> 28.91 (1.02), 4608x4032 36.18 -> 32.91
+# (1.10), 5632x2176 23.09 -> 20.42 (1.13), 6656x2176 26.73 -> 23.88 (1.12),
+# 7680x2176 30.49 -> 27.33 (1.12), 7680x3584 46.84 -> 46.28 (1.01); bf16
+# 1.05-1.15, src side 1.05-1.15, slabbed 1.05-1.17 (2x4608x2048 1.09,
+# 2x4608x2176 1.17, 4x4608x2176 1.17, 2x7680x3584 1.05).  The n = 4096 line
+# is flat (1.00) and above it the tile wins again (4608x6144 0.97, 6656x8192
+# 0.96), so the band ends at 4096.  m = 2560/3584 do not follow: only
+# 2560x2176 / 3584x2176 read 1.08 while 2048 and 2560..3072 are 0.98-1.01, so
+# they stay capped at n < 2048.  g = 8 / g <= 4 and cast routing unchanged.
 def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
     plus wave249's g = 8 and g = 16 same-width classes."""
@@ -943,6 +956,8 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
             if m == 1536:
                 return slabs == 1
             return m > 2048
+        if g == 16 and m >= 4608 and 2048 <= n < 4096:
+            return True
         return False
     if desz != 4:
         return False

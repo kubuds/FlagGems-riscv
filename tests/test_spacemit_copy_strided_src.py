@@ -845,7 +845,10 @@ def test_t2d_launch_gates():
     assert r16(2560, 128) and r16(2560, 1792) and not r16(2560, 64)
     assert not r16(2560, 2048) and not r16(2560, 4096)
     assert r16(4608, 192) and r16(6656, 1792) and r16(7680, 1792)
-    assert not r16(6656, 2048) and not r16(7680, 8192)
+    assert not r16(6656, 8192) and not r16(7680, 4096)
+    assert r16(4608, 2048) and r16(4608, 2176) and r16(5632, 3584)
+    assert r16(6656, 2048) and r16(6656, 3072) and r16(7680, 2048)
+    assert r16(4608, 4032) and not r16(4608, 4096) and not r16(2560, 2048)
     assert not r16(512, 4096) and not r16(3072, 4096)
     assert sm_copy._t2d_rows_cfg(768, 2) == (192, 64)   # gate closed, tile
     assert sm_copy._t2d_rows_cfg(1280, 2) == (320, 64)
@@ -1245,9 +1248,9 @@ def test_t2d_rows_16bit_same_wide_bits():
     """wave249: same-width 16-bit g = 8 and g = 16 rows classes.
 
     m = 1280/1792 and every g = 8 class above 2048 take m/4 x 64 at n >= 128;
-    m = 768 takes it for n <= 2048 and single-slab only.  The g = 16 classes
-    take m/4 x 32 in the small-n band (m = 1536: n < 2048; above 2048:
-    n <= 2048) and stay on the tile above it.
+    m = 768 stays on the tile.  The g = 16 classes take m/4 x 32 in the
+    small-n band (m = 1536: n < 2048 and single-slab; above 2048: n < 2048)
+    and wave250 extends that band to 2048 <= n < 4096 for every m >= 4608.
     """
     expect = {
         (1280, 4096): (320, 64), (1792, 8192): (448, 64),
@@ -1255,6 +1258,9 @@ def test_t2d_rows_16bit_same_wide_bits():
         (6400, 2048): (1600, 64), (7936, 256): (1984, 64),
         (1536, 1024): (384, 32), (2560, 512): (640, 32),
         (4608, 1792): (1152, 32), (7680, 1792): (1920, 32),
+        (4608, 2048): (1152, 32), (4608, 2176): (1152, 32),
+        (5632, 3584): (1408, 32), (6656, 3072): (1664, 32),
+        (7680, 2048): (1920, 32),
     }
     for dt in (F16, BF16):
         for (m, n), cfg in expect.items():
@@ -1273,7 +1279,8 @@ def test_t2d_rows_16bit_same_wide_bits():
                 got = base.t().contiguous()
             assert torch.equal(_bits(got), _bits(out)), (dt, m, n, "src")
     for m, n in ((768, 1024), (768, 4096), (1536, 2048), (2560, 2048),
-                 (2560, 4096), (3072, 4096), (1024, 4096), (2304, 64)):
+                 (2560, 2176), (2560, 4096), (3072, 4096), (1024, 4096),
+                 (2304, 64), (4608, 4096), (6656, 8192), (7680, 4608)):
         assert not sm_copy._t2d_rows16_ok(m, n)
         base = _src((n, m), F16)
         dst = torch.empty_strided((n, m), (1, n), dtype=F16)
@@ -1284,7 +1291,8 @@ def test_t2d_rows_16bit_same_wide_bits():
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
     for s, m, n in ((2, 2304, 1024), (2, 1280, 1024), (2, 768, 1024),
-                    (2, 4608, 512), (2, 1536, 1024)):
+                    (2, 4608, 512), (2, 1536, 1024), (2, 4608, 2048),
+                    (2, 4608, 2176), (2, 7680, 3584), (2, 4608, 4096)):
         base = _src((s, n, m), F16)
         dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F16)
         ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F16)
