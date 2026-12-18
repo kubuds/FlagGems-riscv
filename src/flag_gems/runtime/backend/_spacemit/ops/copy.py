@@ -1007,6 +1007,28 @@ def _t2d_rows32cast_ok(m, n):
 # 1.02, 2x4608x768 1.04); repeated at three allocation offsets the same cells
 # read 1.02-1.17.  m = 1536 stays on the tile below 2048 (mixed 0.85-1.05);
 # n >= 2048 cfg (m/8 x 256) and all other routes are unchanged.
+# wave254: the same g = 16 cast classes still beat the cast tile at n = 560..575
+# (BM = m/16).  Public entry interleaved A/B, min of 8x2, bit exact (ms, tile
+# -> rows): m = 2560 (BN = 512) 560 4.88 -> 3.93 (1.24), 575 5.53 -> 4.08
+# (1.35); m = 3584 (BN = 256) 560 6.73 -> 5.26 (1.28), 575 7.78 -> 5.72
+# (1.36); m = 4608 (BN = 256) 560 8.62 -> 6.68 (1.29), 575 9.76 -> 7.15
+# (1.37); m = 5632 560 10.43 -> 8.08 (1.29), 575 11.73 -> 8.67 (1.35);
+# m = 6656 560 12.23 -> 9.32 (1.31), 575 13.86 -> 10.04 (1.38); m = 7680
+# 560 14.08 -> 10.77 (1.31), 575 15.87 -> 11.57 (1.37).  bf16 2560x560 1.21,
+# 3584x560 1.27, 4608x560 1.29; src side 1.22 / 1.28 / 1.29.
+# In this narrow band BN = 256 beats 512 for m >= 3584 (3584x528 4.99 vs 5.15,
+# 5632x528 7.68 vs 8.53, 6656x528 8.89 vs 9.41, 7680x528 10.21 vs 10.70) while
+# m = 2560 wants 512 (560 3.93 vs 4.08); m = 4608 reads the same either way
+# (6.30 vs 6.35).  The floor is 560, not lower: in the 528..556 cells the rows
+# launch is address-sensitive at the public entry (2560x528 reads 0.87 in a
+# fresh allocation, 1.04/1.05 after an allocator shift; 544 swings 0.89-1.17
+# across runs), while 560..575 never goes below 1.03 in any run (three fresh
+# trials each 1.25-1.26 at 2560x560; 1.03-1.28 across all processes).  n = 512
+# with BN = 512 collapses (0.24-0.27, 16 programs); 512..559 stay on the tile.
+# m = 1536 scan (10 cfgs x 13 n): 128..640 lose 0.09-0.42, 896 / 1024 read
+# 0.90-1.06, 1152..2047 swing 0.90-1.19 across runs and configs with no stable
+# winner, so m = 1536 keeps n >= 2048.  n >= 576 cfg and all other routes are
+# unchanged.
 def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
     plus wave249's g = 8 and g = 16 same-width classes."""
@@ -1045,7 +1067,7 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
             return False
         if m == 1536:
             return n >= 2048
-        return n >= 576
+        return n >= 560
     return False
 
 
@@ -1090,6 +1112,8 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                 if n is not None and m > 1536:
                     lo = 1024 if m >= 4608 else 2048
                     if n < lo:
+                        if n < 576:
+                            return m // 16, (512 if m <= 2560 else 256)
                         return m // 16, (512 if m <= 4608 else 256)
                 if n is not None and n < 2048:
                     return m // 8, (512 if m <= 4608 else 256)
