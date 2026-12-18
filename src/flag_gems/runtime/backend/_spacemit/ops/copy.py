@@ -983,6 +983,30 @@ def _t2d_rows32cast_ok(m, n):
 # stays on the tile (2x768x1024 0.80 in wave249 and the band swings between
 # 0.77 and 1.20), hence slabs == 1.  cfg is unchanged (m/4 x 64); g = 8
 # m >= 1024, g = 16, casts and the other routes unchanged.
+# wave253: the f16/bf16 -> f32 cast g = 16 classes lose 5-38% to the cast tile
+# below their old n floor (1024 for m >= 4608, 2048 for m = 2560/3584).  The
+# old floor came from wave248's m/8 launch, which gives only 16 programs at
+# n = 1024 for m = 2560/3584 (and its public entry swung 0.96-1.09).  BM =
+# m/16 doubles the row blocks and stabilises it: public entry interleaved A/B,
+# min of 3x3, bit exact (ms, tile -> rows): 2560x576 5.85 -> 5.07 (1.15),
+# 2560x640 5.85 -> 5.32 (1.10), 2560x896 7.49 -> 6.43 (1.17), 2560x1088
+# 9.19 -> 7.65 (1.20), 2560x1152 9.24 -> 7.95 (1.16), 2560x1408 10.86 -> 9.46
+# (1.15), 2560x1664 12.92 -> 11.21 (1.15), 3584x576 7.85 -> 5.93 (1.32),
+# 3584x640 7.87 -> 6.48 (1.21), 3584x896 10.03 -> 8.60 (1.17), 3584x1088
+# 12.71 -> 10.49 (1.21), 3584x1408 15.30 -> 13.17 (1.16), 3584x1664 17.73 ->
+# 15.75 (1.13); m >= 4608: 4608x576 9.90 -> 7.16 (1.38), 4608x896 13.00 ->
+# 10.85 (1.20), 5632x576 11.92 -> 9.02 (1.32), 5632x896 15.87 -> 13.39 (1.19),
+# 6656x576 13.95 -> 10.33 (1.35), 6656x896 18.55 -> 15.61 (1.19), 7680x576
+# 15.94 -> 11.90 (1.34), 7680x896 21.40 -> 17.98 (1.19).  Odd n follows
+# (2560x600 1.09, 2560x641 1.25, 2560x1023 1.08, 2560x2047 1.04, 3584x600
+# 1.27, 3584x2047 0.99-1.06 across runs); boundary n = 512/560 stays on the
+# cast tile (512 1.00/1.01, 560 0.99/1.00) and 3584x512 is 0.27 at BN = 512 if
+# forced (16 programs), so the band starts at 576.  bf16 follows (2560x1152
+# 1.15, 2560x1408 1.16, 3584x640 1.22, 4608x768 1.08, 6656x896 1.18), src side
+# 1.03-1.19, slabbed 1.02-1.08 (2x2560x1024 1.03, 4x2560x1024 1.03, 2x3584x1408
+# 1.02, 2x4608x768 1.04); repeated at three allocation offsets the same cells
+# read 1.02-1.17.  m = 1536 stays on the tile below 2048 (mixed 0.85-1.05);
+# n >= 2048 cfg (m/8 x 256) and all other routes are unchanged.
 def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
     plus wave249's g = 8 and g = 16 same-width classes."""
@@ -1019,7 +1043,9 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     if g == 16:
         if m <= 1024:
             return False
-        return n >= 1024 if m >= 4608 else n >= 2048
+        if m == 1536:
+            return n >= 2048
+        return n >= 576
     return False
 
 
@@ -1061,6 +1087,10 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             if g in (32, 64):
                 return m // 4, 128
             if g == 16:
+                if n is not None and m > 1536:
+                    lo = 1024 if m >= 4608 else 2048
+                    if n < lo:
+                        return m // 16, (512 if m <= 4608 else 256)
                 if n is not None and n < 2048:
                     return m // 8, (512 if m <= 4608 else 256)
                 return m // 8, (512 if m <= 1536 else 256)
