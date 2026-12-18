@@ -834,7 +834,14 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(6176, 2) == (1544, 128)
     # wave249: same-width 16-bit g = 8 (m/4 x 64) and g = 16 (m/4 x 32) classes
     assert not r16(768, 1024) and not r16(768, 2048) and not r16(768, 2560)
-    assert not r16(768, 1024, slabs=2) and not r16(768, 128)
+    assert not r16(768, 1024, slabs=2)
+    # wave252: g = 8, m = 768 small-n band -- single slab, 96 <= n <= 384
+    assert r16(768, 96) and r16(768, 128) and r16(768, 192)
+    assert r16(768, 256) and r16(768, 320) and r16(768, 384)
+    assert r16(768, 100) and r16(768, 257) and r16(768, 383)
+    assert not r16(768, 64) and not r16(768, 80) and not r16(768, 95)
+    assert not r16(768, 385) and not r16(768, 416) and not r16(768, 1024)
+    assert not r16(768, 128, slabs=2) and not r16(768, 384, slabs=2)
     assert r16(1280, 4096) and r16(1792, 4096) and r16(3328, 4096)
     assert r16(2304, 128) and r16(2304, 4096) and r16(4864, 8192)
     assert r16(6400, 256) and r16(7936, 4096)
@@ -865,7 +872,7 @@ def test_t2d_launch_gates():
     assert not r16(4608, 5120) and not r16(4608, 8192)
     assert not r16(6656, 8192) and not r16(4608, 4129)
     assert not r16(1536, 2112) and not r16(512, 2112)
-    assert sm_copy._t2d_rows_cfg(768, 2) == (192, 64)   # gate closed, tile
+    assert sm_copy._t2d_rows_cfg(768, 2) == (192, 64)   # wave252 band cfg
     assert sm_copy._t2d_rows_cfg(1280, 2) == (320, 64)
     assert sm_copy._t2d_rows_cfg(1792, 2) == (448, 64)
     assert sm_copy._t2d_rows_cfg(2304, 2) == (576, 64)
@@ -1263,14 +1270,18 @@ def test_t2d_rows_16bit_same_wide_bits():
     """wave249: same-width 16-bit g = 8 and g = 16 rows classes.
 
     m = 1280/1792 and every g = 8 class above 2048 take m/4 x 64 at n >= 128;
-    m = 768 stays on the tile.  The g = 16 classes take m/4 x 32 in the
-    small-n band (m = 1536: n < 2048 and single-slab; above 2048: n < 2048)
-    and wave250 extends that band to 2048 <= n < 4096 for every m >= 4608;
-    wave251 adds the n % 32 == 0 / n % 256 != 0 stride class (2048 <= n <=
-    3200 on m = 2560/3584, no cap above m = 4608).
+    wave252 gives m = 768 the single-slab 96 <= n <= 384 band on the same
+    m/4 x 64 cfg (outside it m = 768 stays on the tile).  The g = 16 classes
+    take m/4 x 32 in the small-n band (m = 1536: n < 2048 and single-slab;
+    above 2048: n < 2048) and wave250 extends that band to 2048 <= n < 4096
+    for every m >= 4608; wave251 adds the n % 32 == 0 / n % 256 != 0 stride
+    class (2048 <= n <= 3200 on m = 2560/3584, no cap above m = 4608).
     """
     expect = {
         (1280, 4096): (320, 64), (1792, 8192): (448, 64),
+        (768, 96): (192, 64), (768, 128): (192, 64),
+        (768, 192): (192, 64), (768, 320): (192, 64),
+        (768, 384): (192, 64),
         (2304, 4096): (576, 64), (4864, 1024): (1216, 64),
         (6400, 2048): (1600, 64), (7936, 256): (1984, 64),
         (1536, 1024): (384, 32), (2560, 512): (640, 32),
@@ -1299,7 +1310,8 @@ def test_t2d_rows_16bit_same_wide_bits():
             with flag_gems.use_gems():
                 got = base.t().contiguous()
             assert torch.equal(_bits(got), _bits(out)), (dt, m, n, "src")
-    for m, n in ((768, 1024), (768, 4096), (1536, 2048), (2560, 2048),
+    for m, n in ((768, 64), (768, 80), (768, 416), (768, 448),
+                 (768, 1024), (768, 4096), (1536, 2048), (2560, 2048),
                  (2560, 2050), (2560, 2304), (2560, 4096), (3072, 4096),
                  (1024, 4096), (2304, 64), (4608, 4096), (4608, 5120),
                  (6656, 8192), (7680, 4608), (3584, 4128)):
@@ -1312,10 +1324,11 @@ def test_t2d_rows_16bit_same_wide_bits():
             dst.zero_()
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
-    for s, m, n in ((2, 2304, 1024), (2, 1280, 1024), (2, 768, 1024),
-                    (2, 4608, 512), (2, 1536, 1024), (2, 4608, 2048),
-                    (2, 4608, 2176), (2, 7680, 3584), (2, 4608, 4096),
-                    (2, 2560, 2176), (2, 3584, 3200), (2, 4608, 4128)):
+    for s, m, n in ((2, 2304, 1024), (2, 1280, 1024), (2, 768, 256),
+                    (2, 768, 1024), (2, 4608, 512), (2, 1536, 1024),
+                    (2, 4608, 2048), (2, 4608, 2176), (2, 7680, 3584),
+                    (2, 4608, 4096), (2, 2560, 2176), (2, 3584, 3200),
+                    (2, 4608, 4128)):
         base = _src((s, n, m), F16)
         dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F16)
         ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F16)

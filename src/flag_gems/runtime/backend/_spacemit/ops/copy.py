@@ -971,6 +971,18 @@ def _t2d_rows32cast_ok(m, n):
 # 4608x8320 74.09 -> 69.36 (1.07), 6656x4128 52.31 -> 48.41 (1.08), 6656x8320
 # 104.07 -> 97.50 (1.07); bf16 1.02-1.08, src side 1.03-1.08, slabbed 1.02-1.08.
 # g = 8 / g <= 4, casts and the other routes unchanged.
+# wave252: m = 768 is the one g = 8 class below 1024 that the wave249 gate
+# left on the tile.  Its small-n band (96 <= n <= 384, single slab) loses
+# 6-20% to the rows launch (BM = m/4, BN = 64): public entry A/B, min of 3x3,
+# bit exact (ms, tile -> rows): 768x96 0.340 -> 0.296 (1.15), 768x128 0.335
+# -> 0.300 (1.12), 768x160 0.384 -> 0.329 (1.17), 768x192 0.390 -> 0.367
+# (1.06), 768x288 0.527 -> 0.428 (1.23), 768x320 0.524 -> 0.476 (1.10),
+# 768x384 0.580 -> 0.482 (1.20); odd n follows (100 1.12, 127 1.13, 257 1.14,
+# 383 1.09); bf16 1.03-1.20, src side 1.06-1.16.  n = 64/80/95 and n >= 385
+# read 0.99-1.02, so the band starts at 96 and ends at 384.  Slabbed m = 768
+# stays on the tile (2x768x1024 0.80 in wave249 and the band swings between
+# 0.77 and 1.20), hence slabs == 1.  cfg is unchanged (m/4 x 64); g = 8
+# m >= 1024, g = 16, casts and the other routes unchanged.
 def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
     plus wave249's g = 8 and g = 16 same-width classes."""
@@ -981,6 +993,8 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
         if g <= (2 if m < 384 else 4):
             return True
         if g == 8 and m >= 1024 and n >= 128:
+            return True
+        if g == 8 and m == 768 and slabs == 1 and 96 <= n <= 384:
             return True
         if g == 16 and 128 <= n < 2048:
             if m == 1536:
