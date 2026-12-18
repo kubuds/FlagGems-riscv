@@ -776,7 +776,8 @@ def _t2d_rows32cast_ok(m, n):
     wave248: above m = 2048 the g <= 4 class runs to 8192 (BM = m/4,
     BN = 128; 1.09-1.13x at n = 4m and 1.16-1.20x at n = 16384 for bf16 and
     f16), and the g = 16/32/64 classes join (g = 16 takes BN = 32 up to
-    6400, 1.04-1.17x; g = 32/64 take BN = 128, 1.04-1.12x).  g = 8 loses
+    6400 and BM = m/8, BN = 256 for 6912..7424 (wave255), 1.04-1.17x;
+    g = 32/64 take BN = 128, 1.04-1.12x).  g = 8 loses
     (2176 0.79, 2432 0.79, 2944 0.81), 2048 (g = 128) stays on the cast tile
     (0.82) and 4096/6144 (g = 128/256) stay off; measured to 8096.
     """
@@ -794,7 +795,7 @@ def _t2d_rows32cast_ok(m, n):
     if g <= 4:
         return True
     if g == 16:
-        return m <= 6400
+        return m <= 7424
     return g in (32, 64)
 
 
@@ -1029,6 +1030,19 @@ def _t2d_rows32cast_ok(m, n):
 # 0.90-1.06, 1152..2047 swing 0.90-1.19 across runs and configs with no stable
 # winner, so m = 1536 keeps n >= 2048.  n >= 576 cfg and all other routes are
 # unchanged.
+# wave255: the narrowing cast g = 16 band 5376..6400 is thin (1.03-1.10 at
+# n = 4m) but stays positive and keeps m/4 x 32; the class above it was
+# rejected in wave248 only because m/4 x 32 loses there.  Cfg sweep at n = 4m
+# and n = 32768..37120 (min of 2x3, bit exact, tile = gate off): 6400x25600
+# m4x32 1.03-1.05, 6400x38400 0.96 -> m4x128 1.03; 6912x27648 m4x32
+# 1.01-1.03 -> m8x256 1.08, 6912x32768 1.01 -> 1.13, 6912x36864 0.95 -> 1.08;
+# 7424x29696 0.98-1.00 -> 1.09, 7424x32768 1.01 -> 1.14, 7424x37120 0.95 ->
+# 1.09; 7936x31744 m4x128 1.03-1.06 but m8x256 0.94, 8448 0.91-0.92, so the
+# cap sits at 7424.  Public entry A/B (old gate vs new, min of 3x3, bit
+# exact): 5376 1.01, 5888/6400 1.00 (unchanged), 6912 1.08-1.13, 7424
+# 1.09-1.14; boundary 6912x27647 (n < 4m), 7936x31744, 8448x33792 stay tile
+# (1.00); f16 follows.  Rule: g == 16 gate m <= 7424; cfg above 6400 is
+# (m/8, 256).
 def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
     plus wave249's g = 8 and g = 16 same-width classes."""
@@ -1129,6 +1143,8 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
     if desz == 2:
         if g <= 4:
             return (m // 4, 128) if m >= 128 else (32, 256)
+        if g == 16 and 6400 < m <= 7424:
+            return m // 8, 256
     if desz == 4 and g <= 4 and m >= 128:
         return m // 4, 128
     if g == 8 and m >= 384:
