@@ -680,6 +680,9 @@ _T2D_ROWS16_M_MAX = 8192
 # wave246: f32 rows with g <= 4 (and g = 8 above 2048) runs to 4096; measured
 # to 4032 (g = 4) and 3968 (g = 8).
 _T2D_ROWS32_M_MAX = 4096
+# wave256: f32 same-width g = 16 above 2048 runs on the rows kernel to 8192
+# (measured through m = 7936; the 8448/8960 tile cliff is left out).
+_T2D_ROWS32_G16_M_MAX = 8192
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -757,6 +760,33 @@ def _t2d_rows_g(m, esz):
 # is faster).  m = 96 keeps 32x256 (m/4 = 24 rows loses 0.79 -> 0.94).
 # src side follows (512x4096 10.54 -> 5.80, 256 7.19 -> 2.45, 128 2.24 ->
 # 1.72, 192 2.52 -> 2.11).
+# wave256: the f32 same-width g = 16 class above m = 2048 is not all tile.
+# The f32 pad tile only switches to 256x128 when n % 512 == 0 (wave241); for
+# every other n it keeps 512x64 and its destination store slows, while the
+# rows kernel stays flat (direct rows vs public-entry tile, interleaved, min
+# of 3x3, bit exact, ms at n = 4m + 32): 2304 57.4 -> 50.8 (1.13), 2816
+# 84.6 -> 76.5 (1.11), 3328 122.2 -> 113.5 (1.08), 3840 158.9 -> 151.7
+# (1.05), 4352 217.6 -> 194.7 (1.12), 4864 274.3 -> 242.5 (1.13), 5376
+# 330.7 -> 297.3 (1.11), 5888 386.0 -> 357.5 (1.08), 6400 460.2 -> 428.7
+# (1.07), 6912 538.7 -> 499.3 (1.08), 7424 628.2 -> 584.2 (1.08), 7936
+# 735.8 -> 682.1 (1.08).  8448/8960 read 1.49-1.54 but their tile path has a
+# cliff (tile 4.0-4.4 ns/elem vs 2.7) and stay out of this gate.  Aligned n
+# (n % 512 == 0) keep the 256x128 pad tile and rows wins only for m >= 4352
+# (4352 1.07, 4864 1.05, 5376 1.05, 5888 1.02, 6400 1.01-1.02) while 3328 /
+# 3840 read 1.00 and 6912 / 7424 / 7936 0.99-1.01, so aligned n take rows
+# only for 4352 <= m <= 6400.  m = 2304/2816 also win on aligned n near 4m
+# (1.02-1.06) but lose 2-8% past n = 12288 (16384 reads 0.92), so their
+# non-aligned branch is capped at n <= 14336; m > 2816 keeps no n cap (4352
+# reads 1.05-1.07 at 20480).  Non-16-aligned n follow the same win (2304
+# 9217 1.04, 9224 1.08; 4352 17424 1.15), so no further n guard is used.
+# Cfg: BM = m/4, BN = 32 through m = 2816 (2304 1.04-1.11, 2816 1.06-1.10);
+# above that BM = m/8, BN = 32 (m/4 x 32 loses 3328 0.98, 3840 0.92, 4352
+# 0.92, 4864 0.93 at n = 4m while m/8 x 32 reads 3328 1.02-1.08, 3840
+# 1.01-1.05, 4352 1.05-1.13, 4864 1.05-1.13; 5376 1.05-1.12, 5888
+# 1.02-1.09 and 6400 1.01-1.09 follow).  Cap m <= 8192 (measured to 7936).
+# g = 8 and g = 32/64 above 2048 keep losing to the tile (2560 10256 0.81,
+# 3072 12304 0.72, 3584 14352 0.81) and stay off; the g <= 4 / g = 8 gate
+# and its 4096 cap are unchanged.
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or n < 4 * m or m * n < (1 << 18):
         return False
@@ -767,7 +797,13 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
         return m <= _T2D_ROWS_M_MAX and (m <= 1024 or g >= 8)
     if m <= _T2D_ROWS_M_MAX:
         return True
-    return m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8)
+    if m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8):
+        return True
+    if g == 16 and m <= _T2D_ROWS32_G16_M_MAX:
+        if n % 512:
+            return m > 2816 or n <= 14336
+        return 4352 <= m <= 6400
+    return False
 
 
 def _t2d_rows32cast_ok(m, n):
@@ -1147,6 +1183,8 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             return m // 8, 256
     if desz == 4 and g <= 4 and m >= 128:
         return m // 4, 128
+    if desz == 4 and g == 16 and m > 2048:
+        return (m // 4 if m <= 2816 else m // 8), 32
     if g == 8 and m >= 384:
         return m // 4, 64
     if g >= 16 and m >= 768:
