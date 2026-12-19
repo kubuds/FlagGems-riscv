@@ -731,7 +731,29 @@ def test_t2d_launch_gates():
     assert ok(16128, 64544)
     assert not ok(16640, 66560)     # past the 16384 cap
     assert not ok(16128, 64511)     # n < 4m
-    assert not ok(8704, 34848)      # g = 32 above 8192 stays off
+    # wave258: the m >= 8192 tile cliff opens every f32 g >= 32 class on
+    # the shipped cfg; g = 256 keeps non-aligned n through 12288 only
+    # (16384 aligned 1.18, non-aligned 0.88), cap shared at 16384
+    assert ok(8192, 32768) and ok(8192, 32800)
+    assert ok(8704, 34816) and ok(8704, 34848)
+    assert ok(9216, 36864) and ok(9216, 36896)
+    assert ok(9728, 38912) and ok(9728, 38944)
+    assert ok(10240, 40960) and ok(10240, 40992)
+    assert ok(11264, 45056) and ok(11264, 45088)
+    assert ok(12288, 49152) and ok(12288, 49184)
+    assert ok(13312, 53248) and ok(13312, 53280)
+    assert ok(14336, 57344) and ok(14336, 57376)
+    assert ok(15872, 63488) and ok(15872, 63520)
+    assert ok(16384, 65536) and not ok(16384, 65568)
+    assert not ok(16896, 67584)     # past the 16384 cap
+    assert not ok(8192, 32767)      # n < 4m
+    assert not ok(7680, 30720) and not ok(7680, 30752)
+    assert not ok(6656, 26656)      # below the cliff
+    assert sm_copy._t2d_rows_cfg(8704, 4) == (2176, 128)
+    assert sm_copy._t2d_rows_cfg(9216, 4) == (2304, 128)
+    assert sm_copy._t2d_rows_cfg(10240, 4) == (2560, 64)
+    assert sm_copy._t2d_rows_cfg(12288, 4) == (3072, 64)
+    assert sm_copy._t2d_rows_cfg(16384, 4) == (4096, 64)
     assert sm_copy._t2d_rows_cfg(8448, 4) == (1056, 32)
     assert sm_copy._t2d_rows_cfg(8960, 4) == (1120, 32)
     assert sm_copy._t2d_rows_cfg(16128, 4) == (2016, 32)
@@ -1225,7 +1247,7 @@ def test_t2d_rows_f32_g16_high_bits():
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
     for m, n in ((6912, 27648), (7424, 29696), (7936, 31744),
-                 (16640, 66560), (8704, 34848), (2560, 10256),
+                 (16640, 66560), (2560, 10256),
                  (3072, 12304), (3584, 14352)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
     # non-16-aligned n follows the same class (n % 512 != 0)
@@ -1242,6 +1264,36 @@ def test_t2d_rows_f32_g16_high_bits():
         dst.zero_()
         dst.copy_(base)
     assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_t2d_rows_f32_high_g_bits():
+    """wave258: f32 same-width g = 32/64/128/256 above m = 8192 take rows.
+
+    One shape per class at n = 4m + 32 on the shipped cfg (m/4 x 128 for
+    g = 32/64, m/4 x 64 for g = 128/256); the 8192 boundary and the 16384
+    g = 256 aligned/non-aligned split are pinned in the gate test.  Both
+    public entries, NaN/inf/-inf/-0 sources, bit for bit.
+    """
+    expect = {
+        (8704, 34848): (2176, 128),
+        (9216, 36896): (2304, 128),
+        (10240, 40992): (2560, 64),
+        (12288, 49184): (3072, 64),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "dst")
+        with flag_gems.use_gems():
+            out = base.t().contiguous()
+        assert torch.equal(_bits(out), _bits(base.t().contiguous())), (m, n, "src")
 
 
 def test_t2d_rows_32cast_bits():

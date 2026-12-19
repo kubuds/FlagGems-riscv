@@ -684,7 +684,8 @@ _T2D_ROWS32_M_MAX = 4096
 # (measured through m = 7936; the 8448/8960 tile cliff is left out).
 # wave257: cap raised to 16384 (measured through m = 16128; the tile cliff
 # keeps both aligned and non-aligned n on rows, 1.30-1.56x).
-_T2D_ROWS32_G16_M_MAX = 16384
+# wave258: the same high band opens the g >= 32 classes; cap shared.
+_T2D_ROWS32_HIGH_M_MAX = 16384
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -811,6 +812,27 @@ def _t2d_rows_g(m, esz):
 # 8192 also edge out the tile (8704 g = 32 1.18, 9728 g = 32 1.16, 8192 /
 # 9216 1.07, 10240 1.04, 12288/13312 1.01, 14336 0.99, 15360 0.99) and
 # stay off this wave.
+# wave258: the m >= 8192 tile cliff is not specific to g = 16: every f32
+# same-width g >= 32 class wins on rows there too, with its shipped cfg.
+# Direct rows vs public-entry tile, min of 2x2, bit exact (ms, tile -> rows,
+# non-aligned n = 4m + 32): g = 32 (m/4 x 128) 8704x34848 1247 -> 1002
+# (1.25), 12800x51232 2671 -> 2149 (1.24), 15872x63520 3997 -> 3282
+# (1.22); aligned n = 4m reads 1.16-1.19; n sweep 4m..8m at 8704/9728 on
+# m/16 x 128 keeps 1.21-1.27 on both aligned and non-aligned n.  g = 64
+# (m/4 x 128):
+# 9216x36896 1373 -> 1199 (1.15), 11264 1.15, 13312 1.14, 15360 1.15;
+# aligned 1.08-1.11.  g = 128 (m/4 x 64): 10240 1.08, 14336 1.06 (aligned
+# 1.06).  g = 256 (m/4 x 64): 8192 1.11 (aligned 1.07), 12288 1.07, 16384
+# aligned 1.18 but non-aligned 0.88 (the 256x128 pad tile collapses on
+# aligned n there, the 512x64 tile does not), so g = 256 takes non-aligned
+# n only through 12288 and aligned n (n % 512 == 0) through 16384.  Below
+# the cliff g = 32 loses: 2560..7680 read 0.74-0.88 on rows (bench 512*odd,
+# n = 4m and 4m + 32; tile 2.6-3.0 ns/elem below 8192, 3.9-4.1 above).
+# Cfg scan at 8704/12800/15872: BN = 128 is 10-15% ahead of BN = 32/64
+# for g = 32 (1.24 vs 1.09-1.15), BM = m/4, m/8 and m/16 within 2%, so the
+# shipped (m/4, BN by g) stays; BN = 128 collapses for g = 128/256 (10240
+# 0.81, 12288 0.55, 14336 0.90).  Cap 16384 (measured to 16384; next
+# g = 32 m = 16896 left out).
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or n < 4 * m or m * n < (1 << 18):
         return False
@@ -823,9 +845,14 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
         return True
     if m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8):
         return True
-    if g == 16 and m <= _T2D_ROWS32_G16_M_MAX:
-        if m > 8192:
+    if 8192 <= m <= _T2D_ROWS32_HIGH_M_MAX:
+        if g == 16:
             return True
+        if g in (32, 64, 128):
+            return True
+        if g == 256:
+            return m <= 12288 or n % 512 == 0
+    if g == 16 and m <= _T2D_ROWS32_HIGH_M_MAX:
         if n % 512:
             return m > 2816 or n <= 14336
         return 4352 <= m <= 6400
