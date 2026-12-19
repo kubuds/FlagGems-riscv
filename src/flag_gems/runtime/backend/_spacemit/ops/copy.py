@@ -682,7 +682,9 @@ _T2D_ROWS16_M_MAX = 8192
 _T2D_ROWS32_M_MAX = 4096
 # wave256: f32 same-width g = 16 above 2048 runs on the rows kernel to 8192
 # (measured through m = 7936; the 8448/8960 tile cliff is left out).
-_T2D_ROWS32_G16_M_MAX = 8192
+# wave257: cap raised to 16384 (measured through m = 16128; the tile cliff
+# keeps both aligned and non-aligned n on rows, 1.30-1.56x).
+_T2D_ROWS32_G16_M_MAX = 16384
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -787,6 +789,28 @@ def _t2d_rows_g(m, esz):
 # g = 8 and g = 32/64 above 2048 keep losing to the tile (2560 10256 0.81,
 # 3072 12304 0.72, 3584 14352 0.81) and stay off; the g <= 4 / g = 8 gate
 # and its 4096 cap are unchanged.
+# wave257: the f32 g = 16 rows gate runs to m = 16384 (measured through
+# m = 16128).  The 8448/8960 cliff is not a corner: every g = 16 m from
+# 8448 to 16128 wins on both aligned and non-aligned n.  Direct rows
+# (BM = m/8, BN = 32) vs public-entry tile, min of 2x2, bit exact, n = 4m
+# then 4m + 32 (ms, tile -> rows): 8448 1105 -> 780 (1.42) / 1208 -> 811
+# (1.49), 8960 1204 -> 907 (1.33) / 1299 -> 889 (1.46), 9472 1344 -> 997
+# (1.35) / 1433 -> 995 (1.44), 9984 1493 -> 1140 (1.31) / 1563 -> 1116
+# (1.40), 10496 1654 -> 1250 (1.32) / 1762 -> 1253 (1.41), 11008 1811 ->
+# 1367 (1.33) / 1924 -> 1376 (1.40), 11520 1972 -> 1523 (1.30) / 2104 ->
+# 1510 (1.39), 12032 2149 -> 1642 (1.31) / 2255 -> 1633 (1.38), 12544
+# 2348 -> 1801 (1.30) / 2517 -> 1787 (1.41), 13056 2534 -> 1941 (1.31) /
+# 2710 -> 1934 (1.40), 13568 2770 -> 2094 (1.32) / 2925 -> 2088 (1.40),
+# 14080 2967 -> 2263 (1.31) / 3104 -> 2254 (1.38), 14592 3202 -> 2428
+# (1.32) / 3415 -> 2411 (1.42), 15104 3409 -> 2595 (1.31) / 3612 -> 2579
+# (1.40), 15616 3661 -> 2767 (1.32) / 3888 -> 2762 (1.41), 16128 3885 ->
+# 2943 (1.32) / 4056 -> 2934 (1.38).  n sweep at m = 8448 and 8960, aligned
+# n = 33792..49152 and non-aligned 33824..49216, all read 1.41-1.56x.  Cfg
+# scan at 8448/8960 keeps BM = m/8, BN = 32 (m/4 x 32 reads 0.99/0.96,
+# m/16 x 32 0.95/0.99, BN = 64/128/256 0.78-0.88).  Other g classes above
+# 8192 also edge out the tile (8704 g = 32 1.18, 9728 g = 32 1.16, 8192 /
+# 9216 1.07, 10240 1.04, 12288/13312 1.01, 14336 0.99, 15360 0.99) and
+# stay off this wave.
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or n < 4 * m or m * n < (1 << 18):
         return False
@@ -800,6 +824,8 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8):
         return True
     if g == 16 and m <= _T2D_ROWS32_G16_M_MAX:
+        if m > 8192:
+            return True
         if n % 512:
             return m > 2816 or n <= 14336
         return 4352 <= m <= 6400

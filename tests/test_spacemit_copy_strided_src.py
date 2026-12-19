@@ -721,8 +721,20 @@ def test_t2d_launch_gates():
     assert not ok(3328, 13312) and not ok(3840, 15360)
     assert not ok(2304, 14368) and not ok(2816, 14592)
     assert not ok(6912, 27648) and not ok(7424, 29696)
-    assert not ok(7936, 31744) and not ok(8448, 33824)
+    assert not ok(7936, 31744) and not ok(16640, 66560)
     assert not ok(4352, 17407)
+    # wave257: the g = 16 rows gate runs to m = 16384 (measured to
+    # 16128); above 8192 both aligned and non-aligned n take rows
+    assert ok(8448, 33792) and ok(8448, 33824) and ok(8960, 35840)
+    assert ok(8960, 35872) and ok(9472, 37888) and ok(10496, 42016)
+    assert ok(12032, 48160) and ok(14080, 56352) and ok(16128, 64512)
+    assert ok(16128, 64544)
+    assert not ok(16640, 66560)     # past the 16384 cap
+    assert not ok(16128, 64511)     # n < 4m
+    assert not ok(8704, 34848)      # g = 32 above 8192 stays off
+    assert sm_copy._t2d_rows_cfg(8448, 4) == (1056, 32)
+    assert sm_copy._t2d_rows_cfg(8960, 4) == (1120, 32)
+    assert sm_copy._t2d_rows_cfg(16128, 4) == (2016, 32)
     assert sm_copy._t2d_rows_cfg(2304, 4) == (576, 32)
     assert sm_copy._t2d_rows_cfg(2816, 4) == (704, 32)
     assert sm_copy._t2d_rows_cfg(3328, 4) == (416, 32)
@@ -1168,8 +1180,10 @@ def test_t2d_rows_f32_g16_high_bits():
     The padded 512x64 tile keeps its slow destination store on every
     n % 512 != 0; rows wins there through m = 7936 (BM = m/4 x 32 to
     m = 2816, m/8 x 32 above; m <= 2816 capped at n <= 14336).  Aligned
-    n % 512 == 0 takes rows only for 4352 <= m <= 6400.  Both public
-    entries, NaN/inf/-inf/-0 sources, bit for bit.
+    n % 512 == 0 takes rows only for 4352 <= m <= 6400.  wave257
+    extends the cap to m = 16384 (measured to 16128), where the tile
+    cliff puts both aligned and non-aligned n on rows at m/8 x 32.
+    Both public entries, NaN/inf/-inf/-0 sources, bit for bit.
     """
     expect = {
         (2304, 9248): (576, 32), (2304, 14080): (576, 32),
@@ -1179,6 +1193,9 @@ def test_t2d_rows_f32_g16_high_bits():
         (4864, 19488): (608, 32), (5376, 21760): (672, 32),
         (6400, 25600): (800, 32), (6912, 27680): (864, 32),
         (7424, 29728): (928, 32), (7936, 31776): (992, 32),
+        (8448, 33792): (1056, 32), (8448, 33824): (1056, 32),
+        (8960, 35840): (1120, 32), (8960, 35872): (1120, 32),
+        (9472, 37920): (1184, 32), (10496, 42016): (1312, 32),
     }
     for (m, n), cfg in expect.items():
         assert sm_copy._t2d_rows_ok(m, n), (m, n)
@@ -1208,7 +1225,7 @@ def test_t2d_rows_f32_g16_high_bits():
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
     for m, n in ((6912, 27648), (7424, 29696), (7936, 31744),
-                 (8448, 33824), (8960, 35872), (2560, 10256),
+                 (16640, 66560), (8704, 34848), (2560, 10256),
                  (3072, 12304), (3584, 14352)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
     # non-16-aligned n follows the same class (n % 512 != 0)
