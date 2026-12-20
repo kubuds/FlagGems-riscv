@@ -721,7 +721,7 @@ def test_t2d_launch_gates():
     assert not ok(3328, 13312) and not ok(3840, 15360)
     assert not ok(2304, 14368) and not ok(2816, 14592)
     assert not ok(6912, 27648) and not ok(7424, 29696)
-    assert not ok(7936, 31744) and not ok(16640, 66560)
+    assert not ok(7936, 31744) and not ok(16640, 66559)
     assert not ok(4352, 17407)
     # wave257: the g = 16 rows gate runs to m = 16384 (measured to
     # 16128); above 8192 both aligned and non-aligned n take rows
@@ -729,7 +729,7 @@ def test_t2d_launch_gates():
     assert ok(8960, 35872) and ok(9472, 37888) and ok(10496, 42016)
     assert ok(12032, 48160) and ok(14080, 56352) and ok(16128, 64512)
     assert ok(16128, 64544)
-    assert not ok(16640, 66560)     # past the 16384 cap
+    assert not ok(20992, 83968)     # past the 20480 cap
     assert not ok(16128, 64511)     # n < 4m
     # wave258: the m >= 8192 tile cliff opens every f32 g >= 32 class on
     # the shipped cfg; g = 256 keeps non-aligned n through 12288 only
@@ -745,7 +745,23 @@ def test_t2d_launch_gates():
     assert ok(14336, 57344) and ok(14336, 57376)
     assert ok(15872, 63488) and ok(15872, 63520)
     assert ok(16384, 65536) and not ok(16384, 65568)
-    assert not ok(16896, 67584)     # past the 16384 cap
+    # wave259: shared cap rises to 20480 (measured through 20480);
+    # g = 16/32 keep 1.20-1.41x, g = 64 1.10x, g = 128 1.05-1.08x,
+    # g = 256 1.06-1.07x; g = 256 non-aligned n still misses at 16384
+    # (0.85) and joins at 20480
+    assert ok(16640, 66560) and ok(16640, 66592)
+    assert ok(16896, 67616) and ok(17408, 69664) and ok(17920, 71712)
+    assert ok(18432, 73760) and ok(18944, 75808) and ok(19456, 77856)
+    assert ok(19968, 79904) and ok(20224, 80928)
+    assert ok(20480, 81920) and ok(20480, 81952) and ok(20480, 81984)
+    assert not ok(16384, 65568)     # g = 256 non-aligned below 20480
+    assert not ok(20992, 83968)     # past the 20480 cap
+    assert not ok(20480, 81919)     # n < 4m
+    assert sm_copy._t2d_rows_cfg(16640, 4) == (2080, 32)
+    assert sm_copy._t2d_rows_cfg(16896, 4) == (4224, 128)
+    assert sm_copy._t2d_rows_cfg(17408, 4) == (4352, 128)
+    assert sm_copy._t2d_rows_cfg(18432, 4) == (4608, 64)
+    assert sm_copy._t2d_rows_cfg(20480, 4) == (5120, 64)
     assert not ok(8192, 32767)      # n < 4m
     assert not ok(7680, 30720) and not ok(7680, 30752)
     assert not ok(6656, 26656)      # below the cliff
@@ -1205,6 +1221,7 @@ def test_t2d_rows_f32_g16_high_bits():
     n % 512 == 0 takes rows only for 4352 <= m <= 6400.  wave257
     extends the cap to m = 16384 (measured to 16128), where the tile
     cliff puts both aligned and non-aligned n on rows at m/8 x 32.
+    wave259 raises the shared cap to 20480.
     Both public entries, NaN/inf/-inf/-0 sources, bit for bit.
     """
     expect = {
@@ -1247,7 +1264,7 @@ def test_t2d_rows_f32_g16_high_bits():
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
     for m, n in ((6912, 27648), (7424, 29696), (7936, 31744),
-                 (16640, 66560), (2560, 10256),
+                 (20992, 83968), (2560, 10256),
                  (3072, 12304), (3584, 14352)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
     # non-16-aligned n follows the same class (n % 512 != 0)

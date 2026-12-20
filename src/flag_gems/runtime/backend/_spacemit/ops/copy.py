@@ -685,7 +685,9 @@ _T2D_ROWS32_M_MAX = 4096
 # wave257: cap raised to 16384 (measured through m = 16128; the tile cliff
 # keeps both aligned and non-aligned n on rows, 1.30-1.56x).
 # wave258: the same high band opens the g >= 32 classes; cap shared.
-_T2D_ROWS32_HIGH_M_MAX = 16384
+# wave259: cap raised to 20480 (probed through 20480; 20480x81952 is
+# 6.25 GiB a tensor, three in flight 18.75 GiB of the 31 GiB board).
+_T2D_ROWS32_HIGH_M_MAX = 20480
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -833,6 +835,19 @@ def _t2d_rows_g(m, esz):
 # shipped (m/4, BN by g) stays; BN = 128 collapses for g = 128/256 (10240
 # 0.81, 12288 0.55, 14336 0.90).  Cap 16384 (measured to 16384; next
 # g = 32 m = 16896 left out).
+# wave259: the high band runs to m = 20480.  Direct rows vs public-entry
+# tile, fresh process per shape, min of 2x2, bit exact, n = 4m + 32
+# unless noted (ms, tile -> rows): g = 16 (m/8 x 32) 16640 4422 -> 3159
+# (1.40), 18176 5092 -> 3720 (1.37), 19200 5854 -> 4151 (1.41), 20224
+# 6461 -> 4694 (1.38); g = 32 (m/4 x 128) 16896 4491 -> 3720 (1.21),
+# 17920 5032 -> 4171 (1.21), 18944 5686 -> 4669 (1.22), 19968 6211 ->
+# 5170 (1.20); g = 64 (m/4 x 128) 17408 4689 -> 4236 (1.11), 19456 5872
+# -> 5337 (1.10); g = 128 (m/4 x 64) 18432 5416 -> 5019 (1.08; BN 32
+# 0.96-0.99, BN 128 0.84-0.88); g = 256 (m/4 x 64) 20480 6636 -> 6183
+# (1.07) at 4m + 32 and 6477 -> 6140 (1.06) at 4m.  The 16384 g = 256
+# split is unchanged (aligned 1.13, non-aligned 0.85), so g = 256
+# non-aligned n reopens only at m = 20480 (m <= 12288 already open).
+# Cfg unchanged.
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or n < 4 * m or m * n < (1 << 18):
         return False
@@ -851,7 +866,7 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
         if g in (32, 64, 128):
             return True
         if g == 256:
-            return m <= 12288 or n % 512 == 0
+            return m <= 12288 or n % 512 == 0 or m >= 20480
     if g == 16 and m <= _T2D_ROWS32_HIGH_M_MAX:
         if n % 512:
             return m > 2816 or n <= 14336
