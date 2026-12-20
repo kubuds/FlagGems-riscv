@@ -848,17 +848,49 @@ def _t2d_rows_g(m, esz):
 # split is unchanged (aligned 1.13, non-aligned 0.85), so g = 256
 # non-aligned n reopens only at m = 20480 (m <= 12288 already open).
 # Cfg unchanged.
+# wave260: boundary review of the f32 same-width rows gate.  Two findings.
+# (1) The old n >= 4m rule is stale for the g <= 4 and g = 8 classes: rows
+# wins at every ratio down to n = 768 (n = 4m - 1 included).  Direct rows vs
+# public-entry tile, interleaved, min of 2x2-3x3, bit exact (ms, tile ->
+# rows): 1088x1088 3.60 -> 2.88 (1.25), 1088x4351 12.13 -> 11.35 (1.07),
+# 1216x2432 7.74 -> 6.64 (1.17), 1600x1600 7.17 -> 5.81 (1.23), 1984x3968
+# 19.00 -> 17.06 (1.11), 2080x2080 11.08 -> 8.96 (1.24), 3008x768 5.70 ->
+# 5.09 (1.12), 4032x8064 77.36 -> 67.54 (1.15), 528x768 0.97 -> 0.61 (1.58),
+# 1040x1040 3.08 -> 2.47 (1.24), 1152x1152 3.93 -> 3.22 (1.22), 1152x4607
+# 13.80 -> 13.23 (1.04), 2176x768 4.48 -> 3.84 (1.17), 3968x1536 14.88 ->
+# 13.21 (1.13); 232-576 widths read 1.3-1.8x at n = 768..1536.  Below
+# n = 768 the narrow 1024x16 tile still wins on the large-m shapes (3008x512
+# 0.79, 4032x512 0.77, 3008x384 0.61) while small m is mixed (1600x256 1.34,
+# 1600x384 0.92, 1600x176 0.99), so the branch keeps n >= 768 and leaves
+# n < 768 on tile.  g = 16 below 4m also won the two probed shapes
+# (2304x2304 1.13, 2304x4608 1.07) but g = 32 loses (2560x2560 0.84) and
+# stays out; the g <= 4 / g = 8 branch still stops at m = 4096 (4224x16896
+# g = 8 stays tile).
+# (2) Shapes with m % 4 != 0 hit the floor m//4 cfg: cdiv(m, m//4) runs a
+# fifth full BM-iteration block with almost every row masked out.  Using
+# ceil(m/4) (ceil(m/8) for the m > 2816 g = 16 branch, ceil(m/4) for
+# g >= 16) keeps four blocks: public entry 1001x4004 17.36 -> 9.27 (1.87),
+# 1002x4008 16.69 -> 9.09 (1.84), 1298x5192 26.58 -> 14.68 (1.81),
+# 3002x12008 143.06 -> 75.33 (1.90), 4030x16120 282.63 -> 147.13 (1.92).
+# Canonical m (multiple of 16) resolves to the same BM as before.  m % 32
+# == 16 (g = 1) shapes were probed and win as well: 1040x4160 11.03 -> 9.58
+# (1.15), 1040x16384 45.44 -> 36.84 (1.23), 1104x4416 12.17 -> 10.52
+# (1.16), and the small non-16-multiple m = 100/132/68/80/96 read 1.7-3.0x.
 def _t2d_rows_ok(m, n, esz=4, desz=4):
-    if m < 64 or n < 4 * m or m * n < (1 << 18):
+    if m < 64 or m * n < (1 << 18):
         return False
     g = _t2d_rows_g(m, esz)
     if desz == 2:
         return _t2d_rows32cast_ok(m, n) if esz == 4 else False
     if desz != 4:
+        if n < 4 * m:
+            return False
         return m <= _T2D_ROWS_M_MAX and (m <= 1024 or g >= 8)
+    if 128 <= m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8):
+        return n >= 768
+    if n < 4 * m:
+        return False
     if m <= _T2D_ROWS_M_MAX:
-        return True
-    if m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8):
         return True
     if 8192 <= m <= _T2D_ROWS32_HIGH_M_MAX:
         if g == 16:
@@ -1250,14 +1282,14 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
         if g == 16 and 6400 < m <= 7424:
             return m // 8, 256
     if desz == 4 and g <= 4 and m >= 128:
-        return m // 4, 128
+        return (m + 3) // 4, 128
     if desz == 4 and g == 16 and m > 2048:
-        return (m // 4 if m <= 2816 else m // 8), 32
+        return ((m + 3) // 4 if m <= 2816 else (m + 7) // 8), 32
     if g == 8 and m >= 384:
-        return m // 4, 64
+        return (m + 3) // 4, 64
     if g >= 16 and m >= 768:
         bn = 32 if g == 16 else (128 if g in (32, 64) else 64)
-        return m // 4, bn
+        return (m + 3) // 4, bn
     bn = min(_T2D_ROWS_BN, max(32, _T2D_ROWS_ELEMS // g))
     return (128 if bn < _T2D_ROWS_BN else _T2D_ROWS_BM), bn
 
