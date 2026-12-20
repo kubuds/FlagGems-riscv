@@ -876,6 +876,34 @@ def _t2d_rows_g(m, esz):
 # == 16 (g = 1) shapes were probed and win as well: 1040x4160 11.03 -> 9.58
 # (1.15), 1040x16384 45.44 -> 36.84 (1.23), 1104x4416 12.17 -> 10.52
 # (1.16), and the small non-16-multiple m = 100/132/68/80/96 read 1.7-3.0x.
+# wave261: the same boundary review for the g = 16 class and the legacy
+# m <= 2048 gate (f32 same-width, direct rows vs public-entry tile,
+# interleaved, min of 2x2-3x3, bit exact, both directions).
+# (1) g = 16 (m = 256*odd: 768, 1280, 1792, 2304, 2816, 3328, 3840) wins
+# below 4m as well, from n = 768: 768x768 1.01, 768x1152 1.08, 768x2304
+# 1.01, 1280x768 1.17, 1280x1280 1.10, 1280x2560 1.06, 1792x768 1.12,
+# 1792x1792 1.10, 1792x5376 1.07, 2304x768 1.17, 2304x2304 1.12,
+# 2304x6912 1.09, 2816x768 1.18, 2816x2816 1.11, 2816x5632 1.08,
+# 3328x768 1.13, 3328x3328 1.07, 3328x9984 1.06, 3840x768 1.12,
+# 3840x3840 1.07, 3840x11520 1.05; 4m - 1 boundary 2304x9215 1.03,
+# 2816x11263 1.01.  n = 512 loses for m >= 1792 (2304x512 0.73, 2816x512
+# 0.71, 3328x512 0.69, 3840x512 0.69; 768x512 1.17, 1280x512 1.13), so the
+# floor stays n >= 768.  n >= 4m is left on the existing branches.
+# (2) The legacy m <= 2048 gate still sent the g >= 32 classes to rows even
+# though the wave240/241 tile (orientation swap + 256x128 pad tile) now
+# beats every rows cfg there by 1.2-1.5x: 1536 (g = 32) 1536x6144 31.30 ->
+# 25.08 (1.25), 8192 41.57 -> 33.42 (1.24), 16384 86.09 -> 67.28 (1.28),
+# 6208 1.19; 1024 (g = 64) 4096 15.48 -> 11.70 (1.32), 8191 1.32, 8192
+# 30.56 -> 22.59 (1.35), 16384 61.80 -> 45.06 (1.37); 2048 (g = 128) 8192
+# 61.02 -> 44.16 (1.38), 8200 1.35, 16384 130.92 -> 88.57 (1.48).  A nine
+# cfg scan at 1536/1024/2048 (BM 32..m/4, BN 32..256) never closed the gap:
+# best rows still read 0.79-0.81 tile at 1536, 0.73 at 1024, 0.74 at 2048
+# (BN 256 collapses to 0.13-0.26 on g >= 64).  Those classes return to the
+# tile.  m = 512 (g = 32, m < 768 keeps the default 32x256 cfg) keeps rows
+# and opens n >= 768: 512x768 1.35, 512x1536 1.07, 512x2047 1.35 (512x512
+# reads 0.94 and stays tile).  src side follows: 2304x2304 1.10, 768x1536
+# 1.03, 512x1536 1.08, 1536x6144 1.23, 1024x8192 1.36, 2048x8192 1.39;
+# slabs 2x2304x2304 1.12, 2x512x1536 1.42, 2x1024x8192 1.35.
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or m * n < (1 << 18):
         return False
@@ -888,10 +916,14 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
         return m <= _T2D_ROWS_M_MAX and (m <= 1024 or g >= 8)
     if 128 <= m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8):
         return n >= 768
+    if g == 16 and 128 <= m <= _T2D_ROWS32_M_MAX and n < 4 * m:
+        return n >= 768
+    if g == 32 and m <= 512:
+        return n >= 768
     if n < 4 * m:
         return False
     if m <= _T2D_ROWS_M_MAX:
-        return True
+        return g < 32 or m <= 512
     if 8192 <= m <= _T2D_ROWS32_HIGH_M_MAX:
         if g == 16:
             return True
