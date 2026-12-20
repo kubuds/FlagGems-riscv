@@ -680,6 +680,11 @@ _T2D_ROWS16_M_MAX = 8192
 # wave246: f32 rows with g <= 4 (and g = 8 above 2048) runs to 4096; measured
 # to 4032 (g = 4) and 3968 (g = 8).
 _T2D_ROWS32_M_MAX = 4096
+# wave262: the g = 16 below-4m branch runs to m = 8192 (measured through
+# 7936).  The next g = 16 value is 8448, whose below-4m band is mixed
+# (n = m / 2m read 0.98 / 0.88 at 11008, 0.98 at 14592) and stays on the
+# existing branches.
+_T2D_ROWS32_G16_LOW_M_MAX = 8192
 # wave256: f32 same-width g = 16 above 2048 runs on the rows kernel to 8192
 # (measured through m = 7936; the 8448/8960 tile cliff is left out).
 # wave257: cap raised to 16384 (measured through m = 16128; the tile cliff
@@ -904,6 +909,22 @@ def _t2d_rows_g(m, esz):
 # reads 0.94 and stays tile).  src side follows: 2304x2304 1.10, 768x1536
 # 1.03, 512x1536 1.08, 1536x6144 1.23, 1024x8192 1.36, 2048x8192 1.39;
 # slabs 2x2304x2304 1.12, 2x512x1536 1.42, 2x1024x8192 1.35.
+# wave262: the g = 16 below-4m branch extends from m <= 4096 to m <= 8192
+# (m = 4352..7936), same n >= 768 floor.  Direct rows kernel with the
+# shipped cfg (m/8 x 32) vs public-entry tile, interleaved, min of 2x2,
+# bit exact: n = 768 1.22-1.27 (4352x768 1.27, 4864 1.26, 5376 1.25,
+# 5888 1.25, 6400 1.23, 6912 1.23, 7424 1.22, 7936 1.23), 1024 1.18-1.26,
+# 1536 1.15-1.19, 2048 1.12-1.13, 3072 1.10-1.12, n = m 1.11-1.14,
+# 1.5m 1.09-1.17, 2m 1.00-1.14, 3m 1.04-1.13, 4m - 1 1.01-1.09 for m <= 6912.
+# For m = 7424/7936 the last 6% before 4m turns into a 1-4% loss (7424x29695
+# 0.98, 7936x31743 0.97; 3.9m 0.99 / 0.96) while 3.75m still wins (7424 27840
+# 1.04, 7936 29760 1.03), so m > 6912 keeps n <= 3.75m on rows.
+# n = 512 still loses (0.68-0.71; tile 1024x16), so the floor stays 768.
+# n >= 4m is untouched (aligned n for 6912..7936 still tile per wave256).
+# Above the cap the below-4m band is mixed: 8448 1.20/1.16/1.16/0.98 at
+# n = 768/2048/m/2m, 11008 1.17/1.07/1.04/0.88, 14592 1.18/1.06/0.98/1.33,
+# 18176 1.23/1.09/1.35/1.31 (n = 512 0.68-0.71 throughout), so 8448+ is
+# not opened here.
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or m * n < (1 << 18):
         return False
@@ -916,7 +937,9 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
         return m <= _T2D_ROWS_M_MAX and (m <= 1024 or g >= 8)
     if 128 <= m <= _T2D_ROWS32_M_MAX and (g <= 4 or g == 8):
         return n >= 768
-    if g == 16 and 128 <= m <= _T2D_ROWS32_M_MAX and n < 4 * m:
+    if g == 16 and 128 <= m <= _T2D_ROWS32_G16_LOW_M_MAX and n < 4 * m:
+        if m > 6912 and n * 4 > 15 * m:
+            return False
         return n >= 768
     if g == 32 and m <= 512:
         return n >= 768

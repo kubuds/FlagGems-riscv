@@ -723,7 +723,7 @@ def test_t2d_launch_gates():
     assert not ok(2304, 14368) and not ok(2816, 14592)
     assert not ok(6912, 27648) and not ok(7424, 29696)
     assert not ok(7936, 31744) and not ok(16640, 66559)
-    assert not ok(4352, 17407)
+    assert ok(4352, 17407)      # wave262: n = 4m - 1 below 4m takes rows
     # wave257: the g = 16 rows gate runs to m = 16384 (measured to
     # 16128); above 8192 both aligned and non-aligned n take rows
     assert ok(8448, 33792) and ok(8448, 33824) and ok(8960, 35840)
@@ -782,6 +782,19 @@ def test_t2d_launch_gates():
     assert not ok(1536, 6144) and not ok(1536, 8192)
     assert not ok(2048, 8192) and not ok(2048, 16384)
     assert not ok(2560, 2560)
+    # wave262: f32 g = 16 with 4096 < m <= 8192 (4352..7936) takes rows from
+    # n = 768 below 4m; n = 512 stays tile, aligned n >= 4m for 6912..7936
+    # stays tile and the high band (8448+) below 4m is not opened
+    assert ok(4352, 768) and ok(4352, 4352) and ok(4352, 17407)
+    assert ok(4864, 1024) and ok(5376, 2048) and ok(5888, 5888)
+    assert ok(6400, 3072) and ok(6912, 768) and ok(7424, 1024)
+    assert ok(7936, 2048) and ok(7936, 29760) and ok(7424, 27840)
+    assert ok(6912, 27647)
+    assert not ok(4352, 512) and not ok(5888, 512) and not ok(7936, 512)
+    assert not ok(7936, 31743) and not ok(7424, 29695) and not ok(7424, 28953)
+    assert not ok(6912, 27648) and not ok(7424, 29696)
+    assert not ok(7936, 31744)
+    assert not ok(8448, 768) and not ok(8448, 8448) and not ok(11008, 2048)
     assert sm_copy._t2d_rows_cfg(512, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(768, 4) == (192, 32)
     assert sm_copy._t2d_rows_cfg(2304, 4) == (576, 32)
@@ -1364,6 +1377,62 @@ def test_t2d_rows_g16_low_and_tile_restore_bits():
     assert torch.equal(_bits(dst), _bits(ref))
 
 
+def test_t2d_rows_g16_mid_band_bits():
+    """wave262: f32 g = 16 with 4096 < m <= 8192 (4352..7936) takes rows
+    from n = 768 below 4m; n = 512 stays tile, m > 6912 keeps n <= 3.75m
+    only (the last 6% before 4m reads 0.97-0.99), aligned n >= 4m for
+    6912..7936 stays tile and the 8448+ below-4m band is not opened."""
+    expect = {
+        (4352, 768): (544, 32), (4352, 4352): (544, 32),
+        (4352, 17407): (544, 32), (4864, 1024): (608, 32),
+        (5376, 2048): (672, 32), (5888, 5888): (736, 32),
+        (6400, 3072): (800, 32), (6912, 768): (864, 32),
+        (7424, 1024): (928, 32), (7936, 2048): (992, 32),
+        (7936, 29760): (992, 32),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "dst")
+        with flag_gems.use_gems():
+            out = base.t().contiguous()
+        assert torch.equal(_bits(out), _bits(base.t().contiguous())), (m, n, "src")
+    # n = 512 below the floor, aligned n >= 4m for 6912..7936, and the
+    # 8448+ below-4m band stay on the tile
+    for m, n in ((4352, 512), (5888, 512), (7936, 512),
+                 (6912, 27648), (7424, 29696), (7936, 31744),
+                 (7936, 31743), (7424, 29695)):
+        assert not sm_copy._t2d_rows_ok(m, n), (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
+    for m, n in ((8448, 768), (8448, 8448), (11008, 2048)):
+        assert not sm_copy._t2d_rows_ok(m, n), (m, n)
+    # the same rule rides one launch per slab
+    s, m, n = 2, 4352, 4352
+    base = _src((s, n, m), F32)
+    dst = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+    ref = torch.empty_strided((s, n, m), (n * m, 1, n), dtype=F32)
+    ref.copy_(base)
+    assert sm_copy._t2d_plan(dst, base) == (s, m, n)
+    with flag_gems.use_gems():
+        dst.zero_()
+        dst.copy_(base)
+    assert torch.equal(_bits(dst), _bits(ref))
+
+
 def test_t2d_rows_f32_g16_high_bits():
     """wave256: f32 same-width g = 16 above m = 2048 takes the rows kernel.
 
@@ -1381,6 +1450,7 @@ def test_t2d_rows_f32_g16_high_bits():
         (2816, 11296): (704, 32), (2816, 13056): (704, 32),
         (3328, 13344): (416, 32), (3840, 15392): (480, 32),
         (4352, 17408): (544, 32), (4352, 17440): (544, 32),
+        (4352, 17407): (544, 32),
         (4864, 19488): (608, 32), (5376, 21760): (672, 32),
         (6400, 25600): (800, 32), (6912, 27680): (864, 32),
         (7424, 29728): (928, 32), (7936, 31776): (992, 32),
@@ -1402,10 +1472,11 @@ def test_t2d_rows_f32_g16_high_bits():
         with flag_gems.use_gems():
             out = base.t().contiguous()
         assert torch.equal(_bits(out), _bits(base.t().contiguous())), (m, n, "src")
-    # aligned n with m < 4352 or m > 6400, the m <= 2816 n cap, n < 4m and
-    # the aligned m > 6400 classes stay on the tile
+    # aligned n with m < 4352 or m > 6400, the m <= 2816 n cap and the
+    # aligned m > 6400 classes stay on the tile (wave262: n < 4m for
+    # 4352..7936 now takes rows in test_t2d_rows_g16_mid_band_bits)
     for m, n in ((2304, 9216), (2816, 11264), (3328, 13312), (3840, 15360),
-                 (2304, 14368), (2816, 14592), (4352, 17407)):
+                 (2304, 14368), (2816, 14592)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
