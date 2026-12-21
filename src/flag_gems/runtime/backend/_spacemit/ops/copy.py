@@ -695,6 +695,9 @@ _T2D_ROWS32_G16_LOW_M_MAX = 8192
 _T2D_ROWS32_HIGH_M_MAX = 20480
 # wave263: tile cliff on total plane size in elements; see _t2d_rows_ok.
 _T2D_ROWS32_CLIFF_ELEMS = 1 << 28
+# wave265: the cliff band extends past the 20480 cap to m = 32512
+# (the next step, 32768 with its 128 KiB rows, stays tile).
+_T2D_ROWS32_CLIFF_M_MAX = 32512
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -964,6 +967,27 @@ def _t2d_rows_g(m, esz):
 # tile below 4m; m = 8192 already takes rows from n = 4m = 32768 (5.9
 # ns/elem both arms) and is untouched.  Rule: g in (16, 32, 64, 128), or
 # g = 256 with m in (4096, 12288, 20480).
+# wave265: the 2^28 cliff band runs past the 20480 cap to m = 32512; the
+# next m, 32768 (128 KiB rows), reads 4.7-9.0 ns/elem on rows against
+# 7.0-7.2 on tile (0.79-0.90 in three fresh processes; 1.46 at 8192 once)
+# and stays tile.  Public-entry A/B (wave264 gate -> rows, interleaved,
+# min of 2x2, bit exact, ns/elem tile -> rows): g = 16 20736x12946 4.03
+# -> 2.79 (1.45), 21760x12337 4.05 -> 2.76 (1.47), 28928x9280 3.93 ->
+# 2.35 (1.67), 30464x8812 3.94 -> 2.44 (1.61), 32512x8257 6.03 -> 2.48
+# (2.43); g = 32 20992x12788 4.01 -> 3.27 (1.22), 22016x12193 4.03 ->
+# 3.34 (1.21), 28160x9533 4.01 -> 3.34 (1.20), 32256x8323 4.00 -> 3.32
+# (1.20); g = 64 21504x12484 4.01 -> 3.50 (1.15), 23552x11398 4.04 ->
+# 3.54 (1.14), 25600x10486 3.99 -> 3.49 (1.14), 27648x9710 3.96 -> 3.57
+# (1.11), 29696x9040 3.95 -> 3.37 (1.17), 31744x8457 4.00 -> 3.51
+# (1.14); g = 128 22528x11916 3.97 -> 3.61 (1.10), 26624x10083 4.03 ->
+# 3.56 (1.13), 30720x8739 3.96 -> 3.50 (1.13); g = 256 24576x10923 3.95
+# -> 3.65 (1.08), 28672x9363 4.01 -> 3.52 (1.14).  Three fresh processes
+# on m = 21504..28672 read 1.02-1.15; below 2^28 at 0.85x rows loses
+# (0.74-0.82).  Deep in the n < 4m band: g = 16 32512x16000 2.14,
+# 20736x20000 1.41, g = 64 21504x25000 1.12 / 40000 1.16, g = 256
+# 24576x25000 0.99 / 45000 1.02.  Rule: 20480 < m <= 32512, n < 4m,
+# m * n >= 2^28, g in (16, 32, 64, 128) or g = 256 with m in (24576,
+# 28672).
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or m * n < (1 << 18):
         return False
@@ -986,6 +1010,12 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
             and m * n >= _T2D_ROWS32_CLIFF_ELEMS
             and (g in (16, 32, 64, 128)
                  or (g == 256 and m in (4096, 12288, 20480)))):
+        return True
+    if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_CLIFF_M_MAX
+            and n < 4 * m
+            and m * n >= _T2D_ROWS32_CLIFF_ELEMS
+            and (g in (16, 32, 64, 128)
+                 or (g == 256 and m in (24576, 28672)))):
         return True
     if n < 4 * m:
         return False
