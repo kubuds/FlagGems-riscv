@@ -722,7 +722,7 @@ def test_t2d_launch_gates():
     assert not ok(3328, 13312) and not ok(3840, 15360)
     assert not ok(2304, 14368) and not ok(2816, 14592)
     assert not ok(6912, 27648) and not ok(7424, 29696)
-    assert not ok(7936, 31744) and not ok(16640, 66559)
+    assert not ok(7936, 31744)
     assert ok(4352, 17407)      # wave262: n = 4m - 1 below 4m takes rows
     # wave257: the g = 16 rows gate runs to m = 16384 (measured to
     # 16128); above 8192 both aligned and non-aligned n take rows
@@ -731,7 +731,7 @@ def test_t2d_launch_gates():
     assert ok(12032, 48160) and ok(14080, 56352) and ok(16128, 64512)
     assert ok(16128, 64544)
     assert not ok(20992, 83968)     # past the 20480 cap
-    assert not ok(16128, 64511)     # n < 4m
+    assert ok(16128, 64511)      # wave263: 1.04G elements, cliff band
     # wave258: the m >= 8192 tile cliff opens every f32 g >= 32 class on
     # the shipped cfg; g = 256 keeps non-aligned n through 12288 only
     # (16384 aligned 1.18, non-aligned 0.88), cap shared at 16384
@@ -795,6 +795,22 @@ def test_t2d_launch_gates():
     assert not ok(6912, 27648) and not ok(7424, 29696)
     assert not ok(7936, 31744)
     assert not ok(8448, 768) and not ok(8448, 8448) and not ok(11008, 2048)
+    # wave263: the tile cliff is a total-size threshold (2^28 elements =
+    # 1 GiB f32), not n >= 4m: above it rows wins in the high band below
+    # 4m and for the m < 8192 shapes whose n crosses it; g = 256 is out
+    assert ok(8704, 30976) and ok(8704, 34815) and ok(10240, 30720)
+    assert ok(11264, 24064) and ok(14336, 19456) and ok(18432, 15075)
+    assert ok(16640, 16643) and ok(18176, 15280) and ok(19200, 14493)
+    assert ok(17920, 15491) and ok(19968, 13955) and ok(18432, 15075)
+    assert ok(3584, 75008) and ok(3072, 87424) and ok(2560, 104960)
+    assert ok(2048, 131136) and ok(1536, 174848)
+    assert ok(6912, 65536) and ok(7936, 40960) and ok(8448, 32768)
+    assert ok(16640, 66559)
+    assert not ok(8704, 30840) and not ok(11264, 23552)
+    assert not ok(14336, 18724) and not ok(8192, 32767)
+    assert not ok(7680, 30752) and not ok(6656, 26656)
+    assert not ok(16384, 32769) and not ok(4096, 65536)
+    assert not ok(16384, 16384) and not ok(20992, 83968)
     assert sm_copy._t2d_rows_cfg(512, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(768, 4) == (192, 32)
     assert sm_copy._t2d_rows_cfg(2304, 4) == (576, 32)
@@ -1431,6 +1447,41 @@ def test_t2d_rows_g16_mid_band_bits():
         dst.zero_()
         dst.copy_(base)
     assert torch.equal(_bits(dst), _bits(ref))
+
+
+def test_t2d_rows_cliff_band_bits():
+    """wave263: the tile cliff is 2^28 elements, not n >= 4m.  Rows takes
+    g = 16/32/64/128 above it: high-band below-4m (8704, 16640) and the
+    m < 8192 shapes whose n >= 4m crosses it (10240 g = 128, 3584 g = 32).
+    Just below 2^28 and g = 256 stay tile.  Both public entries, NaN/inf/
+    -inf/-0 sources, bit for bit."""
+    expect = {
+        (8704, 30976): (2176, 128), (8704, 34815): (2176, 128),
+        (16640, 16643): (2080, 32), (10240, 30720): (2560, 64),
+        (3584, 75008): (896, 128),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "dst")
+    base = _src((30976, 8704), F32)
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert torch.equal(_bits(out), _bits(base.t().contiguous())), (8704,)
+    # just below 2^28 stays on the tile (same cfgs as the positives)
+    for m, n in ((8704, 30840), (16640, 16128), (10240, 26200)):
+        assert not sm_copy._t2d_rows_ok(m, n), (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "tile")
 
 
 def test_t2d_rows_f32_g16_high_bits():

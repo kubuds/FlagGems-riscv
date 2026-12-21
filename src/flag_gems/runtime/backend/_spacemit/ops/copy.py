@@ -693,6 +693,8 @@ _T2D_ROWS32_G16_LOW_M_MAX = 8192
 # wave259: cap raised to 20480 (probed through 20480; 20480x81952 is
 # 6.25 GiB a tensor, three in flight 18.75 GiB of the 31 GiB board).
 _T2D_ROWS32_HIGH_M_MAX = 20480
+# wave263: tile cliff on total plane size in elements; see _t2d_rows_ok.
+_T2D_ROWS32_CLIFF_ELEMS = 1 << 28
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -925,6 +927,29 @@ def _t2d_rows_g(m, esz):
 # n = 768/2048/m/2m, 11008 1.17/1.07/1.04/0.88, 14592 1.18/1.06/0.98/1.33,
 # 18176 1.23/1.09/1.35/1.31 (n = 512 0.68-0.71 throughout), so 8448+ is
 # not opened here.
+# wave263: the tile cliff is a total-size threshold, not an n/m ratio.  The
+# f32 tile route (padded buffer copy + pad kernel) jumps from ~2.7 to ~3.9-4.2
+# ns/elem once the plane crosses 2^28 elements (1 GiB f32), and to ~5.5-5.9
+# ns/elem for m < 8192 with huge n.  Direct rows vs public-entry tile,
+# interleaved, min of 2x2, bit exact, sweep across 2^28: m = 8704 (g = 32)
+# 267.4M 2.66, 268.4M 2.98, 269.6M 3.98, 271.8M 3.92, 276.3M 3.89 (rows 3.30);
+# m = 11264 (g = 64) 265.3M 2.63 -> 268.4M 4.18 (rows 3.81); m = 14336
+# (g = 128) 267.9M 2.69 -> 268.4M 2.91 -> 271.6M 3.84 (rows 3.70).  Above the
+# threshold rows wins for every g = 16/32/64/128 cell probed: high-band
+# below-4m g = 32 8704x30976 1.21, 8704x34815 (4m - 1) 1.17, 11776x23552
+# 1.17, 13824x19930 1.15, 15872x17424 1.20, 17920x15491 1.16, 19968x13955
+# 1.17, 19968x19968 1.18; g = 64 11264x23831 1.10, 11264x24064 1.07,
+# 13312x20676 1.07, 15360x17988 1.07, 17408x15932 1.09, 19456x14309 1.08;
+# g = 128 10240x30720 1.05, 10240x38400 1.04, 14336x19456 1.04, 18432x15075
+# 1.06; g = 16 16640x16643 1.35, 18176x15280 1.43,
+# 19200x14493 1.40, 20224x13785 1.42.  The same threshold catches the m < 8192
+# shapes with n >= 4m that used to stay tile: 3584x75008 1.66, 3072x87424
+# 1.59, 2560x104960 1.63, 2048x131136 1.50, 1536x174848 1.71, 6912x65536
+# 1.41, 7936x40960 1.46, 8448x32768 1.47, 8448x33791 1.44.  Just below the
+# threshold stays tile (8704x30840 0.89, 11264x23552 0.74, 14336x18724 0.76;
+# 8192x32767 and 7680x30752 below it too).  g = 256 is left out (16384x32769
+# reads 0.91; its cliff band wins 1.04-1.46 elsewhere and is a later item).
+# Rule: 768 <= m <= 20480, m * n >= 2^28, g in (16, 32, 64, 128) -> rows.
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or m * n < (1 << 18):
         return False
@@ -943,6 +968,10 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
         return n >= 768
     if g == 32 and m <= 512:
         return n >= 768
+    if (768 <= m <= _T2D_ROWS32_HIGH_M_MAX
+            and m * n >= _T2D_ROWS32_CLIFF_ELEMS
+            and g in (16, 32, 64, 128)):
+        return True
     if n < 4 * m:
         return False
     if m <= _T2D_ROWS_M_MAX:
