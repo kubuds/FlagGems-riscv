@@ -757,7 +757,8 @@ def test_t2d_launch_gates():
     assert ok(20480, 81920) and ok(20480, 81952) and ok(20480, 81984)
     assert not ok(16384, 65568)     # g = 256 non-aligned below 20480
     assert not ok(20992, 83968)     # past the 20480 cap
-    assert not ok(20480, 81919)     # n < 4m
+    assert not ok(20480, 13107)     # below 2^28 (wave264: band starts
+                                    # at 20480x13108)
     # wave260: f32 g <= 4 and g = 8 take rows from n = 768 even below the old
     # n >= 4m rule; m % 4 != 0 cfg uses ceil(m/4) / ceil(m/8); n < 768 stays
     # tile.  wave261 adds g = 16 below 4m (n >= 768) and m = 512 from
@@ -809,9 +810,21 @@ def test_t2d_launch_gates():
     assert not ok(8704, 30840) and not ok(11264, 23552)
     assert not ok(14336, 18724) and not ok(8192, 32767)
     assert not ok(7680, 30752) and not ok(6656, 26656)
-    assert not ok(16384, 32769) and not ok(4096, 65536)
-    assert not ok(16384, 16384) and not ok(20992, 83968)
+    assert not ok(16384, 32769) and not ok(16384, 16384)
+    assert not ok(20992, 83968)
+    # wave264: g = 256 joins the 2^28 cliff band for m = 4096/12288/20480
+    # only; m = 16384 rows reads 6.6-8.7 ns/elem and stays tile, and
+    # m = 8192 below 4m stays tile
+    assert ok(4096, 65536) and ok(4096, 65537) and ok(4096, 98304)
+    assert ok(12288, 21846) and ok(12288, 49151) and ok(12288, 49152)
+    assert ok(20480, 13108) and ok(20480, 81919) and ok(20480, 81920)
+    assert not ok(4096, 65535) and not ok(4096, 49152)
+    assert not ok(12288, 21845) and not ok(16384, 16385)
+    assert not ok(16384, 32768) and not ok(8192, 32767)
     assert sm_copy._t2d_rows_cfg(512, 4) == (32, 256)
+    assert sm_copy._t2d_rows_cfg(4096, 4) == (1024, 64)
+    assert sm_copy._t2d_rows_cfg(12288, 4) == (3072, 64)
+    assert sm_copy._t2d_rows_cfg(16384, 4) == (4096, 64)
     assert sm_copy._t2d_rows_cfg(768, 4) == (192, 32)
     assert sm_copy._t2d_rows_cfg(2304, 4) == (576, 32)
     assert sm_copy._t2d_rows_cfg(3328, 4) == (416, 32)
@@ -1475,6 +1488,42 @@ def test_t2d_rows_cliff_band_bits():
     assert torch.equal(_bits(out), _bits(base.t().contiguous())), (8704,)
     # just below 2^28 stays on the tile (same cfgs as the positives)
     for m, n in ((8704, 30840), (16640, 16128), (10240, 26200)):
+        assert not sm_copy._t2d_rows_ok(m, n), (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "tile")
+
+
+def test_t2d_rows_cliff_g256_bits():
+    """wave264: g = 256 (m a multiple of 4096) joins the 2^28 cliff band for
+    m = 4096 (large n: 4096x65536 1.40, 65537 1.41), m = 12288 (21846 1.07,
+    49151 1.08) and m = 20480 (13108 1.10, 65536 1.09) only.  m = 16384
+    stays tile (rows 6.6-8.7 ns/elem against tile 4.0-5.4) and m = 8192
+    below 4m stays tile.  Both public entries, NaN/inf/-inf/-0, bit for
+    bit."""
+    expect = {
+        (4096, 65536): (1024, 64), (4096, 65537): (1024, 64),
+        (12288, 21846): (3072, 64), (20480, 13108): (5120, 64),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "dst")
+    base = _src((65536, 4096), F32)
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert torch.equal(_bits(out), _bits(base.t().contiguous())), (4096,)
+    # below 2^28, the excluded g = 256 m classes and m = 8192 stay tile
+    for m, n in ((4096, 65535), (12288, 21845), (16384, 16385),
+                 (8192, 32767)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)

@@ -950,6 +950,20 @@ def _t2d_rows_g(m, esz):
 # 8192x32767 and 7680x30752 below it too).  g = 256 is left out (16384x32769
 # reads 0.91; its cliff band wins 1.04-1.46 elsewhere and is a later item).
 # Rule: 768 <= m <= 20480, m * n >= 2^28, g in (16, 32, 64, 128) -> rows.
+# wave264: g = 256 (m a multiple of 4096) joins the 2^28 cliff band for
+# m = 4096, 12288 and 20480 only.  Public-entry A/B (wave263 gate -> rows,
+# interleaved, min of 2x2, bit exact, ns/elem tile -> rows): m = 4096
+# 5.34-5.63 -> 3.80-4.56, wins at 65535 1.23, 65536 1.40, 65537 1.41,
+# 98304 1.41, 100000 1.41, 131072 1.41 (below 2^28 49152 0.68 stays tile);
+# m = 12288 3.86-4.20 -> 3.69-3.89, wins 21846 1.07, 22528 1.04, 24576
+# 1.06, 32768 1.07, 45056 1.05, 49151 1.08 (21845 below 2^28 1.08 left
+# out); m = 20480 3.87-4.05 -> 3.64-3.71, wins 13108 1.10, 16384 1.08,
+# 20480 1.06, 32768 1.08, 49152 1.10, 65536 1.09.  m = 16384 loses on the
+# (4096, 64) cfg: 16385 0.48, 16897 0.47, 20000 0.52, 32769 0.53, 40000
+# 0.49, 49152 0.73 (rows 6.6-8.7 ns/elem against tile 4.0-5.4) and stays
+# tile below 4m; m = 8192 already takes rows from n = 4m = 32768 (5.9
+# ns/elem both arms) and is untouched.  Rule: g in (16, 32, 64, 128), or
+# g = 256 with m in (4096, 12288, 20480).
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or m * n < (1 << 18):
         return False
@@ -970,7 +984,8 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
         return n >= 768
     if (768 <= m <= _T2D_ROWS32_HIGH_M_MAX
             and m * n >= _T2D_ROWS32_CLIFF_ELEMS
-            and g in (16, 32, 64, 128)):
+            and (g in (16, 32, 64, 128)
+                 or (g == 256 and m in (4096, 12288, 20480)))):
         return True
     if n < 4 * m:
         return False
