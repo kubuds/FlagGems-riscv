@@ -715,6 +715,18 @@ _T2D_ROWS32_PAD_CLIFF = (_T2D_ROWS32_CLIFF_ELEMS
 _T2D_PAD16_CLIFF_ELEMS = 1 << 29
 _T2D_PAD16_CLIFF_SLACK = 1 << 16
 _T2D_PAD16_CLIFF = _T2D_PAD16_CLIFF_ELEMS - _T2D_PAD16_CLIFF_SLACK
+# wave268: the g = 16 class above the 20480 cap runs rows for every n >= 768,
+# not only past the pad cliff (fresh-process public-entry A/B, tile -> rows,
+# ns/elem): 20736x1000 2.75 -> 2.22 (1.24x), 20736x8000 2.76 -> 2.32
+# (1.19), 21760x8000 2.76 -> 2.28 (1.21), 22784x8000 2.74 -> 2.31 (1.19),
+# 28928x2000 2.70 -> 2.21 (1.23), 30464x2000 2.67 -> 2.18 (1.23),
+# 31488x8000 2.73 -> 2.25 (1.21).  m = 32512 is worse: its 512x64 padded
+# tile collapses to 4.8 ns/elem whenever n % 512 != 0 (32512x768 2.22x,
+# 32512x2000 2.20x, 32512x8000 2.12x) while the aligned 32512x8192 tile
+# keeps 2.56 ns and still loses 1.12x.  Past 4m the rule still pays
+# (20736x82944 3.78 -> 2.83, 1.34x; 20736x83000 3.97 -> 2.86, 1.39x).
+# g = 64 / 32 below the cliff lose on rows (21504x8000 0.81, 31744x6000
+# 0.78, 32256x5000 0.85) and stay tile.
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -1068,6 +1080,13 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
             and (g in (16, 32, 64, 128)
                  or (g == 256 and m in (4096, 12288, 20480)))):
         return True
+    # wave268: the g = 16 class above the 20480 cap runs rows for every
+    # n >= 768, cliff or not (see the wave268 note above the cliff
+    # constants); the cliff band below keeps its n < 4m guard for the
+    # other g classes.
+    if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_CLIFF_M_MAX
+            and g == 16 and n >= 768):
+        return True
     if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_CLIFF_M_MAX
             and n < 4 * m
             and (m * n >= _T2D_ROWS32_CLIFF_ELEMS
@@ -1369,7 +1388,8 @@ def _t2d_rows32cast_ok(m, n):
 def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
     plus wave249's g = 8 and g = 16 same-width classes; wave267 adds
-    the 2^29 pad-cliff band (g = 16, 1536..3584, single slab)."""
+    the 2^29 pad-cliff band (g = 16, 1536..3584, single slab) and
+    wave268 adds g = 32 at m = 3072 on the same cliff."""
     if m < 96 or m > _T2D_ROWS16_M_MAX or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
@@ -1402,6 +1422,16 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
         # (1024 0.95, 5120 0.92, 7168 0.92) apart from 3072 1.15, so
         # the band is g = 16, 1536 <= m <= 3584, single slab.
         if (slabs == 1 and g == 16 and 1536 <= m <= 3584
+                and (m * n >= _T2D_PAD16_CLIFF_ELEMS
+                     or _t2d_pad_elems(m, n, 2, 2) >= _T2D_PAD16_CLIFF)):
+            return True
+        # wave268: g = 32 at m = 3072 crosses the same 2^29 cliff; rows
+        # reads 2.8 ns/elem against the tile's 3.0-3.5 (3072x172992 1.16x,
+        # 3072x174080 1.09x, 3072x174784 1.22x, 3072x200000 1.15x), while
+        # below the cliff the tile is 1.6-1.7 and rows loses (0.59-0.60).
+        # Other g = 32 m values lose above it too (1024 0.95, 5120 0.92,
+        # 7168 0.92), so only m = 3072 joins.
+        if (slabs == 1 and g == 32 and m == 3072
                 and (m * n >= _T2D_PAD16_CLIFF_ELEMS
                      or _t2d_pad_elems(m, n, 2, 2) >= _T2D_PAD16_CLIFF)):
             return True

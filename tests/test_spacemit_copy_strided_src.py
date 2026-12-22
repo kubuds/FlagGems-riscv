@@ -848,6 +848,17 @@ def test_t2d_launch_gates():
     assert ok(4608, 58048) and ok(3584, 74560) and ok(4352, 58048)
     assert not ok(2560, 104192) and not ok(2304, 104192)
     assert not ok(4608, 57984) and not ok(3584, 74496)
+    # wave268: the g = 16 class above the 20480 cap runs rows for all
+    # n >= 768, not only past the pad cliff: 32512x8000 2.12x,
+    # 20736x8000 1.19x, 30464x6000 1.19x, n >= 4m 20736x82944 1.34x;
+    # g = 64 / 32 below the cliff, n < 768 and m = 32768 stay tile
+    assert ok(32512, 768) and ok(32512, 8000) and ok(32512, 8192)
+    assert ok(20736, 8000) and ok(21760, 8000) and ok(28928, 7000)
+    assert ok(30464, 6000) and ok(31488, 8000)
+    assert ok(20736, 82944) and ok(20736, 83000)
+    assert not ok(32512, 512) and not ok(20736, 512)
+    assert not ok(21504, 8000) and not ok(31744, 6000)
+    assert not ok(32256, 5000) and not ok(32768, 6000)
     assert sm_copy._T2D_ROWS32_PAD_CLIFF == (1 << 28) - (1 << 15)
     assert sm_copy._t2d_rows_cfg(20736, 4) == (2592, 32)
     assert sm_copy._t2d_rows_cfg(20992, 4) == (5248, 128)
@@ -1077,8 +1088,15 @@ def test_t2d_launch_gates():
     assert r16(1536, 342400) and r16(2560, 207168)
     assert r16(2560, 207056) and r16(3584, 148480)
     assert not r16(1536, 342336) and not r16(3584, 148368)
-    assert not r16(4608, 115712) and not r16(3072, 172992)
+    assert not r16(4608, 115712)
     assert not r16(1024, 508416) and not r16(2560, 207056, slabs=2)
+    # wave268: g = 32 at m = 3072 joins the same 2^29 pad cliff
+    # (rows 2.8 ns/elem against the tile 3.0-3.5); below the cliff
+    # and at other g = 32 m values it stays tile
+    assert r16(3072, 172992) and r16(3072, 174080)
+    assert r16(3072, 174784) and r16(3072, 200000)
+    assert not r16(3072, 4096) and not r16(3072, 172992, slabs=2)
+    assert not r16(5120, 105000)
     assert sm_copy._T2D_PAD16_CLIFF == (1 << 29) - (1 << 16)
     # casts to f32: gate by desz; m = 1024 is the one g > 4 exception
     r16c = lambda m, n: sm_copy._t2d_rows16_ok(m, n, 2, 4)
@@ -1662,6 +1680,50 @@ def test_t2d_rows_cliff_pad_band_bits():
         assert torch.equal(_bits(dst), _bits(base)), (m, n, "tile")
 
 
+def test_t2d_rows_g16_high_m_band_bits():
+    """wave268: f32 g = 16 above the 20480 cap runs rows for every n >= 768.
+
+    Rows reads 2.2-2.3 ns/elem against the 512x64 padded tile's 2.6-2.8
+    (20736x8000 1.19x, 28928x7000 1.21x, 30464x6000 1.19x, 21760x8000
+    1.21x, 31488x8000 1.21x), and the m = 32512 non-aligned tile collapses
+    to 4.8 ns/elem (32512x768 2.22x, 32512x2000 2.20x, 32512x8000 2.12x);
+    aligned 32512x8192 still gains 1.12x.  g = 64 / 32 below the cliff
+    (21504x8000 0.81, 32256x5000 0.85, 31744x6000 0.78) and n < 768 stay
+    tile.  Both public entries, NaN/inf/-inf/-0, bit for bit.
+    """
+    expect = {
+        (32512, 768): (4064, 32), (32512, 8000): (4064, 32),
+        (32512, 8192): (4064, 32), (20736, 8000): (2592, 32),
+        (28928, 7000): (3616, 32), (30464, 6000): (3808, 32),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "dst")
+    base = _src((8000, 32512), F32)
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert torch.equal(_bits(out), _bits(base.t().contiguous())), (32512,)
+    for m, n in ((32512, 512), (21504, 8000), (31744, 6000),
+                 (32256, 5000), (32768, 6000)):
+        assert not sm_copy._t2d_rows_ok(m, n), (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
+
+
 def test_t2d_rows_f32_g16_high_bits():
     """wave256: f32 same-width g = 16 above m = 2048 takes the rows kernel.
 
@@ -2014,13 +2076,15 @@ def test_t2d_rows_16bit_cliff_bits():
     elements; above that the tile slows from 1.7-1.9 to 3.0-3.3 ns/elem.
     Rows wins on the g = 16, 1536 <= m <= 3584 band: 1536x342400 1.54x,
     2560x207168 1.55x, 2560x207056 1.49x, 3584x148480 1.30x.  Pad-under
-    neighbours keep the tile (1536x342336, 3584x148368); m = 4608, g = 32
-    and slabs = 2 stay out.  Both public entries, NaN/inf/-inf/-0, bit
-    for bit.
+    neighbours keep the tile (1536x342336, 3584x148368); m = 4608 and
+    slabs = 2 stay out.  wave268 adds g = 32 at m = 3072 (3072x172992
+    1.16x, 3072x174784 1.22x), other g = 32 m values stay out.  Both
+    public entries, NaN/inf/-inf/-0, bit for bit.
     """
     expect = {
         (1536, 342400): (384, 32), (2560, 207168): (640, 32),
         (2560, 207056): (640, 32), (3584, 148480): (896, 32),
+        (3072, 172992): (768, 128), (3072, 174784): (768, 128),
     }
     for dt in (F16, BF16):
         for (m, n), cfg in expect.items():
@@ -2039,7 +2103,7 @@ def test_t2d_rows_16bit_cliff_bits():
         out = base.t().contiguous()
     assert torch.equal(_bits(out), _bits(base.t().contiguous())), (1536,)
     for m, n in ((1536, 342336), (3584, 148368), (4608, 115712),
-                 (3072, 172992), (1024, 508416)):
+                 (5120, 105000), (1024, 508416)):
         assert not sm_copy._t2d_rows16_ok(m, n), (m, n)
         base = _src((n, m), F16)
         dst = torch.empty_strided((n, m), (1, n), dtype=F16)
