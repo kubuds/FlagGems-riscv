@@ -842,6 +842,13 @@ def test_t2d_launch_gates():
     assert not ok(3584, 74496) and not ok(4608, 57984)
     assert not ok(32256, 8192) and not ok(11264, 23552)
     assert not ok(32768, 8192) and not ok(16384, 16385)
+    # wave267: the pad cliff sits at 1 GiB - 128 KiB of scratch bytes
+    # (2^28 - 32768 f32 elements): 4608x58048 and 3584x74560 join
+    # rows, pad-under 2560x104192 / 2304x104192 stay tile
+    assert ok(4608, 58048) and ok(3584, 74560) and ok(4352, 58048)
+    assert not ok(2560, 104192) and not ok(2304, 104192)
+    assert not ok(4608, 57984) and not ok(3584, 74496)
+    assert sm_copy._T2D_ROWS32_PAD_CLIFF == (1 << 28) - (1 << 15)
     assert sm_copy._t2d_rows_cfg(20736, 4) == (2592, 32)
     assert sm_copy._t2d_rows_cfg(20992, 4) == (5248, 128)
     assert sm_copy._t2d_rows_cfg(22528, 4) == (5632, 64)
@@ -1065,6 +1072,14 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(7680, 2) == (1920, 32)
     assert sm_copy._t2d_rows_cfg(512, 2) == (128, 128)
     assert sm_copy._t2d_rows_cfg(1024, 2) == (256, 128)
+    # wave267: same-width 16-bit pad cliff at 2^29 - 65536 elements
+    # (same 1 GiB - 128 KiB byte line); g = 16, 1536 <= m <= 3584
+    assert r16(1536, 342400) and r16(2560, 207168)
+    assert r16(2560, 207056) and r16(3584, 148480)
+    assert not r16(1536, 342336) and not r16(3584, 148368)
+    assert not r16(4608, 115712) and not r16(3072, 172992)
+    assert not r16(1024, 508416) and not r16(2560, 207056, slabs=2)
+    assert sm_copy._T2D_PAD16_CLIFF == (1 << 29) - (1 << 16)
     # casts to f32: gate by desz; m = 1024 is the one g > 4 exception
     r16c = lambda m, n: sm_copy._t2d_rows16_ok(m, n, 2, 4)
     assert r16c(96, 4096) and r16c(128, 4096) and r16c(160, 4096)
@@ -1990,6 +2005,51 @@ def test_t2d_rows_16bit_same_wide_bits():
             dst.zero_()
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (s, m, n)
+
+
+def test_t2d_rows_16bit_cliff_bits():
+    """wave267: same-width 16-bit tiles cross the pad cliff at 2^29 elements.
+
+    The f16/bf16 tile scratch buffer is 1 GiB - 128 KiB at 2^29 - 65536
+    elements; above that the tile slows from 1.7-1.9 to 3.0-3.3 ns/elem.
+    Rows wins on the g = 16, 1536 <= m <= 3584 band: 1536x342400 1.54x,
+    2560x207168 1.55x, 2560x207056 1.49x, 3584x148480 1.30x.  Pad-under
+    neighbours keep the tile (1536x342336, 3584x148368); m = 4608, g = 32
+    and slabs = 2 stay out.  Both public entries, NaN/inf/-inf/-0, bit
+    for bit.
+    """
+    expect = {
+        (1536, 342400): (384, 32), (2560, 207168): (640, 32),
+        (2560, 207056): (640, 32), (3584, 148480): (896, 32),
+    }
+    for dt in (F16, BF16):
+        for (m, n), cfg in expect.items():
+            assert sm_copy._t2d_rows16_ok(m, n), (m, n)
+            assert sm_copy._t2d_rows_cfg(m, 2) == cfg, (m, n)
+            base = _src((n, m), dt)
+            dst = torch.empty_strided((n, m), (1, n), dtype=dt)
+            ref = torch.empty_strided((n, m), (1, n), dtype=dt)
+            ref.copy_(base)
+            with flag_gems.use_gems():
+                dst.zero_()
+                dst.copy_(base)
+            assert torch.equal(_bits(dst), _bits(ref)), (dt, m, n, "dst")
+    base = _src((342400, 1536), F16)
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert torch.equal(_bits(out), _bits(base.t().contiguous())), (1536,)
+    for m, n in ((1536, 342336), (3584, 148368), (4608, 115712),
+                 (3072, 172992), (1024, 508416)):
+        assert not sm_copy._t2d_rows16_ok(m, n), (m, n)
+        base = _src((n, m), F16)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F16)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F16)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
+    assert not sm_copy._t2d_rows16_ok(2560, 207056, slabs=2)
 
 
 def test_t2d_rows_16bit_cast_bits():

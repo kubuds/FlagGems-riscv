@@ -700,11 +700,21 @@ _T2D_ROWS32_CLIFF_ELEMS = 1 << 28
 _T2D_ROWS32_CLIFF_M_MAX = 32512
 # wave266: the cliff is the padded scratch buffer the tile route
 # allocates (see _t2d_pad_elems); the pad-over band joins the same
-# 2^28 line with a 16K-element slack measured at the allocator
-# boundary (2048x130048 still slow, 1536x172928 reuses).
-_T2D_ROWS32_CLIFF_PAD_SLACK = 1 << 14
+# 2^28 line.
+# wave267: the scratch cliff sits at 1 GiB - 128 KiB of bytes, not
+# 1 GiB - 64 KiB: 4608x58048 and 3584x74560 (pad 2^28 - 21504 /
+# - 19456 elements) are still slow (1.22x / 1.63x on rows) while
+# 2560x104192 and 2304x104192 (pad 2^28 - 36864) reuse and keep the
+# tile.  Slack is 32K elements (2^28 - 32768 = 1 GiB - 128 KiB).
+_T2D_ROWS32_CLIFF_PAD_SLACK = 1 << 15
 _T2D_ROWS32_PAD_CLIFF = (_T2D_ROWS32_CLIFF_ELEMS
                          - _T2D_ROWS32_CLIFF_PAD_SLACK)
+# wave267: same-width 16-bit tiles cross the same byte cliff at
+# 2^29 - 65536 elements (1 GiB - 128 KiB of f16 scratch); see
+# _t2d_rows16_ok.
+_T2D_PAD16_CLIFF_ELEMS = 1 << 29
+_T2D_PAD16_CLIFF_SLACK = 1 << 16
+_T2D_PAD16_CLIFF = _T2D_PAD16_CLIFF_ELEMS - _T2D_PAD16_CLIFF_SLACK
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -1358,7 +1368,8 @@ def _t2d_rows32cast_ok(m, n):
 # (m/8, 256).
 def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
-    plus wave249's g = 8 and g = 16 same-width classes."""
+    plus wave249's g = 8 and g = 16 same-width classes; wave267 adds
+    the 2^29 pad-cliff band (g = 16, 1536..3584, single slab)."""
     if m < 96 or m > _T2D_ROWS16_M_MAX or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
@@ -1377,6 +1388,22 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
             return True
         if (g == 16 and m > 2048 and 2048 <= n and n % 32 == 0
                 and n % 256 != 0 and (m >= 4608 or n <= 3200)):
+            return True
+        # wave267: the same-width 16-bit tile crosses the pad-buffer
+        # cliff at 2^29 elements (1 GiB f16 scratch, the same
+        # 1 GiB - 128 KiB byte line as f32; see _T2D_PAD16_CLIFF).
+        # Fresh-process public-entry A/B (tile -> rows, bit exact,
+        # ns/elem): 1536x342400 3.27 -> 2.12 (1.54x), 2560x207168
+        # 3.24 -> 2.09 (1.55), 2560x207056 3.21 -> 2.15 (1.49),
+        # 3584x148480 2.98 -> 2.29 (1.30).  Pad-under neighbours stay
+        # fast on the tile (1536x342336 1.66, 3584x148368 1.79) and
+        # rows loses on them; m >= 4608 tiles read 2.4-2.6 ns/elem and
+        # rows only ties there (4608 1.04, 7680 1.01), g = 32 loses
+        # (1024 0.95, 5120 0.92, 7168 0.92) apart from 3072 1.15, so
+        # the band is g = 16, 1536 <= m <= 3584, single slab.
+        if (slabs == 1 and g == 16 and 1536 <= m <= 3584
+                and (m * n >= _T2D_PAD16_CLIFF_ELEMS
+                     or _t2d_pad_elems(m, n, 2, 2) >= _T2D_PAD16_CLIFF)):
             return True
         return False
     if desz != 4:
