@@ -757,8 +757,7 @@ def test_t2d_launch_gates():
     assert ok(20480, 81920) and ok(20480, 81952) and ok(20480, 81984)
     assert not ok(16384, 65568)     # g = 256 non-aligned below 20480
     assert not ok(20992, 83968)     # past the 20480 cap
-    assert not ok(20480, 13107)     # below 2^28 (wave264: band starts
-                                    # at 20480x13108)
+    assert ok(20480, 13107)         # wave266: pad over 2^28 - 16K
     # wave260: f32 g <= 4 and g = 8 take rows from n = 768 even below the old
     # n >= 4m rule; m % 4 != 0 cfg uses ceil(m/4) / ceil(m/8); n < 768 stays
     # tile.  wave261 adds g = 16 below 4m (n >= 768) and m = 512 from
@@ -807,8 +806,8 @@ def test_t2d_launch_gates():
     assert ok(2048, 131136) and ok(1536, 174848)
     assert ok(6912, 65536) and ok(7936, 40960) and ok(8448, 32768)
     assert ok(16640, 66559)
-    assert not ok(8704, 30840) and not ok(11264, 23552)
-    assert not ok(14336, 18724) and not ok(8192, 32767)
+    assert ok(8704, 30840) and not ok(11264, 23552)
+    assert ok(14336, 18724) and not ok(8192, 32767)
     assert not ok(7680, 30752) and not ok(6656, 26656)
     assert not ok(16384, 32769) and not ok(16384, 16384)
     assert not ok(20992, 83968)
@@ -818,8 +817,8 @@ def test_t2d_launch_gates():
     assert ok(4096, 65536) and ok(4096, 65537) and ok(4096, 98304)
     assert ok(12288, 21846) and ok(12288, 49151) and ok(12288, 49152)
     assert ok(20480, 13108) and ok(20480, 81919) and ok(20480, 81920)
-    assert not ok(4096, 65535) and not ok(4096, 49152)
-    assert not ok(12288, 21845) and not ok(16384, 16385)
+    assert ok(4096, 65535) and not ok(4096, 49152)
+    assert ok(12288, 21845) and not ok(16384, 16385)
     assert not ok(16384, 32768) and not ok(8192, 32767)
     # wave265: the cliff band runs past the 20480 cap to m = 32512 for
     # g = 16/32/64/128 and g = 256 at 24576/28672; m = 32768 (128 KiB
@@ -828,9 +827,21 @@ def test_t2d_launch_gates():
     assert ok(20992, 12788) and ok(32256, 8323) and ok(21504, 12484)
     assert ok(29696, 9040) and ok(22528, 11916) and ok(30720, 8739)
     assert ok(24576, 10923) and ok(28672, 9363)
-    assert not ok(21504, 12483) and not ok(24576, 10922)
+    assert ok(21504, 12483) and ok(24576, 10922)
     assert not ok(32768, 8192) and not ok(32768, 8191)
     assert not ok(20992, 83968)
+    # wave266: the cliff is the tile route's padded scratch buffer;
+    # pad >= 2^28 - 16384 adds the pad-over band below 2^28, while
+    # pad-under neighbours (1536x172928, 3584x74496) stay tile
+    assert ok(4096, 65535) and ok(4096, 65280)
+    assert ok(1536, 174760) and ok(3584, 74896) and ok(3072, 87380)
+    assert ok(2560, 104856) and ok(2048, 131070) and ok(2048, 130048)
+    assert ok(8704, 30840) and ok(11264, 23831) and ok(14336, 18724)
+    assert ok(32512, 8256) and ok(32256, 8320)
+    assert not ok(4096, 65000) and not ok(1536, 172928)
+    assert not ok(3584, 74496) and not ok(4608, 57984)
+    assert not ok(32256, 8192) and not ok(11264, 23552)
+    assert not ok(32768, 8192) and not ok(16384, 16385)
     assert sm_copy._t2d_rows_cfg(20736, 4) == (2592, 32)
     assert sm_copy._t2d_rows_cfg(20992, 4) == (5248, 128)
     assert sm_copy._t2d_rows_cfg(22528, 4) == (5632, 64)
@@ -1482,7 +1493,8 @@ def test_t2d_rows_cliff_band_bits():
     """wave263: the tile cliff is 2^28 elements, not n >= 4m.  Rows takes
     g = 16/32/64/128 above it: high-band below-4m (8704, 16640) and the
     m < 8192 shapes whose n >= 4m crosses it (10240 g = 128, 3584 g = 32).
-    Just below 2^28 and g = 256 stay tile.  Both public entries, NaN/inf/
+    Pad-under neighbours below 2^28 and g = 256 stay tile (wave266:
+    the pad-over band joins rows).  Both public entries, NaN/inf/
     -inf/-0 sources, bit for bit."""
     expect = {
         (8704, 30976): (2176, 128), (8704, 34815): (2176, 128),
@@ -1503,7 +1515,7 @@ def test_t2d_rows_cliff_band_bits():
         out = base.t().contiguous()
     assert torch.equal(_bits(out), _bits(base.t().contiguous())), (8704,)
     # just below 2^28 stays on the tile (same cfgs as the positives)
-    for m, n in ((8704, 30840), (16640, 16128), (10240, 26200)):
+    for m, n in ((8704, 30208), (16640, 15872), (10240, 25000)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
@@ -1538,7 +1550,7 @@ def test_t2d_rows_cliff_g256_bits():
         out = base.t().contiguous()
     assert torch.equal(_bits(out), _bits(base.t().contiguous())), (4096,)
     # below 2^28, the excluded g = 256 m classes and m = 8192 stay tile
-    for m, n in ((4096, 65535), (12288, 21845), (16384, 16385),
+    for m, n in ((4096, 65000), (12288, 21000), (16384, 16385),
                  (8192, 32767)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
@@ -1581,8 +1593,51 @@ def test_t2d_rows_cliff_high_m_bits():
     with flag_gems.use_gems():
         out = base.t().contiguous()
     assert torch.equal(_bits(out), _bits(base.t().contiguous())), (32512,)
-    for m, n in ((21504, 12483), (24576, 10922), (32768, 8192),
+    for m, n in ((21504, 12000), (24576, 10500), (32768, 8192),
                  (32768, 8191)):
+        assert not sm_copy._t2d_rows_ok(m, n), (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "tile")
+
+
+def test_t2d_rows_cliff_pad_band_bits():
+    """wave266: the tile cliff is the padded scratch buffer.
+
+    The f32 tile route allocates a scratch buffer of ceil-to-pad-tile rows
+    times (m rounded to the tile + 16) elements.  At >= 2^28 elements
+    (with a 16K-element slack measured at 2048x130048) the allocator stops
+    reusing it between calls and the tile pays page faults; the rows route
+    allocates nothing.  Shapes whose raw m * n is below 2^28 but whose
+    scratch is over join rows: 4096x65535 1.43, 4096x65280 1.43,
+    1536x174760 1.68, 3584x74896 1.71, 2048x130048 1.45, 32512x8256 2.66,
+    32256x8320 1.27.  Pad-under neighbours keep the tile: 1536x172928
+    0.81, 3584x74496 0.81, 4096x49152 0.69, 32256x8192 0.87.  Both
+    public entries, NaN/inf/-inf/-0, bit for bit.
+    """
+    expect = {
+        (4096, 65535): (1024, 64), (1536, 174760): (384, 128),
+        (3584, 74896): (896, 128), (32256, 8320): (8064, 128),
+        (32512, 8256): (4064, 32), (21504, 12483): (5376, 128),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(base)), (m, n, "dst")
+    base = _src((65535, 4096), F32)
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert torch.equal(_bits(out), _bits(base.t().contiguous())), (4096,)
+    for m, n in ((1536, 172928), (3584, 74496), (4096, 49152),
+                 (32256, 8192), (4608, 57984)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)

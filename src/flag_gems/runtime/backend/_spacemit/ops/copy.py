@@ -698,6 +698,13 @@ _T2D_ROWS32_CLIFF_ELEMS = 1 << 28
 # wave265: the cliff band extends past the 20480 cap to m = 32512
 # (the next step, 32768 with its 128 KiB rows, stays tile).
 _T2D_ROWS32_CLIFF_M_MAX = 32512
+# wave266: the cliff is the padded scratch buffer the tile route
+# allocates (see _t2d_pad_elems); the pad-over band joins the same
+# 2^28 line with a 16K-element slack measured at the allocator
+# boundary (2048x130048 still slow, 1536x172928 reuses).
+_T2D_ROWS32_CLIFF_PAD_SLACK = 1 << 14
+_T2D_ROWS32_PAD_CLIFF = (_T2D_ROWS32_CLIFF_ELEMS
+                         - _T2D_ROWS32_CLIFF_PAD_SLACK)
 # wave248: the narrowing cast (f32 -> f16/bf16) rows gate runs to 8192 above
 # 2048; measured to m = 8096 (g = 2) and m = 7936 (g = 16).
 _T2D_ROWS32CAST_M_MAX = 8192
@@ -988,6 +995,45 @@ def _t2d_rows_g(m, esz):
 # 24576x25000 0.99 / 45000 1.02.  Rule: 20480 < m <= 32512, n < 4m,
 # m * n >= 2^28, g in (16, 32, 64, 128) or g = 256 with m in (24576,
 # 28672).
+# wave266: the 2^28 cliff is the tile route's padded scratch buffer, not
+# the raw plane.  The f32 tile route allocates pad[(nt * ptn), sm] with
+# sm = cdiv(m, ptm) * ptm + 16; when that buffer reaches 1 GiB the
+# allocator stops reusing it between calls and every copy pays its page
+# faults (4096x65000, pad 1020 MiB: first call 1599 ms then 694 ms; the
+# same shape at 4096x65535, pad 1028 MiB, stays 1547 ms every call, 5.76
+# ns/elem).  Rows allocates nothing, so the cliff test is the padded size.
+# Fresh-process public-entry A/B (wave265 gate -> rows, interleaved, min
+# of 2, bit exact, ns/elem tile -> rows): 4096x65535 5.76 -> 4.02 (1.43),
+# 4096x65280 5.46 -> 3.82 (1.43), 1536x174760 5.85 -> 3.48 (1.68),
+# 1536x173056 5.42 -> 3.36 (1.62), 3584x74896 5.75 -> 3.36 (1.71),
+# 3584x74624 5.61 -> 3.36 (1.67), 2048x130048 5.38 -> 3.71 (1.45),
+# 2048x130176 5.61 -> 3.72 (1.51), 4608x58112 4.19 -> 3.34 (1.25),
+# 8704x30840 4.27 -> 3.35 (1.27), 11264x23831 4.25 -> 3.71 (1.14),
+# 14336x18724 4.18 -> 3.84 (1.09), 21504x12483 4.12 -> 3.59 (1.15),
+# 32256x8320 3.95 -> 3.11 (1.27), 32512x8256 6.02 -> 2.27 (2.66).  The
+# boundary sits between 2048x130048 (pad 2^28 - 16384, slow 5.38) and
+# 1536x172928 (pad 2^28 - 51200, reuses 2.73 -> rows 0.81), so the gate
+# takes pad >= 2^28 - 16384.  Pad-under neighbours keep the tile and lose
+# on rows: 1536x172928 0.81, 3584x74496 0.81, 4608x57984 0.85,
+# 4096x49152 0.69, 32256x8192 0.87.  m = 32512's own slow tile below the
+# pad line (32512x8000 rows 2.08, 8192 1.13) is left for a later wave.
+
+
+def _t2d_pad_elems(m, n, esz=4, desz=4):
+    """Elements in the tile route's padded scratch buffer (0 if none).
+
+    wave266: the scratch size is what actually crosses the 1 GiB allocator
+    cliff; the rows gate uses it next to the raw m * n threshold.
+    """
+    tm, tn = _t2d_tile(m, n, esz, True, desz)
+    if not _t2d_pad_ok(m, n, esz, desz, True, 1, tm, tn):
+        return 0
+    ptm, ptn = _t2d_pad_tile(m, n, esz) or (tm, tn)
+    padw = _T2D_PAD16 if esz == 2 else _T2D_PAD
+    sm = triton.cdiv(m, ptm) * ptm + padw
+    return triton.cdiv(n, ptn) * ptn * sm
+
+
 def _t2d_rows_ok(m, n, esz=4, desz=4):
     if m < 64 or m * n < (1 << 18):
         return False
@@ -1007,13 +1053,15 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
     if g == 32 and m <= 512:
         return n >= 768
     if (768 <= m <= _T2D_ROWS32_HIGH_M_MAX
-            and m * n >= _T2D_ROWS32_CLIFF_ELEMS
+            and (m * n >= _T2D_ROWS32_CLIFF_ELEMS
+                 or _t2d_pad_elems(m, n) >= _T2D_ROWS32_PAD_CLIFF)
             and (g in (16, 32, 64, 128)
                  or (g == 256 and m in (4096, 12288, 20480)))):
         return True
     if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_CLIFF_M_MAX
             and n < 4 * m
-            and m * n >= _T2D_ROWS32_CLIFF_ELEMS
+            and (m * n >= _T2D_ROWS32_CLIFF_ELEMS
+                 or _t2d_pad_elems(m, n) >= _T2D_ROWS32_PAD_CLIFF)
             and (g in (16, 32, 64, 128)
                  or (g == 256 and m in (24576, 28672)))):
         return True
