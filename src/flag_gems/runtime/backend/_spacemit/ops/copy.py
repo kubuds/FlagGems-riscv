@@ -709,7 +709,16 @@ _T2D_ROWS32_CLIFF_M_MAX = 32512
 # 2.65 -> 2.20 (1.20), 40704x3000 2.67 -> 2.20 (1.21), 40704x4096
 # 2.58 -> 2.22 (1.16).  Rows stays flat at 2.2-2.3 ns/elem; the tile is
 # 2.6-2.9 under the pad cliff and 3.9-4.2 above it.
-_T2D_ROWS32_G16_HIGH_M_MAX = 40960
+# wave270: the same band continues past 40960 through m = 131072 (measured
+# through 130816; the next g = 16 value, 131328, stays tile).  Rows holds
+# 2.13-2.26 ns/elem while the tile reads 2.63-8.91 (pad cliffs and bad
+# strides such as 65280 = 0xFF00): 41216x3000 1.19x, 41216x8000 1.75x,
+# 41728x3000 1.19x, 42240x3000 1.20x, 42240x8000 1.75x, 43264x4000 1.19x,
+# 45312x3000 1.19x, 48384x4000 1.23x, 51456x3000 1.21x, 55552x3000 1.22x,
+# 61696x2000 1.24x, 65280x2000 2.86x, 65280x8000 3.23x, 69888x2000 1.25x,
+# 75008x2000 1.24x, 82176x2000 1.26x, 98048x2000 2.22x, 104704x2000 1.27x,
+# 130816x1024 1.39x, 130816x2000 4.04x.
+_T2D_ROWS32_G16_HIGH_M_MAX = 131072
 # wave266: the cliff is the padded scratch buffer the tile route
 # allocates (see _t2d_pad_elems); the pad-over band joins the same
 # 2^28 line.
