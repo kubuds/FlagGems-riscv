@@ -698,6 +698,18 @@ _T2D_ROWS32_CLIFF_ELEMS = 1 << 28
 # wave265: the cliff band extends past the 20480 cap to m = 32512
 # (the next step, 32768 with its 128 KiB rows, stays tile).
 _T2D_ROWS32_CLIFF_M_MAX = 32512
+# wave269: the g = 16 above-20480 band runs on rows through m = 40960
+# (measured through 40704; the next g = 16 value, 41216, stays tile).
+# Fresh-process public-entry A/B (tile -> rows, ns/elem): 33024x768
+# 2.90 -> 2.33 (1.24x), 33024x2000 2.77 -> 2.32 (1.19), 33024x8000
+# 2.76 -> 2.26 (1.22), 33024x8192 3.94 -> 2.36 (1.67), 33536x8000
+# 4.02 -> 2.28 (1.76), 34048x8000 4.20 -> 2.46 (1.71), 34560x6000
+# 2.65 -> 2.21 (1.20), 35584x4000 2.69 -> 2.20 (1.22), 36608x4000
+# 2.61 -> 2.21 (1.18), 37632x4000 2.68 -> 2.21 (1.21), 39680x3000
+# 2.65 -> 2.20 (1.20), 40704x3000 2.67 -> 2.20 (1.21), 40704x4096
+# 2.58 -> 2.22 (1.16).  Rows stays flat at 2.2-2.3 ns/elem; the tile is
+# 2.6-2.9 under the pad cliff and 3.9-4.2 above it.
+_T2D_ROWS32_G16_HIGH_M_MAX = 40960
 # wave266: the cliff is the padded scratch buffer the tile route
 # allocates (see _t2d_pad_elems); the pad-over band joins the same
 # 2^28 line.
@@ -1084,8 +1096,17 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
     # n >= 768, cliff or not (see the wave268 note above the cliff
     # constants); the cliff band below keeps its n < 4m guard for the
     # other g classes.
-    if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_CLIFF_M_MAX
+    if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
             and g == 16 and n >= 768):
+        return True
+    # wave269: past 4m the wide-destination band above the 20480 cap also
+    # pays on rows for g = 8/32/64 (fresh-process public-entry A/B, tile
+    # -> rows, ns/elem): 20992x83968 3.82 -> 3.24 (1.18x), 20992x85000
+    # 4.08 -> 3.34 (1.22), 21504x86016 3.78 -> 3.46 (1.09), 20608x82432
+    # 2.54 -> 2.31 (1.10), 20864x83456 2.49 -> 2.31 (1.08).  g = 128
+    # (22528x90112) needs 24.4 GB for three live planes and stays tile.
+    if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_CLIFF_M_MAX
+            and n >= 4 * m and g in (8, 32, 64)):
         return True
     if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_CLIFF_M_MAX
             and n < 4 * m
