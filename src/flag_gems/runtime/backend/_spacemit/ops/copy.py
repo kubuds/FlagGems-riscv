@@ -730,6 +730,16 @@ _T2D_ROWS32_CLIFF_M_MAX = 32512
 # 261376x1024 1.24, 261376x2000 1.96, 261888x768 1.95, 261888x1024 1.29,
 # 261888x2000 1.79, 262400x1024 1.51, 262912x1024 1.83, 327424x1024 1.90,
 # 393472x1024 1.81, 524032x768 2.03, 524032x1024 1.42, 524544x1024 1.38.
+# wave272: the above-20480 cfg moves from m/8 x 32 (2.09-2.21 ns/elem) to
+# m/4 x 16, which reads 1.21-1.42 on the same band: 41216x3000 1.42,
+# 48384x4000 1.42, 65280x2000 1.36, 98048x2000 1.35, 131328x1024 1.28,
+# 131328x2000 1.40, 164096x2000 1.33, 20736x8000 1.76, 261376x1024 1.22,
+# 327424x1024 1.21, 393472x1024 1.25.  A source row stride within 1 KiB of a
+# 1 MiB multiple (m % 2^18 == +-256) collapses the 32- and 16-lane loads
+# alike (5.2-5.8); BN = 8 reads 2.19-2.40 there (261888x1024 2.25,
+# 262400x1024 2.25, 524032x1024 2.25, 524544x1024 2.19, 524032x768 2.35).
+# Exact 1 MiB strides (m % 2^18 == 0, g = 256) join rows with BN = 8 too
+# (262144x1024 9.86 tile -> 2.91, 524288x1024 -> 2.90).
 _T2D_ROWS32_G16_HIGH_M_MAX = 524544
 # wave266: the cliff is the padded scratch buffer the tile route
 # allocates (see _t2d_pad_elems); the pad-over band joins the same
@@ -1119,6 +1129,13 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
     # other g classes.
     if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
             and g == 16 and n >= 768):
+        return True
+    # wave272: an exact 1 MiB source row stride (m = k * 2^18, g = 256)
+    # puts every lane of a load on one L1 set; rows with BN = 8 reads
+    # 2.9-3.0 ns/elem while the 32-lane launch reads 6.75-7.05 and the
+    # tile 9.86+ (262144x1024 9.86 -> 2.91, 524288x1024 -> 2.90).  n >= 768.
+    if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
+            and g == 256 and m % (1 << 18) == 0 and n >= 768):
         return True
     # wave269: past 4m the wide-destination band above the 20480 cap also
     # pays on rows for g = 8/32/64 (fresh-process public-entry A/B, tile
@@ -1560,7 +1577,14 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
     if desz == 4 and g <= 4 and m >= 128:
         return (m + 3) // 4, 128
     if desz == 4 and g == 16 and m > 2048:
+        if m > _T2D_ROWS32_HIGH_M_MAX:
+            if (m * 4) % (1 << 20) in (1024, (1 << 20) - 1024):
+                return (m + 7) // 8, 8
+            return (m + 3) // 4, 16
         return ((m + 3) // 4 if m <= 2816 else (m + 7) // 8), 32
+    if (desz == 4 and g == 256 and m > _T2D_ROWS32_HIGH_M_MAX
+            and m % (1 << 18) == 0):
+        return (m + 3) // 4, 8
     if g == 8 and m >= 384:
         return (m + 3) // 4, 64
     if g >= 16 and m >= 768:
