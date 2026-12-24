@@ -760,6 +760,21 @@ _T2D_ROWS32_CLIFF_M_MAX = 32512
 # stride, 2.88-2.90 on the exact strides; the tile collapses at 6-8 MiB
 # strides (29 ns/elem).  m past 2^21 stays tile.
 _T2D_ROWS32_G16_HIGH_M_MAX = 1 << 21
+# wave275: the 2^28 cliff band above the old 32512 cap also pays on rows
+# for the other high-g classes (the tile reads 3.8-9.2 ns/elem there).
+# Fresh-process public-entry A/B (tile -> rows, ms): 32768x8192 (g = 256)
+# 1941.3 -> 1288.9 (1.51x), 49152x5462 1108.9 -> 1025.7 (1.08),
+# 65536x4096 2298.0 -> 1233.4 (1.86), 131072x2048 2462.4 -> 890.0 (2.77),
+# 516608x1024 (g = 32) 2106.8 -> 1283.9 (1.64), 517632x1024 2112.6 ->
+# 1301.0 (1.62), 516608x768 1620.5 -> 966.1 (1.68), 517120x1024 (g = 64)
+# 2020.3 -> 1295.9 (1.56), 518144x1024 (g = 128) 2044.3 -> 1542.1 (1.33),
+# 516096x1024 (g = 256) 2099.1 -> 1541.6 (1.36), 520192x1024 2027.2 ->
+# 1545.2 (1.31), 262656x1024 (g = 32) 1087.2 -> 669.1 (1.62), 1048064x1024
+# (g = 32) 4455.9 -> 2567.8 (1.74).  Below the cliff the same classes stay
+# tile (254464x1024 2.48 -> 2.49, 33792x7936 2.71 -> 2.71) and 34816x7700 /
+# 40960x6554 tie (1.03 / 0.99).  Config m/4 x 16 at g = 32, m/4 x 8 at
+# g = 64/128/256 (grid at 517120: 2.44 against 3.24-3.36; 518144: 2.92
+# against 3.24-3.60; 516096: 2.93 against 3.23-3.60).
 # wave266: the cliff is the padded scratch buffer the tile route
 # allocates (see _t2d_pad_elems); the pad-over band joins the same
 # 2^28 line.
@@ -1148,6 +1163,14 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
     # other g classes.
     if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
             and g == 16 and n >= 768):
+        return True
+    # wave275: the 2^28 cliff band runs past the 32512 cap for the other
+    # high-g classes (n >= 768, n < 4m, pad cliff included).
+    if (_T2D_ROWS32_CLIFF_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
+            and n >= 768 and n < 4 * m
+            and g in (32, 64, 128, 256)
+            and (m * n >= _T2D_ROWS32_CLIFF_ELEMS
+                 or _t2d_pad_elems(m, n) >= _T2D_ROWS32_PAD_CLIFF)):
         return True
     # wave272: an exact 1 MiB source row stride (m = k * 2^18, g = 256)
     # puts every lane of a load on one L1 set; rows with BN = 8 reads
@@ -1604,6 +1627,12 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
     if (desz == 4 and g == 256 and m > _T2D_ROWS32_HIGH_M_MAX
             and m % (1 << 18) == 0):
         return (m + 3) // 4, 8
+    # wave275: the cliff band above 32512: m/4 x 16 at g = 32, m/4 x 8 at
+    # g = 64/128/256.
+    if (desz == 4
+            and _T2D_ROWS32_CLIFF_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
+            and g in (32, 64, 128, 256)):
+        return (m + 3) // 4, (16 if g == 32 else 8)
     if g == 8 and m >= 384:
         return (m + 3) // 4, 64
     if g >= 16 and m >= 768:
