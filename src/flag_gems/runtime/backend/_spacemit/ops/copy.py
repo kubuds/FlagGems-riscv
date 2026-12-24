@@ -740,7 +740,16 @@ _T2D_ROWS32_CLIFF_M_MAX = 32512
 # 262400x1024 2.25, 524032x1024 2.25, 524544x1024 2.19, 524032x768 2.35).
 # Exact 1 MiB strides (m % 2^18 == 0, g = 256) join rows with BN = 8 too
 # (262144x1024 9.86 tile -> 2.91, 524288x1024 -> 2.90).
-_T2D_ROWS32_G16_HIGH_M_MAX = 524544
+# wave273: the g = 16 band and the exact 1 MiB strides run on through
+# m = 1048576 (2^20).  Fresh-process public-entry A/B (tile -> rows, ms):
+# 525056x768 1645.8 -> 485.7 (3.39x), 525056x1024 2124.7 -> 649.8 (3.27),
+# 525568x1024 2122.0 -> 644.4 (3.29), 526080x1024 2136.5 -> 644.0 (3.32),
+# 526592x1024 2133.0 -> 643.3 (3.32), 527104x1024 2136.4 -> 643.5 (3.32),
+# 786176x768 (3 MiB - 1 KiB bad stride) 6794.7 -> 1270.5 (5.35),
+# 786432x768 (g = 256 exact 3 MiB) 6791.0 -> 1818.7 (3.73), 1048320x768
+# (4 MiB - 1 KiB bad stride) 9345.4 -> 1565.4 (5.97), 1048576x768 (exact
+# 4 MiB) 9965.2 -> 2362.8 (4.22).  m past 2^20 stays tile.
+_T2D_ROWS32_G16_HIGH_M_MAX = 1 << 20
 # wave266: the cliff is the padded scratch buffer the tile route
 # allocates (see _t2d_pad_elems); the pad-over band joins the same
 # 2^28 line.

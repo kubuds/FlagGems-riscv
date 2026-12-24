@@ -872,19 +872,23 @@ def test_t2d_launch_gates():
     assert ok(48384, 4000) and ok(65280, 2000) and ok(65280, 8000)
     assert ok(98048, 2000) and ok(130816, 1024) and ok(130816, 2000)
     # wave271: the g = 16 band continues past 131072 through m = 524544
-    # (measured; the next g = 16 value, 525056, stays tile)
     assert ok(131328, 1024) and ok(131328, 768) and ok(131328, 2000)
     assert ok(131840, 2000) and ok(164096, 2000) and ok(196864, 1024)
     assert ok(261376, 2000) and ok(261888, 768) and ok(262912, 1024)
     assert ok(327424, 1024) and ok(393472, 1024) and ok(524032, 768)
     assert ok(524544, 1024)
-    assert not ok(525056, 1024) and not ok(525056, 768)
     # wave272: exact 1 MiB source row strides (g = 256, m % 2^18 == 0) join
-    # rows in the above-20480 band; n = 512/767 and m past the cap stay tile
+    # rows in the above-20480 band; n = 512/767 stay tile
     assert ok(262144, 768) and ok(262144, 1024) and ok(262144, 2000)
     assert ok(524288, 768) and ok(524288, 1024)
     assert not ok(262144, 512) and not ok(262144, 767)
-    assert not ok(524288, 512) and not ok(786432, 1024)
+    assert not ok(524288, 512)
+    # wave273: both bands run through m = 1048576 (2^20); 525056 opens,
+    # 786432 (exact 3 MiB) opens, and m past 2^20 stays tile
+    assert ok(525056, 1024) and ok(525056, 768)
+    assert ok(786432, 1024) and ok(1048576, 768) and ok(1048576, 1024)
+    assert not ok(1048576, 512) and not ok(1048832, 768)
+    assert not ok(1048832, 1024)
     assert ok(20992, 83968) and ok(20992, 85000) and ok(21504, 86016)
     assert ok(20608, 82432) and ok(20864, 83456)
     assert not ok(22528, 90112)
@@ -906,6 +910,13 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(524544, 4) == (65568, 8)
     assert sm_copy._t2d_rows_cfg(262144, 4) == (65536, 8)
     assert sm_copy._t2d_rows_cfg(524288, 4) == (131072, 8)
+    # wave273: cap 2^20; g = 16 regular and +-1 KiB bad stride, g = 256 exact
+    assert sm_copy._t2d_rows_cfg(525056, 4) == (131264, 16)
+    assert sm_copy._t2d_rows_cfg(1047808, 4) == (261952, 16)
+    assert sm_copy._t2d_rows_cfg(786176, 4) == (98272, 8)
+    assert sm_copy._t2d_rows_cfg(786432, 4) == (196608, 8)
+    assert sm_copy._t2d_rows_cfg(1048320, 4) == (131040, 8)
+    assert sm_copy._t2d_rows_cfg(1048576, 4) == (262144, 8)
     assert sm_copy._t2d_rows_cfg(512, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(4096, 4) == (1024, 64)
     assert sm_copy._t2d_rows_cfg(12288, 4) == (3072, 64)
@@ -1772,8 +1783,9 @@ def test_t2d_rows_g16_cap40k_bits():
     33024x8000 1.22x, 33024x8192 1.67x, 33536x8000 1.76x, 34048x8000
     1.71x, 34560x6000 1.20x, 35584x4000 1.22x, 36608x4000 1.18x,
     37632x4000 1.21x, 39680x3000 1.20x, 40704x3000 1.21x, 40704x4096
-    1.16x.  wave270/271 extend the band through m = 524544 (525056
-    stays tile).  Both public entries, NaN/inf/-inf/-0, bit for bit.
+    1.16x.  wave270/271 extend the band through m = 524544; wave273
+    through m = 1048576.  Both public entries, NaN/inf/-inf/-0, bit
+    for bit.
     """
     expect = {
         (33024, 768): (8256, 16), (33024, 8000): (8256, 16),
@@ -1796,7 +1808,7 @@ def test_t2d_rows_g16_cap40k_bits():
     with flag_gems.use_gems():
         out = base.t().contiguous()
     assert torch.equal(_bits(out), _bits(base.t().contiguous())), (33024,)
-    for m, n in ((525056, 1024),):
+    for m, n in ((1048832, 256),):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
@@ -1815,7 +1827,7 @@ def test_t2d_rows_g16_cap128k_bits():
     41216x3000 1.19x, 41216x8000 1.75x, 42240x8000 1.75x, 48384x4000
     1.23x, 65280x2000 2.86x, 65280x8000 3.23x, 98048x2000 2.22x,
     130816x1024 1.39x, 130816x2000 4.04x.  wave271 extends the band
-    through m = 524544 (525056 stays tile).  Both public entries,
+    through m = 524544; wave273 through m = 1048576.  Both public entries,
     NaN/inf/-inf/-0, bit for bit.
     """
     expect = {
@@ -1838,7 +1850,7 @@ def test_t2d_rows_g16_cap128k_bits():
     with flag_gems.use_gems():
         out = base.t().contiguous()
     assert torch.equal(_bits(out), _bits(base.t().contiguous())), (41216,)
-    for m, n in ((525056, 1024),):
+    for m, n in ((1048832, 256),):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
@@ -1861,7 +1873,8 @@ def test_t2d_rows_g16_cap512k_bits():
     131840x2000 1.90x, 164096x2000 1.86x, 196864x2000 1.86x, 261376x2000
     1.96x, 261888x768 1.95x, 262912x1024 1.83x, 327424x1024 1.90x,
     393472x1024 1.81x, 524032x768 2.03x, 524544x1024 1.38x.  m = 525056
-    stays tile.  Both public entries, NaN/inf/-inf/-0, bit for bit.
+    stays tile through wave272; wave273 runs the band through m = 1048576.
+    Both public entries, NaN/inf/-inf/-0, bit for bit.
     """
     expect = {
         (131328, 1024): (32832, 16), (131840, 1024): (32960, 16),
@@ -1884,7 +1897,53 @@ def test_t2d_rows_g16_cap512k_bits():
     with flag_gems.use_gems():
         out = base.t().contiguous()
     assert torch.equal(_bits(out), _bits(base.t().contiguous())), (131328,)
-    for m, n in ((525056, 1024),):
+    for m, n in ((1048832, 256),):
+        assert not sm_copy._t2d_rows_ok(m, n), (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
+
+
+def test_t2d_rows_g16_cap1m_bits():
+    """wave273: the f32 g = 16 and g = 256 exact-stride bands run to 2^20.
+
+    Fresh-process public-entry A/B (tile -> rows, ms): 525056x768 1645.8 ->
+    485.7 (3.39x), 525056x1024 2124.7 -> 649.8 (3.27), 525568x1024 2122.0
+    -> 644.4 (3.29), 526080x1024 2136.5 -> 644.0 (3.32), 526592x1024
+    2133.0 -> 643.3 (3.32), 527104x1024 2136.4 -> 643.5 (3.32), 786176x768
+    (3 MiB - 1 KiB bad stride) 6794.7 -> 1270.5 (5.35), 786432x768 (exact
+    3 MiB) 6791.0 -> 1818.7 (3.73), 1048320x768 (4 MiB - 1 KiB) 9345.4 ->
+    1565.4 (5.97), 1048576x768 (exact 4 MiB) 9965.2 -> 2362.8 (4.22).
+    m past 2^20 stays tile.  Both public entries, NaN/inf/-inf/-0, bit
+    for bit.
+    """
+    expect = {
+        (525056, 768): (131264, 16), (525568, 1024): (131392, 16),
+        (786176, 768): (98272, 8), (786432, 768): (196608, 8),
+        (1048320, 768): (131040, 8), (1048576, 768): (262144, 8),
+    }
+    for (m, n), cfg in expect.items():
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4) == cfg, (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "dst")
+        del base, dst, ref
+    base = _src((1024, 525056), F32)
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert torch.equal(_bits(out), _bits(base.t().contiguous())), (525056,)
+    for m, n in ((1048832, 256),):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
