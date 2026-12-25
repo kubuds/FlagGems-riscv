@@ -677,6 +677,23 @@ _T2D_ROWS_M_MAX = 2048
 _T2D_ROWS_ELEMS = 8192
 # wave245: the 16-bit rows gate has its own (wider) cap; see _t2d_rows16_ok.
 _T2D_ROWS16_M_MAX = 8192
+# wave278: the same-width 16-bit g = 8 class (m = 256 * odd) runs rows above
+# the 8192 cap through m = 2^21.  Direct cfg grid, min of 2x2 (ns/elem,
+# tile -> m/4 x 64; f16): 8448x1024 1.49 -> 1.40, 8448x4096 1.56 -> 1.44,
+# 8448x8192 1.60 -> 1.45, 8448x16384 1.74 -> 1.47, 8448x32768 1.93 -> 1.73,
+# 8448x65536 1.89 -> 1.73, 10496x1024 1.50 -> 1.39, 12544x1024 1.51 -> 1.40,
+# 16640x1024 1.49 -> 1.39, 20736x1024 1.52 -> 1.37, 33024x1024 1.51 ->
+# 1.36, 65792x1024 1.50 -> 1.35, 131328x1024 1.55 -> 1.43, 33024x4096
+# 1.51 -> 1.41, 33024x16384 1.76 -> 1.43, 20736x16384 1.76 -> 1.43,
+# 33024x32768 1.93 -> 1.69.  Small n wants BN 16 (8448x128 2.03 -> 1.29,
+# 8448x192 2.33 -> 1.30, 8448x256 1.87 -> 1.32, 8448x512 1.48 -> 1.33).
+# Strides within 512 B of a 512 KiB multiple, or within 2 KiB of a 1 MiB
+# multiple, collapse the tile and take BN 8: 262400x1024 4.84 -> 2.54,
+# 261888x1024 4.82 -> 2.01, 524032x1024 6.22 -> 1.93, 524544x1024
+# 6.21 -> 1.90, 525056x1024 3.52 -> 2.06, 1049344x1024 4.03 -> 2.02,
+# 1048832x1024 6.47 -> 1.99, 262400x4096 4.85 -> 2.01; 262912x1024
+# (512 KiB + 1536 B) stays off the windows: tile 1.46, BN 64 1.34.
+_T2D_ROWS16_G8_HIGH_M_MAX = 1 << 21
 # wave246: f32 rows with g <= 4 (and g = 8 above 2048) runs to 4096; measured
 # to 4032 (g = 4) and 3968 (g = 8).
 _T2D_ROWS32_M_MAX = 4096
@@ -1521,9 +1538,14 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     plus wave249's g = 8 and g = 16 same-width classes; wave267 adds
     the 2^29 pad-cliff band (g = 16, 1536..3584, single slab) and
     wave268 adds g = 32 at m = 3072 on the same cliff."""
-    if m < 96 or m > _T2D_ROWS16_M_MAX or m % 32:
+    if m < 96 or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
+    if m > _T2D_ROWS16_M_MAX:
+        # wave278: only the g = 8 class continues above the old cap
+        # (see _T2D_ROWS16_G8_HIGH_M_MAX)
+        return (desz == 2 and g == 8 and m <= _T2D_ROWS16_G8_HIGH_M_MAX
+                and n >= 128)
     if desz == 2:
         if g <= (2 if m < 384 else 4):
             return True
@@ -1635,6 +1657,17 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                 return m // 8, (512 if m <= 1536 else 256)
         if desz == 2 and m >= 384:
             g = _t2d_rows_g(m, esz)
+            if g == 8 and m > _T2D_ROWS16_M_MAX:
+                # wave278: bad-stride windows take BN 8, small n BN 16
+                s = 2 * m
+                s19 = s % (1 << 19)
+                s20 = s % (1 << 20)
+                if (s19 <= 512 or s19 >= (1 << 19) - 512
+                        or s20 <= 2048 or s20 >= (1 << 20) - 2048):
+                    return (m + 3) // 4, 8
+                if n is not None and n < 1024:
+                    return (m + 3) // 4, 16
+                return (m + 3) // 4, 64
             if g == 8 and m >= 768:
                 return m // 4, 64
             if g == 16 and m >= 1536:

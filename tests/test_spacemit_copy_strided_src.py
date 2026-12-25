@@ -1151,6 +1151,22 @@ def test_t2d_launch_gates():
     assert not r16(512, 4096) and not r16(768, 4096) and not r16(1024, 4096)
     assert not r16(1536, 4096) and not r16(2048, 4096) and not r16(3072, 4096)
     assert not r16(4096, 4096) and not r16(8224, 4096)
+    # wave278: same-width 16-bit g = 8 above the 8192 cap runs rows to 2^21
+    assert r16(8448, 128) and r16(8448, 1024) and r16(33024, 1024)
+    assert r16(131328, 1024) and r16(1049344, 1024) and r16(2096896, 768)
+    assert not r16(8448, 64) and not r16(8448, 96)
+    assert not r16(2097408, 768)
+    assert sm_copy._t2d_rows_cfg(8448, 2, 2, 1024) == (2112, 64)
+    assert sm_copy._t2d_rows_cfg(8448, 2, 2, 512) == (2112, 16)
+    assert sm_copy._t2d_rows_cfg(33024, 2, 2, 1024) == (8256, 64)
+    assert sm_copy._t2d_rows_cfg(262400, 2, 2, 1024) == (65600, 8)
+    assert sm_copy._t2d_rows_cfg(261888, 2, 2, 1024) == (65472, 8)
+    assert sm_copy._t2d_rows_cfg(524032, 2, 2, 1024) == (131008, 8)
+    assert sm_copy._t2d_rows_cfg(524544, 2, 2, 1024) == (131136, 8)
+    assert sm_copy._t2d_rows_cfg(525056, 2, 2, 1024) == (131264, 8)
+    assert sm_copy._t2d_rows_cfg(1048832, 2, 2, 1024) == (262208, 8)
+    assert sm_copy._t2d_rows_cfg(1049344, 2, 2, 1024) == (262336, 8)
+    assert sm_copy._t2d_rows_cfg(262912, 2, 2, 1024) == (65728, 64)
     assert not r16(100, 4096) and not r16(350, 4096)
     assert sm_copy._t2d_rows_cfg(96, 2) == (32, 256)
     assert sm_copy._t2d_rows_cfg(160, 2) == (64, 256)
@@ -2038,14 +2054,15 @@ def _same_bits_blocked(dst_t, base):
     never hold a second full plane next to dst and base.
     """
     n, m = base.shape
+    it = torch.int16 if base.element_size() == 2 else torch.int32
     bi = max(1, (1 << 20) // max(1, m))
     bj = max(1, (1 << 20) // max(1, bi))
     for i0 in range(0, n, bi):
         i1 = min(n, i0 + bi)
         for j0 in range(0, m, bj):
             j1 = min(m, j0 + bj)
-            a = dst_t[j0:j1, i0:i1].contiguous().view(torch.int32)
-            b = base.T[j0:j1, i0:i1].contiguous().view(torch.int32)
+            a = dst_t[j0:j1, i0:i1].contiguous().view(it)
+            b = base.T[j0:j1, i0:i1].contiguous().view(it)
             if not torch.equal(a, b):
                 return False
     return True
@@ -2607,6 +2624,56 @@ def test_t2d_rows_16bit_same_wide_bits():
             dst.zero_()
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (s, m, n)
+
+
+def test_t2d_rows_16bit_g8_high_bits():
+    """wave278: same-width 16-bit g = 8 above the 8192 cap runs rows.
+
+    Public-entry cfg grid, min of 2x2 (ns/elem, tile -> rows): 8448x1024
+    1.49 -> 1.40, 8448x16384 1.74 -> 1.47, 8448x32768 1.93 -> 1.73,
+    33024x1024 1.51 -> 1.36, 33024x16384 1.76 -> 1.43, 33024x32768
+    1.93 -> 1.69, 131328x1024 1.55 -> 1.43, 1049344x1024 4.03 -> 2.02.
+    Small n takes BN 16 (8448x128 2.03 -> 1.29, 8448x512 1.48 -> 1.33);
+    the bad-stride windows take BN 8 (262400x1024 4.84 -> 2.54, 524544x1024
+    6.21 -> 1.90, 525056x1024 3.52 -> 2.06, 262400x4096 4.85 -> 2.01).
+    n < 128 and past 2^21 stay tile; 262912x1024 (512 KiB + 1536 B) keeps
+    BN 64.  Both public entries, NaN/inf/-inf/-0, bit for bit.
+    """
+    expect = {
+        (8448, 1024): (2112, 64), (8448, 128): (2112, 16),
+        (8448, 512): (2112, 16), (33024, 1024): (8256, 64),
+        (33024, 16384): (8256, 64), (131328, 1024): (32832, 64),
+        (262400, 1024): (65600, 8), (524544, 1024): (131136, 8),
+        (525056, 1024): (131264, 8), (262400, 4096): (65600, 8),
+    }
+    for dt in (F16, BF16):
+        for (m, n), cfg in expect.items():
+            assert sm_copy._t2d_rows_g(m, 2) == 8, (m, n)
+            assert sm_copy._t2d_rows16_ok(m, n), (m, n)
+            assert sm_copy._t2d_rows_cfg(m, 2, 2, n) == cfg, (m, n)
+            base = _src((n, m), dt)
+            dst = torch.empty_strided((n, m), (1, n), dtype=dt)
+            with flag_gems.use_gems():
+                dst.zero_()
+                dst.copy_(base)
+            assert _same_bits_blocked(dst.t(), base), (dt, m, n, "dst")
+            del base, dst
+    base = _src((16384, 33024), F16)
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert _same_bits_blocked(out, base), (33024, "src")
+    del base, out
+    for m, n in ((8448, 64), (8448, 96), (2097408, 128)):
+        assert not sm_copy._t2d_rows16_ok(m, n), (m, n)
+        base = _src((n, m), F16)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F16)
+        ref = torch.empty_strided((n, m), (1, n), dtype=F16)
+        ref.copy_(base)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
+        del base, dst, ref
 
 
 def test_t2d_rows_16bit_cliff_bits():
