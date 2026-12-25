@@ -1455,7 +1455,7 @@ def test_t2d_rows_low_g_bits():
             out = base.t().contiguous()
         assert torch.equal(_bits(out), _bits(base.t().contiguous())), (m, n)
     # g = 32/64 above 2048 and the far edge stay on the tile, bit for bit
-    for m, n in ((2560, 10240), (3072, 12288), (4224, 16896)):
+    for m, n in ((2560, 10240), (3072, 12288), (4096, 16384)):
         assert not sm_copy._t2d_rows_ok(m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
