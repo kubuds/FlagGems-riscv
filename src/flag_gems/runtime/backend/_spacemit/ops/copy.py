@@ -1183,6 +1183,17 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
     if (_T2D_ROWS32_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
             and g == 8 and n >= 768 and n < 4 * m):
         return True
+    # wave277: the g = 8 class below the 20480 cap also runs rows past 4m.
+    # Direct cfg grid, min of 2x2 (ns/elem, tile -> m/4 x 64): 4224x16896
+    # 2.47 -> 2.39, 4224x32768 2.70 -> 2.38, 4992x19968 2.48 -> 2.38,
+    # 6272x25088 2.49 -> 2.37, 7552x30208 2.47 -> 2.36, 8320x33280
+    # 2.47 -> 2.36, 8320x65536 2.64 -> 2.35, 12416x49664 2.47 -> 2.33,
+    # 12416x65536 2.67 -> 2.33, 16512x66048 2.49 -> 2.32.  Above 20480
+    # wave269 already opens the n >= 4m band through 32512; past 32512
+    # the band stays tile (4m planes exceed the 31 GiB board).
+    if (_T2D_ROWS32_M_MAX < m <= _T2D_ROWS32_HIGH_M_MAX
+            and g == 8 and n >= 4 * m):
+        return True
     # wave275: the 2^28 cliff band runs past the 32512 cap for the other
     # high-g classes (n >= 768, n < 4m, pad cliff included).
     if (_T2D_ROWS32_CLIFF_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
