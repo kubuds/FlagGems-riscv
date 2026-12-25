@@ -1491,7 +1491,7 @@ def test_t2d_rows_low_n_bits():
         assert torch.equal(_bits(out), _bits(base.t().contiguous())), (m, n)
     # tile negatives: below the 768 floor and g >= 32 below 4m
     for m, n in ((1040, 767), (3008, 512), (4032, 512), (2304, 512),
-                 (2560, 2560), (4224, 1024)):
+                 (2560, 2560), (4224, 512)):
         assert not sm_copy._t2d_rows_ok(m, n), (m, n)
         base = _src((n, m), F32)
         dst = torch.empty_strided((n, m), (1, n), dtype=F32)
