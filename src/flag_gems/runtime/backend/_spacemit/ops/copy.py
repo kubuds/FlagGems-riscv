@@ -1164,6 +1164,25 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
     if (_T2D_ROWS32_HIGH_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
             and g == 16 and n >= 768):
         return True
+    # wave276: the g = 8 class (m = 128 * odd) above the 4096 cap runs rows
+    # for every n >= 768 below 4m, cliff or not.  Direct cfg grid, min of
+    # 2x2 (ns/elem, tile -> m/4 x 16): 4992x1024 2.24 -> 1.73,
+    # 8320x1024 2.25 -> 1.54, 16512x1024 2.21 -> 1.41, 32896x1024
+    # 2.22 -> 1.30, 65664x1024 2.30 -> 1.27, 24704x4096 2.28 -> 1.48,
+    # 32896x4096 2.35 -> 1.45, 8320x8192 2.47 -> 1.88, 32896x8192
+    # 2.47 -> 1.73, 32896x10240 2.40 -> 2.00, 32896x11264 2.42 -> 2.10.
+    # At n >= 12288 BN = 64 wins (32896x12288 2.16 against 2.22 and tile
+    # 2.49; 32896x16384 2.29 against 2.81 and tile 2.75; 8320x16384 2.33
+    # against 3.01 and tile 2.76; 4224x16384 2.29 against 3.20 and tile
+    # 2.72), so the cfg keeps BN = 64 there.  Strides m*4 = k * 512 KiB
+    # +- 512 B (m % 2^17 in (128, 130944)) collapse the tile (5.4-6.8)
+    # and take BN = 8 above 2^17: 262016x1024 6.74 -> 2.16 (BN 16 4.01),
+    # 262272x1024 6.75 -> 2.20 (3.93), 393344x1024 5.39 -> 2.25 (2.69),
+    # 131200x1024 5.41 -> 2.57-2.73 (BN 16 2.73); 130944x1024 5.47 ->
+    # 2.51 stays BN = 16.
+    if (_T2D_ROWS32_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
+            and g == 8 and n >= 768 and n < 4 * m):
+        return True
     # wave275: the 2^28 cliff band runs past the 32512 cap for the other
     # high-g classes (n >= 768, n < 4m, pad cliff included).
     if (_T2D_ROWS32_CLIFF_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
@@ -1633,6 +1652,14 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             and _T2D_ROWS32_CLIFF_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
             and g in (32, 64, 128, 256)):
         return (m + 3) // 4, (16 if g == 32 else 8)
+    # wave276: the g = 8 class above 4096: m/4 x 16 below n = 12288
+    # (m/4 x 64 above), m/4 x 8 for the 512 KiB-multiple stride window
+    # above 2^17 (see the gate note).
+    if (desz == 4 and _T2D_ROWS32_M_MAX < m <= _T2D_ROWS32_G16_HIGH_M_MAX
+            and g == 8):
+        if m > (1 << 17) and m % (1 << 17) in (128, (1 << 17) - 128):
+            return (m + 3) // 4, 8
+        return (m + 3) // 4, (16 if n is not None and n < 12288 else 64)
     if g == 8 and m >= 384:
         return (m + 3) // 4, 64
     if g >= 16 and m >= 768:
