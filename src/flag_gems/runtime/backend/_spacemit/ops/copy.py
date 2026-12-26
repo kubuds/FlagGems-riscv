@@ -1642,6 +1642,20 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
 # 41.60 vs 44.04 at 32; 1024x8192 30.32 vs 34.90) and g = 128 keeps 64
 # (2048x8192 61.43 vs 66.13).  BM = m/4 wins at every g = 16 shape measured
 # and m/8 / m/2 lose (m=1280 32.63/41.07 vs 28.20; 768 22.31/29.94 vs 18.21).
+# wave280: after wave278 the 16-bit g = 8 high band keeps BN 64 for n >= 1024,
+# but whether BN 16 or BN 64 wins depends on n % 512.  At n % 512 != 0 the
+# BN 64 walk reads 1.36-1.57 ns/elem and BN 16 reads 1.05-1.16 (interleaved
+# kernel repeats, one process per shape); at n % 512 == 0 BN 16 loses (1536
+# 0.91, 2048 0.86, 3072 0.75) and BN 64 stays.  Fresh-process public-entry
+# A/B, BN 64 -> BN 16 (ms, bit exact): 65792x1088 1.43 -> 1.10 (1.30x),
+# 65792x1280 1.19, 65792x2112 1.27, 65792x4160 1.15, 65792x8000 1.10,
+# 131328x1088 1.37, 131328x1280 1.27, 131328x1025 1.35 (masked lanes),
+# 33024x1088 1.28, 8448x2112 1.09; aligned n = 1536/2048/4096/16448 stay
+# BN 64 (1.00).  n = 1024 is aligned but from m = 65536 up BN 16 is ahead
+# (65792x1024 1.11, 131328x1024 1.16, 262912x1024 1.05; below it 41216 and
+# 33024 tie, 8448 loses 0.97), so n = 1024 joins at m >= 65536.  Past
+# n = 8192 the n % 512 arm fades (8320 1.09, 10304 1.06, 12352 1.04, 14400
+# 0.97, 16448 0.91) and stops at 8192.
 def _t2d_rows_cfg(m, esz, desz=None, n=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     desz = esz if desz is None else desz
@@ -1672,13 +1686,17 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             g = _t2d_rows_g(m, esz)
             if g == 8 and m > _T2D_ROWS16_M_MAX:
                 # wave278: bad-stride windows take BN 8, small n BN 16
+                # wave280: n % 512 != 0 (up to n = 8192) and n = 1024 at
+                # m >= 65536 take BN 16 too (see the note on _t2d_rows_cfg)
                 s = 2 * m
                 s19 = s % (1 << 19)
                 s20 = s % (1 << 20)
                 if (s19 <= 512 or s19 >= (1 << 19) - 512
                         or s20 <= 2048 or s20 >= (1 << 20) - 2048):
                     return (m + 3) // 4, 8
-                if n is not None and n < 1024:
+                if n is not None and (n < 1024
+                                      or (n <= 8192 and n % 512)
+                                      or (n == 1024 and m >= 65536)):
                     return (m + 3) // 4, 16
                 return (m + 3) // 4, 64
             if g == 8 and m >= 768:
