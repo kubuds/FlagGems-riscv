@@ -1219,6 +1219,19 @@ def _t2d_rows_ok(m, n, esz=4, desz=4):
             and (m * n >= _T2D_ROWS32_CLIFF_ELEMS
                  or _t2d_pad_elems(m, n) >= _T2D_ROWS32_PAD_CLIFF)):
         return True
+    # wave279: g = 256 at m = 16384 also joins the 2^28 cliff band, but
+    # only on 2 KiB-aligned destination rows (n % 512 == 0).  Fresh-process
+    # public-entry A/B (tile -> rows, ns/elem): 16384x16384 5.42 -> 4.14
+    # (1.31x), 16384x32768 5.43 -> 4.16 (1.30), 16384x49152 5.34 -> 4.32
+    # (1.24), 16384x65536 6.65 -> 4.40 (1.51, already open via n % 512 and
+    # 4m).  On n % 512 != 0 the 512x64 padded tile stays fast and rows loses
+    # (16384x20000 4.02 -> 4.18, 16384x40000 3.91 -> 4.27, 16384x50000
+    # 3.87 -> 4.27); below the cliff both stay tile (16384x16000 2.77 ->
+    # 2.77).
+    if (m == 16384 and g == 256 and n % 512 == 0
+            and (m * n >= _T2D_ROWS32_CLIFF_ELEMS
+                 or _t2d_pad_elems(m, n) >= _T2D_ROWS32_PAD_CLIFF)):
+        return True
     # wave272: an exact 1 MiB source row stride (m = k * 2^18, g = 256)
     # puts every lane of a load on one L1 set; rows with BN = 8 reads
     # 2.9-3.0 ns/elem while the 32-lane launch reads 6.75-7.05 and the
@@ -1687,6 +1700,20 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                 return (m + 7) // 8, 8
             return (m + 3) // 4, 16
         return ((m + 3) // 4 if m <= 2816 else (m + 7) // 8), 32
+    # wave279: g = 256 at m = 8192/16384 wants BN 32 instead of 64.  Their
+    # 32 KiB / 64 KiB row strides put all 64 lanes of a BN 64 load on the
+    # same L1 set (rows 5.10-5.93 ns/elem at m = 8192, 6.65 at 16384x65536);
+    # BN 32 reads 4.14-4.40 at m = 16384 and 4.24 at m = 8192.  Fresh-process
+    # public-entry A/B, BN 64 -> BN 32 (ms): 8192x32768 1.39 -> 1.14 (1.22;
+    # two fresh repeats 1.20/1.22, one earlier process read 1.04 on the old
+    # arm), 8192x32769 1.37 -> 1.23 (1.11), 8192x33024 1.32 -> 1.15 (1.15),
+    # 8192x36864 1.54 -> 1.28 (1.21), 8192x40000 1.74 -> 1.39 (1.25),
+    # 8192x49152 2.30 -> 1.71 (1.35), 8192x65536 3.18 -> 2.28 (1.40);
+    # 16384x65536 7.14 -> 4.72 (1.51).  Other g = 256 m keep BN 64
+    # (4096/12288/20480/24576/28672 controls 1.00) and the exact 1 MiB
+    # window above 20480 keeps BN 8.
+    if desz == 4 and g == 256 and m in (8192, 16384):
+        return (m + 3) // 4, 32
     if (desz == 4 and g == 256 and m > _T2D_ROWS32_HIGH_M_MAX
             and m % (1 << 18) == 0):
         return (m + 3) // 4, 8

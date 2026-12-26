@@ -809,7 +809,7 @@ def test_t2d_launch_gates():
     assert ok(8704, 30840) and not ok(11264, 23552)
     assert ok(14336, 18724) and not ok(8192, 32767)
     assert not ok(7680, 30752) and not ok(6656, 26656)
-    assert not ok(16384, 32769) and not ok(16384, 16384)
+    assert not ok(16384, 32769) and ok(16384, 16384)
     assert not ok(22528, 90112)
     # wave264: g = 256 joins the 2^28 cliff band for m = 4096/12288/20480
     # only; m = 16384 rows reads 6.6-8.7 ns/elem and stays tile, and
@@ -819,7 +819,7 @@ def test_t2d_launch_gates():
     assert ok(20480, 13108) and ok(20480, 81919) and ok(20480, 81920)
     assert ok(4096, 65535) and not ok(4096, 49152)
     assert ok(12288, 21845) and not ok(16384, 16385)
-    assert not ok(16384, 32768) and not ok(8192, 32767)
+    assert ok(16384, 32768) and not ok(8192, 32767)
     # wave265: the cliff band runs past the 20480 cap to m = 32512 for
     # g = 16/32/64/128 and g = 256 at 24576/28672; m = 32768 (128 KiB
     # rows) and the below-2^28 neighbours stay tile, as does n >= 4m
@@ -997,7 +997,7 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(512, 4) == (32, 256)
     assert sm_copy._t2d_rows_cfg(4096, 4) == (1024, 64)
     assert sm_copy._t2d_rows_cfg(12288, 4) == (3072, 64)
-    assert sm_copy._t2d_rows_cfg(16384, 4) == (4096, 64)
+    assert sm_copy._t2d_rows_cfg(16384, 4) == (4096, 32)
     assert sm_copy._t2d_rows_cfg(768, 4) == (192, 32)
     assert sm_copy._t2d_rows_cfg(2304, 4) == (576, 32)
     assert sm_copy._t2d_rows_cfg(3328, 4) == (416, 32)
@@ -1012,6 +1012,19 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(17408, 4) == (4352, 128)
     assert sm_copy._t2d_rows_cfg(18432, 4) == (4608, 64)
     assert sm_copy._t2d_rows_cfg(20480, 4) == (5120, 64)
+    # wave279: g = 256 at m = 16384 joins the cliff band on aligned n only;
+    # m = 8192 switches to BN 32 while the other g = 256 m keep BN 64
+    assert ok(16384, 16384) and ok(16384, 32768) and ok(16384, 65024)
+    assert not ok(16384, 20000) and not ok(16384, 40000)
+    assert not ok(16384, 16000) and not ok(16384, 15872)
+    assert not ok(16384, 65025) and not ok(16384, 65568)
+    assert sm_copy._t2d_rows_cfg(8192, 4) == (2048, 32)
+    assert sm_copy._t2d_rows_cfg(16384, 4) == (4096, 32)
+    assert sm_copy._t2d_rows_cfg(4096, 4) == (1024, 64)
+    assert sm_copy._t2d_rows_cfg(12288, 4) == (3072, 64)
+    assert sm_copy._t2d_rows_cfg(24576, 4) == (6144, 64)
+    assert sm_copy._t2d_rows_cfg(28672, 4) == (7168, 64)
+    assert sm_copy._t2d_rows_cfg(262144, 4) == (65536, 8)
     assert not ok(8192, 32767)      # n < 4m
     assert not ok(7680, 30720) and not ok(7680, 30752)
     assert not ok(6656, 26656)      # below the cliff
@@ -1019,7 +1032,7 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(9216, 4) == (2304, 128)
     assert sm_copy._t2d_rows_cfg(10240, 4) == (2560, 64)
     assert sm_copy._t2d_rows_cfg(12288, 4) == (3072, 64)
-    assert sm_copy._t2d_rows_cfg(16384, 4) == (4096, 64)
+    assert sm_copy._t2d_rows_cfg(16384, 4) == (4096, 32)
     assert sm_copy._t2d_rows_cfg(8448, 4) == (1056, 32)
     assert sm_copy._t2d_rows_cfg(8960, 4) == (1120, 32)
     assert sm_copy._t2d_rows_cfg(16128, 4) == (2016, 32)
@@ -2249,6 +2262,40 @@ def test_t2d_rows_g8_wide_bits():
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (m, n, "tile")
         del base, dst, ref
+
+
+def test_t2d_rows_g256_m16384_bits():
+    """wave279: f32 g = 256 at m = 16384 joins the cliff band on aligned n
+    and m = 8192 switches to BN 32.
+
+    Fresh-process public-entry A/B (ms): 16384x16384 tile -> rows 1.46 ->
+    1.11 (1.31x), 16384x32768 2.92 -> 2.23 (1.30), 16384x49152 4.30 -> 3.48
+    (1.24), 16384x65536 7.14 -> 4.72 (1.51); 8192x32768 BN 64 -> BN 32
+    1.39 -> 1.14 (1.22), 8192x49152 2.30 -> 1.71 (1.35), 8192x65536 3.18 ->
+    2.28 (1.40).  16384x20000 (tile 4.02 vs rows 4.18) and 16384x40000
+    (3.91 vs 4.27) stay tile on n % 512 != 0; 16384x16000 stays tile below
+    the cliff.  Both public entries, NaN/inf/-inf/-0, bit for bit.
+    """
+    for m, n, cfg in ((8192, 32768, (2048, 32)),
+                      (16384, 16384, (4096, 32))):
+        assert sm_copy._t2d_rows_g(m, 4) == 256, (m, n)
+        assert sm_copy._t2d_rows_ok(m, n), (m, n)
+        assert sm_copy._t2d_rows_cfg(m, 4, 4, n) == cfg, (m, n)
+        base = _src((n, m), F32)
+        dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+        with flag_gems.use_gems():
+            dst.zero_()
+            dst.copy_(base)
+        assert _same_bits_blocked(dst.t(), base), (m, n, "dst")
+        del base, dst
+    base = _src((16384, 16384), F32)
+    with flag_gems.use_gems():
+        out = base.t().contiguous()
+    assert _same_bits_blocked(out, base), (16384, "src")
+    del base, out
+    for m, n in ((16384, 20000), (16384, 40000), (16384, 16000),
+                 (16384, 65025), (16384, 65568)):
+        assert not sm_copy._t2d_rows_ok(m, n), (m, n)
 
 
 def test_t2d_rows_g256_exact_stride_bits():
