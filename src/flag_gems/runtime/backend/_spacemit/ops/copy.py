@@ -1656,6 +1656,28 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
 # 33024 tie, 8448 loses 0.97), so n = 1024 joins at m >= 65536.  Past
 # n = 8192 the n % 512 arm fades (8320 1.09, 10304 1.06, 12352 1.04, 14400
 # 0.97, 16448 0.91) and stops at 8192.
+# wave281: the same-width 16-bit gate interior repeats the wave280 n % 512
+# split for the two larger-g classes (kernel repeats, one process per shape,
+# min of 3 rounds, ns/elem).  g = 16 (cfg m/4 x 32): from m = 3584 up BN 16
+# reads 1.34-1.58 against 1.62-1.70 on n % 512 != 0 (3584x1088 1.53 vs 1.69,
+# 4608x1088 1.42 vs 1.66, 5632x1088 1.40 vs 1.65, 6656x1088 1.34 vs 1.63,
+# 7680x1088 1.35 vs 1.62, 3584x2112 1.56 vs 1.70, 6656x8000 1.47 vs 1.69,
+# 6656x12352 1.64 vs 1.72); n <= 1024 also wins (6656x256 1.33 vs 1.64,
+# 6656x512 1.42 vs 1.62, 4608x1024 1.52 vs 1.64, 5632x1024 1.51 vs 1.66,
+# 7680x1024 1.42 vs 1.62) and the n % 512 arm fades past 12800 (12928 1.66
+# vs 1.71, 13184 1.71 vs 1.72, 14400 1.77 vs 1.73).  Aligned n >= 1536
+# stays BN 32 (1536 1.67 vs 1.69, 2048 1.92 vs 1.67, 3072 2.12 vs 1.67,
+# 4096 2.71 vs 1.73, 6144 2.26 vs 1.70, 8192 1.87 vs 1.72, 12288 1.97 vs
+# 1.72) and m = 1536/2560 stay BN 32 (2560x1088 1.92 vs 1.74, 1536x1088
+# 1.84 vs 1.76).  g = 8 (cfg m/4 x 64): from m = 5376 up BN 16 wins on
+# n % 512 != 0, 1024 <= n <= 8192 (5376x1088 1.36 vs 1.46, 5376x768 1.35
+# vs 1.41, 5376x2112 1.37 vs 1.43, 5888x2112 1.37 vs 1.46, 6400x2112 1.35
+# vs 1.48, 6912x1088 1.32 vs 1.48, 7936x1088 1.33 vs 1.46, 7936x2112 1.31
+# vs 1.43); m = 4864 is the edge (1088 1.39 vs 1.47 but 768/896 tie and
+# 1280 1.45 vs 1.39) so the arm starts at 5376, aligned n stays BN 64
+# (7936x1024 1.45 vs 1.41, 2048 1.75 vs 1.41, 4096 2.71 vs 1.44), n < 1024
+# stays BN 64 (5376x512 1.44 vs 1.43) and n > 8192 stays BN 64 (6912x10304
+# 1.52 vs 1.44).  The high band above 8192 keeps wave280 unchanged.
 def _t2d_rows_cfg(m, esz, desz=None, n=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     desz = esz if desz is None else desz
@@ -1700,8 +1722,17 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                     return (m + 3) // 4, 16
                 return (m + 3) // 4, 64
             if g == 8 and m >= 768:
+                # wave281: in-gate g = 8 takes BN 16 on n % 512 != 0 too
+                # (see the note on _t2d_rows_cfg)
+                if (m >= 5376 and n is not None and 1024 <= n <= 8192
+                        and n % 512 != 0):
+                    return m // 4, 16
                 return m // 4, 64
             if g == 16 and m >= 1536:
+                # wave281: g = 16 takes BN 16 from m = 3584 up
+                if (m >= 3584 and n is not None
+                        and (n <= 1024 or (n <= 12800 and n % 512 != 0))):
+                    return m // 4, 16
                 return m // 4, 32
         return m // 4, 128
     g = _t2d_rows_g(m, esz)
