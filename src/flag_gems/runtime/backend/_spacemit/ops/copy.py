@@ -1678,6 +1678,26 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
 # (7936x1024 1.45 vs 1.41, 2048 1.75 vs 1.41, 4096 2.71 vs 1.44), n < 1024
 # stays BN 64 (5376x512 1.44 vs 1.43) and n > 8192 stays BN 64 (6912x10304
 # 1.52 vs 1.44).  The high band above 8192 keeps wave280 unchanged.
+# wave282: the f16/bf16 -> f32 cast route takes BN 16 too, but the split is
+# not n % 512 -- it is per class and holds on aligned and unaligned n alike
+# (interleaved kernel grid, one process per shape, min of 3 rounds, ns/elem).
+# g = 16, cfg m/8 x 256 (or m/16 x 512 below the old n floor): from m = 3584
+# up m/8 x 16 reads 2.11-2.46 against 2.49-2.58 (3584 2.34 vs 2.49, 4608
+# 2.11-2.34 vs 2.51-2.54, 5632 2.01-2.26 vs 2.49-2.53, 6656 1.96-2.20 vs
+# 2.48-2.53, 7680 1.91-2.17 vs 2.48-2.52), also at n = 560..1024 (4608x560
+# 2.09 vs 2.56, 3584x560 2.29 vs 2.52) and out to 61440 (4608x61440 2.39
+# vs 2.57); m = 1536/2560 stay on the old cfg (2560x1088 2.70 vs 2.51, 1536
+# 2.82 vs 2.60).  n = 32768 and n >= 65528 lose (5632x32768 2.88 vs 2.60,
+# 7680x32768 3.00 vs 2.57, 3584x65528 2.86 vs 2.63, 4608x65536 3.37 vs
+# 2.59; 32704 2.28 vs 2.59 and 3584x61440 2.42 vs 2.56 still win) so the
+# arm stops at n = 61440 and skips n % 32768 == 0.
+# g = 32, cfg m/4 x 128: m/4 x 16 reads 2.20-2.63 against 2.69-2.89 on
+# 3072/5120/7168 (3072x1088 2.31 vs 2.89, 5120x1088 2.20 vs 2.82, 7168x1088
+# 2.16 vs 2.85) through n = 10304 (3072x10304 2.73 vs 2.79, 7168 2.68 vs
+# 2.73); past it BN 16 loses (11264 2.84 vs 2.79, 7168x10752 2.79 vs 2.73,
+# 12288 and 16384 0.93-0.94), so the arm stops at n = 10304.  g <= 4 keeps
+# BN 128 (BN 16 5.19 vs 1.54 at 224, 2.26 vs 1.39 at 2432), g = 64 keeps 128
+# (2048x1088 3.71 vs 3.15), m = 1024 and m = 768 keep their cfg.
 def _t2d_rows_cfg(m, esz, desz=None, n=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     desz = esz if desz is None else desz
@@ -1692,9 +1712,17 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             return m // 8, 512
         if desz == 4 and m > 1024:
             g = _t2d_rows_g(m, esz)
+            if g == 32 and n is not None and 1024 <= n <= 10304:
+                # wave282: cast g = 32 takes m/4 x 16 (see the note on
+                # _t2d_rows_cfg)
+                return m // 4, 16
             if g in (32, 64):
                 return m // 4, 128
             if g == 16:
+                # wave282: cast g = 16 from m = 3584 up takes m/8 x 16
+                if (m >= 3584 and n is not None and 560 <= n <= 61440
+                        and n % 32768):
+                    return m // 8, 16
                 if n is not None and m > 1536:
                     lo = 1024 if m >= 4608 else 2048
                     if n < lo:

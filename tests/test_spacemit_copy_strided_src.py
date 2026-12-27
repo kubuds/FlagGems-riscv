@@ -1358,30 +1358,55 @@ def test_t2d_launch_gates():
     # m/8 x 256 above; the n >= 2048 cfg is unchanged
     assert sm_copy._t2d_rows_cfg(1536, 2, 4, 1024) == (192, 512)
     assert sm_copy._t2d_rows_cfg(2560, 2, 4, 1024) == (160, 512)
-    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 1024) == (576, 512)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 1024) == (576, 16)
     assert sm_copy._t2d_rows_cfg(2560, 2, 4, 2048) == (320, 256)
-    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 1536) == (576, 512)
-    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 2048) == (576, 256)
-    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 1024) == (704, 256)
-    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 1536) == (960, 256)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 1536) == (576, 16)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 2048) == (576, 16)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 1024) == (704, 16)
+    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 1536) == (960, 16)
     # wave253: new sub-band takes BM = m/16 with the old BN; n >= band floor
     # and m = 1536 keep the wave248 cfg
     assert sm_copy._t2d_rows_cfg(2560, 2, 4, 576) == (160, 512)
     assert sm_copy._t2d_rows_cfg(2560, 2, 4, 1792) == (160, 512)
-    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 1408) == (224, 512)
-    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 768) == (288, 512)
-    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 768) == (352, 256)
-    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 768) == (480, 256)
-    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 1023) == (288, 512)
+    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 1408) == (448, 16)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 768) == (576, 16)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 768) == (704, 16)
+    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 768) == (960, 16)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 1023) == (576, 16)
     # wave254: 560..575 narrow band takes BN = 256 for m >= 3584 (2560 keeps
     # 512); n = 576 keeps the wave253 cfg
     assert sm_copy._t2d_rows_cfg(2560, 2, 4, 560) == (160, 512)
     assert sm_copy._t2d_rows_cfg(2560, 2, 4, 575) == (160, 512)
-    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 560) == (224, 256)
-    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 560) == (288, 256)
-    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 560) == (352, 256)
-    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 575) == (480, 256)
-    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 576) == (288, 512)
+    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 560) == (448, 16)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 560) == (576, 16)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 560) == (704, 16)
+    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 575) == (960, 16)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 576) == (576, 16)
+    # wave282: cast g = 16 from m = 3584 up takes BN 16 on 560 <= n <= 61440
+    # (n % 32768 != 0); g = 32 takes BN 16 on 1024 <= n <= 10304
+    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 1088) == (448, 16)
+    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 16384) == (448, 16)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 560) == (576, 16)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 4096) == (576, 16)
+    assert sm_copy._t2d_rows_cfg(6656, 2, 4, 8000) == (832, 16)
+    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 61440) == (960, 16)
+    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 32768) == (960, 256)
+    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 65528) == (960, 256)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 65536) == (576, 256)
+    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 65528) == (448, 256)
+    assert sm_copy._t2d_rows_cfg(2560, 2, 4, 1088) == (160, 512)
+    assert sm_copy._t2d_rows_cfg(1536, 2, 4, 2048) == (192, 512)
+    assert sm_copy._t2d_rows_cfg(3072, 2, 4, 1024) == (768, 16)
+    assert sm_copy._t2d_rows_cfg(3072, 2, 4, 10304) == (768, 16)
+    assert sm_copy._t2d_rows_cfg(3072, 2, 4, 11264) == (768, 128)
+    assert sm_copy._t2d_rows_cfg(5120, 2, 4, 1088) == (1280, 16)
+    assert sm_copy._t2d_rows_cfg(7168, 2, 4, 8192) == (1792, 16)
+    assert sm_copy._t2d_rows_cfg(7168, 2, 4, 10304) == (1792, 16)
+    assert sm_copy._t2d_rows_cfg(7168, 2, 4, 10752) == (1792, 128)
+    assert sm_copy._t2d_rows_cfg(2048, 2, 4, 2048) == (512, 128)
+    assert sm_copy._t2d_rows_cfg(1152, 2, 4, 1088) == (288, 128)
+    assert sm_copy._t2d_rows_cfg(1024, 2, 4, 1024) == (32, 256)
+    assert sm_copy._t2d_rows_cfg(768, 2, 4, 4096) == (96, 512)
 
 
 def test_t2d_rows_kernel_bits():
@@ -2978,6 +3003,54 @@ def test_t2d_rows_16bit_cast_wide_bits():
             dst.zero_()
             dst.copy_(base)
         assert torch.equal(_bits(dst), _bits(ref)), (s, m, n)
+
+
+def test_t2d_rows_16bit_cast_bn16_bits():
+    """wave282: f16/bf16 -> f32 cast g = 16 (m >= 3584) and g = 32 take BN 16.
+
+    g = 16 takes m/8 x 16 on 560 <= n <= 61440 with n % 32768 != 0
+    (kernel repeats: 3584x1088 2.34 vs 2.54, 4608x560 2.11 vs 2.56,
+    5632x8000 2.26 vs 2.52, 6656x1088 1.98 vs 2.48, 7680x1088 1.91 vs
+    2.48); m = 1536/2560 keep the old cfg, n = 32768 / 65528 keep BN 256.
+    g = 32 takes m/4 x 16 on 1024 <= n <= 10304 (3072x1088 2.31 vs 2.89,
+    5120x1088 2.20 vs 2.82, 7168x1088 2.16 vs 2.85) and keeps BN 128 past
+    it (11264, 10752) and for g = 64 / g <= 4 / m = 768 / m = 1024.  Both
+    public entries, NaN/inf/-inf/-0 sources, bit for bit.
+    """
+    expect = {
+        (3584, 560): (448, 16), (3584, 1088): (448, 16),
+        (3584, 4160): (448, 16), (3584, 16384): (448, 16),
+        (4608, 560): (576, 16), (4608, 1024): (576, 16),
+        (4608, 4160): (576, 16), (5632, 8000): (704, 16),
+        (6656, 1088): (832, 16), (7680, 8000): (960, 16),
+        (3072, 1024): (768, 16), (3072, 4160): (768, 16),
+        (3072, 8192): (768, 16), (5120, 1088): (1280, 16),
+        (7168, 1088): (1792, 16), (7168, 8000): (1792, 16),
+        (2560, 1088): (160, 512), (1536, 2048): (192, 512),
+        (3584, 32768): (448, 256), (4608, 65528): (576, 256),
+        (3072, 11264): (768, 128), (7168, 11264): (1792, 128),
+        (2048, 2048): (512, 128), (768, 4096): (96, 512),
+        (1024, 4096): (32, 256), (1152, 4096): (288, 128),
+    }
+    for sdt in (F16, BF16):
+        for (m, n), cfg in expect.items():
+            assert sm_copy._t2d_rows16_ok(m, n, 2, 4), (m, n)
+            assert sm_copy._t2d_rows_cfg(m, 2, 4, n) == cfg, (m, n)
+            base = _src((n, m), sdt)
+            dst = torch.empty_strided((n, m), (1, n), dtype=F32)
+            ref = torch.empty_strided((n, m), (1, n), dtype=F32)
+            ref.copy_(base)
+            with flag_gems.use_gems():
+                dst.zero_()
+                dst.copy_(base)
+            assert torch.equal(_bits(dst), _bits(ref)), (sdt, m, n, "dst")
+            del base, dst, ref
+    for m, n in ((3584, 1088), (4608, 560), (7168, 4160), (3072, 8192)):
+        base = _src((n, m), F16)
+        with flag_gems.use_gems():
+            out = base.t().to(F32)
+        assert torch.equal(_bits(out), _bits(base.t().to(F32))), (m, n, "src")
+        del base, out
 
 
 def test_t2d_fold_slabbed_destination():
