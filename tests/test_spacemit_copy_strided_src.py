@@ -1424,6 +1424,18 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(1152, 2, 4, 1088) == (288, 128)
     assert sm_copy._t2d_rows_cfg(1024, 2, 4, 1024) == (32, 256)
     assert sm_copy._t2d_rows_cfg(768, 2, 4, 4096) == (96, 512)
+    # wave284: cast g = 16 runs to n = 65520; n = 32768 is the only hole
+    # (32744..32776 take BN 16); g = 32 and g = 64 boundaries hold
+    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 64512) == (448, 16)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 65280) == (576, 16)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 64512) == (704, 16)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 65520) == (704, 16)
+    assert sm_copy._t2d_rows_cfg(7680, 2, 4, 65280) == (960, 16)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 32760) == (704, 16)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 32744) == (704, 16)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 32768) == (704, 256)
+    assert sm_copy._t2d_rows_cfg(5632, 2, 4, 65524) == (704, 256)
+    assert sm_copy._t2d_rows_cfg(4608, 2, 4, 61440) == (576, 16)
 
 
 def test_t2d_rows_kernel_bits():
@@ -3077,10 +3089,13 @@ def test_t2d_rows_16bit_cast_wide_bits():
 def test_t2d_rows_16bit_cast_bn16_bits():
     """wave282: f16/bf16 -> f32 cast g = 16 (m >= 3584) and g = 32 take BN 16.
 
-    g = 16 takes m/8 x 16 on 560 <= n <= 61440 with n % 32768 != 0
+    g = 16 takes m/8 x 16 on 560 <= n <= 65520 with n % 32768 != 0
     (kernel repeats: 3584x1088 2.34 vs 2.54, 4608x560 2.11 vs 2.56,
     5632x8000 2.26 vs 2.52, 6656x1088 1.98 vs 2.48, 7680x1088 1.91 vs
     2.48); m = 1536/2560 keep the old cfg, n = 32768 / 65528 keep BN 256.
+    wave284: the upper bound 61440 -> 65520 (5632x64512 2.27 vs 2.59,
+    65520 2.31 vs 2.59; 65524 ties, 65528 loses) and the hole is n = 32768
+    alone (32760 2.34 vs 2.62).
     g = 32 takes m/4 x 16 on 1024 <= n <= 10304 (3072x1088 2.31 vs 2.89,
     5120x1088 2.20 vs 2.82, 7168x1088 2.16 vs 2.85) and keeps BN 128 past
     it (11264, 10752) and for g = 64 / g <= 4 / m = 768 / m = 1024.  Both
@@ -3097,6 +3112,9 @@ def test_t2d_rows_16bit_cast_bn16_bits():
         (7168, 1088): (1792, 16), (7168, 8000): (1792, 16),
         (2560, 1088): (160, 512), (1536, 2048): (192, 512),
         (3584, 32768): (448, 256), (4608, 65528): (576, 256),
+        (3584, 64512): (448, 16), (4608, 61440): (576, 16),
+        (5632, 32760): (704, 16), (5632, 32768): (704, 256),
+        (5632, 65520): (704, 16),
         (3072, 11264): (768, 128), (7168, 11264): (1792, 128),
         (2048, 2048): (512, 128), (768, 4096): (96, 512),
         (1024, 4096): (32, 256), (1152, 4096): (288, 128),

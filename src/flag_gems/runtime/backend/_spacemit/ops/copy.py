@@ -1691,6 +1691,20 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
 # 7680x32768 3.00 vs 2.57, 3584x65528 2.86 vs 2.63, 4608x65536 3.37 vs
 # 2.59; 32704 2.28 vs 2.59 and 3584x61440 2.42 vs 2.56 still win) so the
 # arm stops at n = 61440 and skips n % 32768 == 0.
+# wave284: the cast g = 16 BN 16 arm runs to n = 65520; the n = 32768 hole
+# is a single point (kernel grid, one process per shape, min of 3 rounds,
+# ns/elem, BN 256 -> BN 16): 5632x61440 2.40, 62464 2.31, 63488 2.29,
+# 64512 2.27, 65280 2.27, 65472 2.27, 65504 2.35, 65520 2.31 against 2.59;
+# 65521 2.50 vs 2.71 and 65524 2.59 vs 2.67 thin / tie, 65528 2.98 vs 2.60
+# loses.  m = 4608: 64512 2.38, 65024 2.34, 65280 2.33, 65528 2.97;
+# m = 7680: 64512 2.28, 65024 2.26, 65280 2.25, 65528 3.04.  Hole:
+# 5632x32768 2.62 vs 2.59, while 32744 2.30, 32752 2.34, 32760 2.34 and
+# 32776 2.34 all win, so only n % 32768 == 0 loses.  m = 1536/2560 have no
+# BN 16 arm (1536 2.88-3.01 vs 2.54-2.73; 2560 2.61-2.73 vs 2.51-2.59).
+# g = 64 keeps BN 128 (6144 2.90-3.08 vs BN 16 3.26-4.56, 2048x1088 3.17 vs
+# 3.67, 10240 mixed 3.02-3.21 vs 3.20-3.32); g = 32 holds at 10304 (10496
+# 2.73 vs 2.74, 10624 2.73 vs 2.79, 10752 2.81 vs 2.74 mixed, 10944/11264
+# lose).
 # g = 32, cfg m/4 x 128: m/4 x 16 reads 2.20-2.63 against 2.69-2.89 on
 # 3072/5120/7168 (3072x1088 2.31 vs 2.89, 5120x1088 2.20 vs 2.82, 7168x1088
 # 2.16 vs 2.85) through n = 10304 (3072x10304 2.73 vs 2.79, 7168 2.68 vs
@@ -1739,7 +1753,9 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                 return m // 4, 128
             if g == 16:
                 # wave282: cast g = 16 from m = 3584 up takes m/8 x 16
-                if (m >= 3584 and n is not None and 560 <= n <= 61440
+                # wave284: arm runs to n = 65520 (see the note on
+                # _t2d_rows_cfg)
+                if (m >= 3584 and n is not None and 560 <= n <= 65520
                         and n % 32768):
                     return m // 8, 16
                 if n is not None and m > 1536:
