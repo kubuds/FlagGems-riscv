@@ -1698,6 +1698,25 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
 # 12288 and 16384 0.93-0.94), so the arm stops at n = 10304.  g <= 4 keeps
 # BN 128 (BN 16 5.19 vs 1.54 at 224, 2.26 vs 1.39 at 2432), g = 64 keeps 128
 # (2048x1088 3.71 vs 3.15), m = 1024 and m = 768 keep their cfg.
+# wave283: (1) the high-band g = 8 n % 512 != 0 arm runs past 8192 through
+# n = 12352.  Sequential kernel grid, one process per shape, min of 3 rounds
+# (ns/elem, BN 64 -> BN 16): 33024x8320 1.40 -> 1.20, 33024x10304 1.42 ->
+# 1.30, 33024x12352 1.43 -> 1.41, 33024x14400 1.43 -> 1.51 (stays BN 64);
+# 65792x8320 1.39 -> 1.15, 65792x10304 1.41 -> 1.25, 65792x12352 1.41 ->
+# 1.36, 65792x14400 1.43 -> 1.45 (stays BN 64).  Aligned n stays BN 64:
+# 33024x6144 1.40 vs 2.10, 7168 1.42 vs 2.30, 8192 1.41 vs 1.74, 8704 1.42
+# vs 1.63; 10240/11264/12288 aligned read 1.37-1.42 vs 1.41-1.43 (65792x12288
+# 1.35 vs 1.40 mixed, 65792x8192 1.40 vs 1.45) so aligned n is left out.
+# (2) the in-gate g = 8 (m >= 5376) BN 16 arm takes n < 1024 as well:
+# 5376x256 1.44 -> 1.36, 5376x384 1.42 -> 1.38, 5376x512 1.44 -> 1.37,
+# 5376x640 1.39 -> 1.35, 5376x768 1.37 -> 1.36; 6400x512 1.41 -> 1.32,
+# 6400x768 1.41 -> 1.32; 6912x512 1.41 -> 1.41, 6912x768 1.41 -> 1.34;
+# 7936x640 1.39 -> 1.32, 7936x768 1.40 -> 1.34, 7936x896 1.40 -> 1.32.
+# m = 4864 stays BN 64 below the threshold (4864x512 1.41 vs 1.44, 4864x640
+# 1.39 vs 1.40, 4864x768 1.41 vs 1.44, 4864x1024 1.42 vs 1.63, 4864x1280
+# 1.39 vs 1.44, 4864x4096 1.46 vs 1.54) even though BN 16 edges ahead on
+# n % 512 == 64/448 there (1088 1.48 -> 1.40, 1472 1.49 -> 1.42, 2112 1.49
+# -> 1.42), which is left for a later wave.
 def _t2d_rows_cfg(m, esz, desz=None, n=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     desz = esz if desz is None else desz
@@ -1745,15 +1764,15 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                         or s20 <= 2048 or s20 >= (1 << 20) - 2048):
                     return (m + 3) // 4, 8
                 if n is not None and (n < 1024
-                                      or (n <= 8192 and n % 512)
+                                      or (n <= 12352 and n % 512)
                                       or (n == 1024 and m >= 65536)):
                     return (m + 3) // 4, 16
                 return (m + 3) // 4, 64
             if g == 8 and m >= 768:
                 # wave281: in-gate g = 8 takes BN 16 on n % 512 != 0 too
-                # (see the note on _t2d_rows_cfg)
-                if (m >= 5376 and n is not None and 1024 <= n <= 8192
-                        and n % 512 != 0):
+                # wave283: and on n < 1024 (see the note on _t2d_rows_cfg)
+                if (m >= 5376 and n is not None and n <= 8192
+                        and (n < 1024 or n % 512 != 0)):
                     return m // 4, 16
                 return m // 4, 64
             if g == 16 and m >= 1536:
