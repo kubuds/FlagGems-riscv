@@ -1443,9 +1443,9 @@ def test_t2d_launch_gates():
     assert r16c(14336, 2112) and r16c(18432, 8192) and r16c(22528, 2112)
     assert r16c(26624, 2112) and r16c(51200, 8192) and r16c(100352, 2112)
     assert not r16c(10240, 512)
-    assert not r16c(102400, 2112)
+    assert not r16c(2101248, 2112)
     assert not r16c(8448, 4160)
-    assert not r16c(12288, 4160) and not r16c(16384, 4160)
+    assert not r16c(2101248, 4160) and not r16c(16384, 4160)
     assert not sm_copy._t2d_rows16_ok(10240, 2112, 2, 4, 2)
     assert sm_copy._t2d_rows_cfg(10240, 2, 4, 4160) == (2560, 128)
     assert sm_copy._t2d_rows_cfg(100352, 2, 4, 2112) == (25088, 128)
@@ -1458,8 +1458,8 @@ def test_t2d_launch_gates():
     assert r16c(2096640, 768)
     assert not r16c(8704, 512) and not r16c(8704, 544)
     assert not r16c(2097664, 768)
-    assert not r16c(8448, 4160) and not r16c(12288, 4160)
-    assert not r16c(16384, 4160) and not r16c(102400, 4160)
+    assert not r16c(8448, 4160) and not r16c(2101248, 4160)
+    assert not r16c(16384, 4160) and not r16c(2101248, 4160)
     assert not sm_copy._t2d_rows16_ok(8704, 2112, 2, 4, 2)
     assert sm_copy._t2d_rows_cfg(8704, 2, 4, 4160) == (1088, 16)
     assert sm_copy._t2d_rows_cfg(8704, 2, 4, 512) == (544, 256)
@@ -1475,8 +1475,8 @@ def test_t2d_launch_gates():
     assert r16c(9216, 11264) and r16c(9216, 32752) and r16c(9216, 32753)
     assert r16c(263168, 1024) and r16c(4193280, 256)
     assert not r16c(9216, 16) and not r16c(4195328, 256)
-    assert not r16c(8448, 4160) and not r16c(102400, 4160)
-    assert not r16c(12288, 4160) and not r16c(16384, 4160)
+    assert not r16c(8448, 4160) and not r16c(2101248, 4160)
+    assert not r16c(2101248, 4160) and not r16c(16384, 4160)
     assert not sm_copy._t2d_rows16_ok(9216, 2112, 2, 4, 2)
     assert sm_copy._t2d_rows_cfg(9216, 2, 4, 64) == (2304, 16)
     assert sm_copy._t2d_rows_cfg(9216, 2, 4, 4096) == (2304, 16)
@@ -1486,6 +1486,24 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(9216, 2, 4, 32753) == (2304, 128)
     assert sm_copy._t2d_rows_cfg(263168, 2, 4, 1024) == (65792, 16)
     assert sm_copy._t2d_rows_cfg(4193280, 2, 4, 256) == (1048320, 16)
+    # wave288: cast g = 128 (m = 4096 * odd) continues above the 8192
+    # cap through m = 2^21 for n >= 16 and one slab; n < 16, slabs > 1,
+    # m > 2^21 and the other g classes stay on the cast tile; n < 512
+    # takes m/4 x 32
+    assert r16c(12288, 16) and r16c(12288, 512) and r16c(12288, 4160)
+    assert r16c(20480, 64) and r16c(20480, 128) and r16c(20480, 1024)
+    assert r16c(528384, 512) and r16c(2093056, 512)
+    assert not r16c(12288, 8) and not r16c(2101248, 512)
+    assert not r16c(8448, 4160) and not r16c(16384, 4160)
+    assert not sm_copy._t2d_rows16_ok(12288, 512, 2, 4, 2)
+    assert sm_copy._t2d_rows_cfg(12288, 2, 4, 8) == (3072, 32)
+    assert sm_copy._t2d_rows_cfg(12288, 2, 4, 16) == (3072, 32)
+    assert sm_copy._t2d_rows_cfg(12288, 2, 4, 384) == (3072, 32)
+    assert sm_copy._t2d_rows_cfg(12288, 2, 4, 512) == (3072, 128)
+    assert sm_copy._t2d_rows_cfg(20480, 2, 4, 64) == (5120, 32)
+    assert sm_copy._t2d_rows_cfg(20480, 2, 4, 1024) == (5120, 128)
+    assert sm_copy._t2d_rows_cfg(2093056, 2, 4, 512) == (523264, 128)
+    assert sm_copy._t2d_rows_cfg(4096, 2, 4, 384) == (1024, 128)
 
 
 def test_t2d_rows_kernel_bits():
@@ -3162,6 +3180,14 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     takes m/4 x 16 through n = 4096 (no lower bound: 9216x64 10.4 ->
     2.12 ns/elem) and m/8 x 16 through n = 32752 (9216x11264 2.36,
     32752 2.40); n = 32753 keeps m/4 x 128; 523264/525312 stay 1.45x.
+    wave288: cast g = 128 (m = 4096 * odd) continues above the cap
+    through m = 2^21 for n >= 16 and one slab (public entry: 20480x4160
+    298.2 -> 275.0 ms, 94208x4160 1.20x, 126976x4160 1.17x, 528384x512
+    1.14x, 2093056x512 1.17x); n < 512 takes m/4 x 32 (20480x64 3.04x,
+    20480x128 1.73x, 20480x384 1.14x), n >= 512 keeps m/4 x 128
+    (512 1.23, 1024 1.22, 4096 1.11, 8192 1.14, 32752 1.14, 65536
+    1.14); n = 8 and m = 2101248 stay tile.  BN 128 alternates 2.8-3.1
+    with 3.5-3.6 ns/elem at n = 512/2048 (BN 32 ties 1.00-1.03 there).
     g = 32 takes m/4 x 16 on 1024 <= n <= 10304 (3072x1088 2.31 vs 2.89,
     5120x1088 2.20 vs 2.82, 7168x1088 2.16 vs 2.85) and keeps BN 128 past
     it (11264, 10752) and for g = 64 / g <= 4 / m = 768 / m = 1024.  Both
@@ -3190,6 +3216,10 @@ def test_t2d_rows_16bit_cast_bn16_bits():
         (9216, 64): (2304, 16), (9216, 4160): (1152, 16),
         (11264, 4160): (1408, 16), (9216, 11264): (1152, 16),
         (9216, 32752): (1152, 16), (9216, 32768): (2304, 128),
+        (12288, 16): (3072, 32), (12288, 512): (3072, 128),
+        (12288, 4160): (3072, 128), (20480, 64): (5120, 32),
+        (20480, 128): (5120, 32), (20480, 1024): (5120, 128),
+        (528384, 512): (132096, 128),
         (2048, 2048): (512, 128), (768, 4096): (96, 512),
         (1024, 4096): (32, 256), (1152, 4096): (288, 128),
     }
@@ -3208,7 +3238,7 @@ def test_t2d_rows_16bit_cast_bn16_bits():
             del base, dst, ref
     for m, n in ((3584, 1088), (4608, 560), (7168, 4160), (3072, 8192),
                  (10240, 2112), (8704, 2112), (12800, 2112),
-                 (9216, 2112)):
+                 (9216, 2112), (12288, 512)):
         base = _src((n, m), F16)
         with flag_gems.use_gems():
             out = base.t().to(F32)
