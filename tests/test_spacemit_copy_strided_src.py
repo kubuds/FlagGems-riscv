@@ -1436,6 +1436,19 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(5632, 2, 4, 32768) == (704, 256)
     assert sm_copy._t2d_rows_cfg(5632, 2, 4, 65524) == (704, 256)
     assert sm_copy._t2d_rows_cfg(4608, 2, 4, 61440) == (576, 16)
+    # wave285: cast g = 64 (m = 2048 * odd) continues above the 8192 cap
+    # through m = 100352; n = 1024 is inside, n < 1024 and slabs > 1 stay
+    # tile; g = 8 / 16 / 32 / 128 / 256 stay on the cast tile
+    assert r16c(10240, 1024) and r16c(10240, 1088) and r16c(10240, 32768)
+    assert r16c(14336, 2112) and r16c(18432, 8192) and r16c(22528, 2112)
+    assert r16c(26624, 2112) and r16c(51200, 8192) and r16c(100352, 2112)
+    assert not r16c(10240, 512)
+    assert not r16c(102400, 2112)
+    assert not r16c(8448, 4160) and not r16c(8704, 4160)
+    assert not r16c(9216, 4160) and not r16c(12288, 4160)
+    assert not sm_copy._t2d_rows16_ok(10240, 2112, 2, 4, 2)
+    assert sm_copy._t2d_rows_cfg(10240, 2, 4, 4160) == (2560, 128)
+    assert sm_copy._t2d_rows_cfg(100352, 2, 4, 2112) == (25088, 128)
 
 
 def test_t2d_rows_kernel_bits():
@@ -3096,6 +3109,10 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     wave284: the upper bound 61440 -> 65520 (5632x64512 2.27 vs 2.59,
     65520 2.31 vs 2.59; 65524 ties, 65528 loses) and the hole is n = 32768
     alone (32760 2.34 vs 2.62).
+    wave285: cast g = 64 (m = 2048 * odd) also continues above the 8192 cap
+    through m = 100352, keeping m/4 x 128 (public entry: 10240x1088 43.9 ->
+    34.8 ms, 10240x4160 149.6 -> 125.5, 14336x2112 109.5 -> 89.1); g = 8 /
+    16 / 32 / 128 / 256 stay on the cast tile there.
     g = 32 takes m/4 x 16 on 1024 <= n <= 10304 (3072x1088 2.31 vs 2.89,
     5120x1088 2.20 vs 2.82, 7168x1088 2.16 vs 2.85) and keeps BN 128 past
     it (11264, 10752) and for g = 64 / g <= 4 / m = 768 / m = 1024.  Both
@@ -3116,6 +3133,8 @@ def test_t2d_rows_16bit_cast_bn16_bits():
         (5632, 32760): (704, 16), (5632, 32768): (704, 256),
         (5632, 65520): (704, 16),
         (3072, 11264): (768, 128), (7168, 11264): (1792, 128),
+        (10240, 1088): (2560, 128), (10240, 4160): (2560, 128),
+        (14336, 2112): (3584, 128), (22528, 2112): (5632, 128),
         (2048, 2048): (512, 128), (768, 4096): (96, 512),
         (1024, 4096): (32, 256), (1152, 4096): (288, 128),
     }
@@ -3132,7 +3151,8 @@ def test_t2d_rows_16bit_cast_bn16_bits():
                 dst.copy_(base)
             assert torch.equal(_bits(dst), _bits(ref)), (sdt, m, n, "dst")
             del base, dst, ref
-    for m, n in ((3584, 1088), (4608, 560), (7168, 4160), (3072, 8192)):
+    for m, n in ((3584, 1088), (4608, 560), (7168, 4160), (3072, 8192),
+                 (10240, 2112)):
         base = _src((n, m), F16)
         with flag_gems.use_gems():
             out = base.t().to(F32)

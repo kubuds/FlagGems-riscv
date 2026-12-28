@@ -694,6 +694,27 @@ _T2D_ROWS16_M_MAX = 8192
 # 1048832x1024 6.47 -> 1.99, 262400x4096 4.85 -> 2.01; 262912x1024
 # (512 KiB + 1536 B) stays off the windows: tile 1.46, BN 64 1.34.
 _T2D_ROWS16_G8_HIGH_M_MAX = 1 << 21
+# wave285: the cast g = 64 class (m = 2048 * odd) keeps the rows route above
+# the 8192 cap, through m = 100352.  Fresh-process public-entry A/B (cast
+# tile -> rows, m/4 x 128, ms, bit exact, ns/elem in parentheses):
+# 10240x1024 35.8 -> 30.8 (1.16), 10240x1088 43.9 -> 34.8 (1.26, 3.94 ->
+# 3.13), 10240x4160 149.6 -> 125.5 (1.19, 3.51 -> 2.95), 10240x16384 575.2 ->
+# 508.9 (1.13, 3.43 -> 3.03), 10240x32768 1166.0 -> 1004.4 (1.16); 14336x2112
+# 109.5 -> 89.1 (1.23), 14336x8192 401.0 -> 361.5 (1.11); 18432x2112 140.6 ->
+# 115.2 (1.22), 18432x8192 512.2 -> 459.5 (1.11); 22528x2112 172.7 -> 143.4
+# (1.20), 22528x8192 634.0 -> 561.2 (1.13); 26624x2112 202.4 -> 168.1 (1.20),
+# 26624x8192 740.0 -> 632.4 (1.17); 30720x2112 234.2 -> 188.2 (1.24);
+# 34816x2112 268.1 -> 221.4 (1.21); 51200x2112 392.5 -> 313.5 (1.25),
+# 51200x8192 1433.4 -> 1202.3 (1.19); 59392x2112 453.7 -> 366.8 (1.24);
+# 67584x2112 514.3 -> 404.2 (1.27); 79872x2112 609.4 -> 488.5 (1.25);
+# 100352x2112 769.2 -> 614.1 (1.25); src side 10240x2112 78.8 -> 63.5 (1.24),
+# 14336x2112 110.2 -> 93.5 (1.18).  The cast tile reads 3.39-3.94 ns/elem
+# there, rows 2.83-3.13; the cfg stays m/4 x 128 (m/8 at 10240 reads 1.00-1.04
+# at the public entry).  n = 1024 is inside the arm, n < 1024 stays tile, and
+# slabs > 1 stays tile.  Other high-m cast classes are not opened: g = 8
+# 8448x4160 rows 0.76, g = 256 16384x4160 0.79; g = 16 8704x4160 1.42,
+# g = 32 9216x4160 1.37 and g = 128 12288x4160 1.13 are left for later.
+_T2D_ROWS16_CAST_G64_M_MAX = 100352
 # wave246: f32 rows with g <= 4 (and g = 8 above 2048) runs to 4096; measured
 # to 4032 (g = 4) and 3968 (g = 8).
 _T2D_ROWS32_M_MAX = 4096
@@ -1550,15 +1571,21 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     """16-bit rows gate: m % 32 == 0 in [96, 8192], g <= 4 (<= 2 below 384)
     plus wave249's g = 8 and g = 16 same-width classes; wave267 adds
     the 2^29 pad-cliff band (g = 16, 1536..3584, single slab) and
-    wave268 adds g = 32 at m = 3072 on the same cliff."""
+    wave268 adds g = 32 at m = 3072 on the same cliff; wave285 adds the
+    cast g = 64 class above the cap through m = 100352."""
     if m < 96 or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
     if m > _T2D_ROWS16_M_MAX:
-        # wave278: only the g = 8 class continues above the old cap
+        # wave278: the same-width g = 8 class also runs above the old cap
         # (see _T2D_ROWS16_G8_HIGH_M_MAX)
-        return (desz == 2 and g == 8 and m <= _T2D_ROWS16_G8_HIGH_M_MAX
-                and n >= 128)
+        if (desz == 2 and g == 8 and m <= _T2D_ROWS16_G8_HIGH_M_MAX
+                and n >= 128):
+            return True
+        # wave285: cast g = 64 continues above the cap (see
+        # _T2D_ROWS16_CAST_G64_M_MAX)
+        return (desz == 4 and g == 64 and slabs == 1
+                and m <= _T2D_ROWS16_CAST_G64_M_MAX and n >= 1024)
     if desz == 2:
         if g <= (2 if m < 384 else 4):
             return True
