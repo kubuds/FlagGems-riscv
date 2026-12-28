@@ -740,6 +740,25 @@ _T2D_ROWS16_CAST_G64_M_MAX = 100352
 # class.  Outside it 262656x1024 keeps m/8 x 16 (1.80) and m/16 x 8 loses
 # (3.22 vs 1.51 ns/elem).  slabs > 1 stays tile.
 _T2D_ROWS16_CAST_G16_M_MAX = 1 << 21
+# wave287: the cast g = 32 class (m = 1024 * odd) continues above the
+# 8192 cap through m = 2^22 for n >= 32 and one slab.  Fresh-process
+# public-entry A/B (cast tile -> rows, ms, bit exact, ns/elem in
+# parentheses), m scan at n = 4160: 9216 123.1 -> 86.7 (1.42, 3.21 ->
+# 2.26), 11264 149.5 -> 106.1 (1.41), 13312 176.3 -> 125.8 (1.40), 15360
+# 205.5 -> 142.9 (1.44), 17408 232.8 -> 168.1 (1.39), 19456 259.2 ->
+# 187.1 (1.39), 25600 340.4 -> 243.0 (1.40), 33792 454.7 -> 321.5 (1.41),
+# 50176 669.6 -> 475.4 (1.41), 66560 878.2 -> 624.3 (1.41), 99328
+# 1329.4 -> 927.1 (1.43), 132096 1755.0 -> 1221.0 (1.44); the tile stays
+# at 3.17-3.23 ns/elem there.  n scan at m = 9216: 32 8.09 (tile 21.2
+# ns/elem), 48 4.23, 64 4.90, 96 3.09, 128 2.36, 192 2.22, 384 1.50, 512
+# 1.44, 768 1.42, 1024 1.40, 2048 1.33, 4096 1.31, 6144 1.36, 8192 1.28,
+# 12288 1.37, 16384 1.37, 32752 1.41, 32753 1.12, 32768 1.21, 65536
+# 1.21; n = 16 stays tile.
+# Deep m at n = 1024: 132096 1.46, 263168 1.48, 1049600 1.45; window
+# points 523264x1024 1.45, 525312x1024 1.44 (the 1 MiB stride window that
+# collapses cast g = 16 does not touch g = 32), 2098176x768 1.47,
+# 4193280x256 1.54.  slabs > 1 stays tile.
+_T2D_ROWS16_CAST_G32_M_MAX = 1 << 22
 # wave246: f32 rows with g <= 4 (and g = 8 above 2048) runs to 4096; measured
 # to 4032 (g = 4) and 3968 (g = 8).
 _T2D_ROWS32_M_MAX = 4096
@@ -1598,7 +1617,7 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     the 2^29 pad-cliff band (g = 16, 1536..3584, single slab) and
     wave268 adds g = 32 at m = 3072 on the same cliff; wave285 adds the
     cast g = 64 class above the cap through m = 100352, wave286 the cast
-    g = 16 class."""
+    g = 16 class, wave287 the cast g = 32 class."""
     if m < 96 or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
@@ -1612,6 +1631,11 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
         # _T2D_ROWS16_CAST_G64_M_MAX)
         if (desz == 4 and g == 64 and slabs == 1
                 and m <= _T2D_ROWS16_CAST_G64_M_MAX and n >= 1024):
+            return True
+        # wave287: cast g = 32 continues above the cap (see
+        # _T2D_ROWS16_CAST_G32_M_MAX)
+        if (desz == 4 and g == 32 and slabs == 1
+                and m <= _T2D_ROWS16_CAST_G32_M_MAX and n >= 32):
             return True
         # wave286: cast g = 16 continues above the cap (see
         # _T2D_ROWS16_CAST_G16_M_MAX)
@@ -1789,6 +1813,18 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
 # 1.39 vs 1.44, 4864x4096 1.46 vs 1.54) even though BN 16 edges ahead on
 # n % 512 == 64/448 there (1088 1.48 -> 1.40, 1472 1.49 -> 1.42, 2112 1.49
 # -> 1.42), which is left for a later wave.
+# wave287: the cast g = 32 class (m = 1024 * odd) also opens above the
+# cap, through m = 2^22.  Above the cap it takes m/4 x 16 for n <= 4096
+# (with no lower bound: 9216x32 21.2 -> 2.62 ns/elem, 64 10.4 -> 2.12,
+# 768 3.16 -> 2.22, 1024 3.11 -> 2.22, 4096 3.10 -> 2.36) and m/8 x 16
+# for 4096 < n <= 32752, where the BN 16 grid stays under 2048 column
+# blocks (kernel grid: 11264 2.39 vs 2.74, 9216 2.46 vs 2.64, 8192 2.40
+# vs 2.46, 32752 2.61 vs 2.84; 32753 3.01 vs 2.97, 32768 3.39 vs 2.83).
+# Public entry: 4160 1.41, 6144 1.36, 8192 1.28, 11264 1.22, 12288
+# 1.37, 16384 1.37, 30720 1.18, 32752 1.41, 32753 1.12, 32768 1.21,
+# 65536 1.21.  Past n = 32752
+# it keeps m/4 x 128.  The 1 MiB stride window does not touch g = 32:
+# 523264x1024 1.45x, 525312x1024 1.44x.
 def _t2d_rows_cfg(m, esz, desz=None, n=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     desz = esz if desz is None else desz
@@ -1803,6 +1839,14 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             return m // 8, 512
         if desz == 4 and m > 1024:
             g = _t2d_rows_g(m, esz)
+            if g == 32 and n is not None and m > _T2D_ROWS16_M_MAX:
+                # wave287: above the cap cast g = 32 takes m/4 x 16 for
+                # n <= 4096 (no lower bound) and m/8 x 16 through
+                # n = 32752 (see the note on _t2d_rows_cfg)
+                if n <= 4096:
+                    return m // 4, 16
+                if n <= 32752:
+                    return m // 8, 16
             if g == 32 and n is not None and 1024 <= n <= 10304:
                 # wave282: cast g = 32 takes m/4 x 16 (see the note on
                 # _t2d_rows_cfg)
