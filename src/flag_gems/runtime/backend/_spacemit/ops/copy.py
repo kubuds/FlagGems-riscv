@@ -715,6 +715,31 @@ _T2D_ROWS16_G8_HIGH_M_MAX = 1 << 21
 # 8448x4160 rows 0.76, g = 256 16384x4160 0.79; g = 16 8704x4160 1.42,
 # g = 32 9216x4160 1.37 and g = 128 12288x4160 1.13 are left for later.
 _T2D_ROWS16_CAST_G64_M_MAX = 100352
+# wave286: the cast g = 16 class (m = 1024 * k + 512) continues above the
+# 8192 cap through m = 2^21 for n >= 560 and one slab.  Fresh-process
+# public-entry A/B (cast tile -> rows, m/8 x 16, ms, bit exact, ns/elem in
+# parentheses), m scan at n = 4160: 8704 104.4 -> 71.4 (1.46, 2.88 ->
+# 1.97), 9728 117.6 -> 79.6 (1.48), 10752 130.0 -> 84.3 (1.54), 12800
+# 154.3 -> 99.8 (1.55), 14848 178.9 -> 113.4 (1.58), 16896 201.6 -> 138.9
+# (1.45), 20992 253.2 -> 169.2 (1.50), 25088 299.6 -> 193.5 (1.55), 33280
+# 402.9 -> 248.7 (1.62), 41472 499.1 -> 302.6 (1.65), 57856 697.0 ->
+# 413.7 (1.68), 74240 892.7 -> 519.0 (1.72), 90624 1090.2 -> 624.9 (1.74),
+# 107008 1289.4 -> 728.6 (1.77), 123392 1498.5 -> 835.1 (1.79), 131584
+# 1572.0 -> 890.4 (1.77), 262656x1024 728.9 -> 406.1 (1.80); the tile stays
+# at 2.87-2.92 ns/elem and the rows cfg reads 1.63-2.00.  n scan at m =
+# 8704: 560 1.84 (3.47 -> 1.89), 576 2.01, 1024 1.47, 2048 1.24, 8192
+# 1.24, 16384 1.35, 32768 1.21 (BN 256 hole), 65520 1.29, 65528 1.21
+# (BN 256), 65536 1.22, 131072 1.20; n = 512 (1.03) and 544 (1.14) stay
+# tile.  Above the cap a source row stride within 2 KiB of a 1 MiB multiple
+# (m % 2^19 == 512 or 2^19 - 512) collapses the tile and the m/8 x 16 rows
+# cfg alike: 2096640x768 reads 9.06 -> 4.53 with m/8 x 16 (2.00x) and
+# 9.02 -> 1.90 with m/16 x 8 (4.75x); the other window points with m/16 x 8
+# are 523776x1024 5.42 -> 2.61 (2.08x), 524800x1024 5.42 -> 2.50 (2.17),
+# 1048064x1024 5.83 -> 2.02 (2.88), 1049088x1024 5.85 -> 2.02 (2.89).  The
+# window is the same 1 MiB one wave278 uses for the same-width g = 8
+# class.  Outside it 262656x1024 keeps m/8 x 16 (1.80) and m/16 x 8 loses
+# (3.22 vs 1.51 ns/elem).  slabs > 1 stays tile.
+_T2D_ROWS16_CAST_G16_M_MAX = 1 << 21
 # wave246: f32 rows with g <= 4 (and g = 8 above 2048) runs to 4096; measured
 # to 4032 (g = 4) and 3968 (g = 8).
 _T2D_ROWS32_M_MAX = 4096
@@ -1572,7 +1597,8 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     plus wave249's g = 8 and g = 16 same-width classes; wave267 adds
     the 2^29 pad-cliff band (g = 16, 1536..3584, single slab) and
     wave268 adds g = 32 at m = 3072 on the same cliff; wave285 adds the
-    cast g = 64 class above the cap through m = 100352."""
+    cast g = 64 class above the cap through m = 100352, wave286 the cast
+    g = 16 class."""
     if m < 96 or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
@@ -1584,8 +1610,13 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
             return True
         # wave285: cast g = 64 continues above the cap (see
         # _T2D_ROWS16_CAST_G64_M_MAX)
-        return (desz == 4 and g == 64 and slabs == 1
-                and m <= _T2D_ROWS16_CAST_G64_M_MAX and n >= 1024)
+        if (desz == 4 and g == 64 and slabs == 1
+                and m <= _T2D_ROWS16_CAST_G64_M_MAX and n >= 1024):
+            return True
+        # wave286: cast g = 16 continues above the cap (see
+        # _T2D_ROWS16_CAST_G16_M_MAX)
+        return (desz == 4 and g == 16 and slabs == 1
+                and m <= _T2D_ROWS16_CAST_G16_M_MAX and n >= 560)
     if desz == 2:
         if g <= (2 if m < 384 else 4):
             return True
@@ -1779,6 +1810,14 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             if g in (32, 64):
                 return m // 4, 128
             if g == 16:
+                # wave286: above the cap a source row stride within 2 KiB
+                # of a 1 MiB multiple (m % 2^19 == +-512) collapses both
+                # the tile and the m/8 x 16 rows cfg; m/16 x 8 reads
+                # 2.0-2.6 ns/elem there
+                if m > _T2D_ROWS16_M_MAX:
+                    s20 = (2 * m) % (1 << 20)
+                    if s20 <= 2048 or s20 >= (1 << 20) - 2048:
+                        return m // 16, 8
                 # wave282: cast g = 16 from m = 3584 up takes m/8 x 16
                 # wave284: arm runs to n = 65520 (see the note on
                 # _t2d_rows_cfg)
