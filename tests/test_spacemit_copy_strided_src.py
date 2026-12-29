@@ -1449,6 +1449,16 @@ def test_t2d_launch_gates():
     assert not sm_copy._t2d_rows16_ok(10240, 2112, 2, 4, 2)
     assert sm_copy._t2d_rows_cfg(10240, 2, 4, 4160) == (2560, 128)
     assert sm_copy._t2d_rows_cfg(100352, 2, 4, 2112) == (25088, 128)
+    # wave290: cast g = 64 continues above 100352 through m = 2^20
+    # (1046528 = 2048 * 511); n = 1024 stays inside, n < 1024 and
+    # slabs > 1 stay tile, 1050624 = 2048 * 513 is past the cap
+    assert r16c(104448, 2112) and r16c(133120, 2112)
+    assert r16c(522240, 1024) and r16c(1046528, 1024)
+    assert not r16c(104448, 1023) and not r16c(1046528, 1023)
+    assert not r16c(1050624, 1024)
+    assert not sm_copy._t2d_rows16_ok(104448, 2112, 2, 4, 2)
+    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 2112) == (26112, 128)
+    assert sm_copy._t2d_rows_cfg(1046528, 2, 4, 1024) == (261632, 128)
     # wave286: cast g = 16 (m = 1024 * k + 512) continues above the 8192
     # cap through m = 2^21 for n >= 560 and one slab; n < 560, slabs > 1,
     # m > 2^21 and the other g classes stay on the cast tile
@@ -3182,6 +3192,10 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     through m = 100352, keeping m/4 x 128 (public entry: 10240x1088 43.9 ->
     34.8 ms, 10240x4160 149.6 -> 125.5, 14336x2112 109.5 -> 89.1); g = 8 /
     16 / 32 / 128 / 256 stay on the cast tile there.
+    wave290: cast g = 64 continues through m = 2^20 (public entry:
+    104448x2112 809.4 -> 668.4 ms, 108544x2112 1.25x, 133120x2112 1.23x,
+    522240x1024 1.16x, 1046528x1024 1.20x); n < 1024 and slabs > 1 stay
+    tile.
     wave286: cast g = 16 (m = 1024 * k + 512) continues above the cap
     through m = 2^21 for n >= 560 and one slab (public entry: 8704x4160
     104.4 -> 71.4 ms, 12800x2112 154.3 -> 99.8, 131584x2112 1572.0 ->
