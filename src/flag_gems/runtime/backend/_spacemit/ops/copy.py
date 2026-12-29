@@ -1862,6 +1862,27 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
 # the cap, through m = 2^21, for n >= 16.  It keeps m/4 x 128 from
 # n = 512 up and takes m/4 x 32 below that (see the note on
 # _T2D_ROWS16_CAST_G128_M_MAX).
+# wave289: the cast g = 16 class above the cap takes m/4 x 16 instead of
+# m/8 x 16 on the narrow n arm: public entry A/B (m/8 x 16 -> m/4 x 16,
+# min of 2x2, bit exact, ns/elem in parentheses) at m = 8704: 560 1.05
+# (1.88 -> 1.79), 1024 1.15-1.25, 2048 1.08, 3072 1.27, 4096 1.18, 4608
+# 1.24, 5120 1.23, 6144 1.17, 7168 1.22, 8192 1.19-1.22, 9216 1.19,
+# 10240 1.14, 11264 1.05, 12288 0.92, 14336 0.84, 16384 0.72, 32752
+# 0.71, 65520 0.77; m = 12800: 8192 1.28, 10240 1.11, 12288 1.00,
+# 16384 0.84 (kernel grid); m = 16896: 8192 1.25, 11264 1.07, 12288
+# 1.15, 14336 1.00, 16384 1.02; m = 66048: 1024 1.05, 8192 1.37,
+# 10240 1.06, 12288 1.05.  So n <= 10240 for every m, and m >= 16384
+# through n = 16384 (no loss on any point measured).  The kernel grid
+# agrees on the shape of it (8704: 560 1.85 -> 1.75, 1024 1.86 -> 1.77,
+# 4160 1.98 -> 1.95, 8192 2.12 -> 2.17, 32752 2.31 -> 3.27, 65520 2.33
+# -> 3.23; 12800x16384 2.66 -> 3.17; 16896x8192 2.19 -> 1.99) though
+# the public old arm reads wider swings.  8704x4160 is the one public
+# point that read flat (1.00) against the kernel grid 1.02.  Deep m
+# keeps the win at n = 1024 (131584 1.02, 262656 1.01, 1050112 1.00)
+# and at n = 4160 (131584 1.03).  The 1 MiB stride window keeps m/16 x 8
+# (524800x1024 and 1048064x1024 unchanged), n > 65520 keeps BN 256
+# (m/4 x 16 reads 0.80 there), and the in-gate m <= 8192 class keeps
+# m/8 x 16 (wave282).
 def _t2d_rows_cfg(m, esz, desz=None, n=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     desz = esz if desz is None else desz
@@ -1899,6 +1920,12 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                     s20 = (2 * m) % (1 << 20)
                     if s20 <= 2048 or s20 >= (1 << 20) - 2048:
                         return m // 16, 8
+                    # wave289: above the cap cast g = 16 takes m/4 x 16 on
+                    # n <= 10240, and m >= 16384 runs it through n = 16384
+                    # (see the note on _t2d_rows_cfg)
+                    if (n is not None and 560 <= n
+                            and n <= (16384 if m >= 16384 else 10240)):
+                        return m // 4, 16
                 # wave282: cast g = 16 from m = 3584 up takes m/8 x 16
                 # wave284: arm runs to n = 65520 (see the note on
                 # _t2d_rows_cfg)

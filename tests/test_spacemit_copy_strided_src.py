@@ -1461,12 +1461,26 @@ def test_t2d_launch_gates():
     assert not r16c(8448, 4160) and not r16c(2101248, 4160)
     assert not r16c(16384, 4160) and not r16c(2101248, 4160)
     assert not sm_copy._t2d_rows16_ok(8704, 2112, 2, 4, 2)
-    assert sm_copy._t2d_rows_cfg(8704, 2, 4, 4160) == (1088, 16)
+    assert sm_copy._t2d_rows_cfg(8704, 2, 4, 4160) == (2176, 16)
     assert sm_copy._t2d_rows_cfg(8704, 2, 4, 512) == (544, 256)
-    assert sm_copy._t2d_rows_cfg(131584, 2, 4, 2112) == (16448, 16)
-    assert sm_copy._t2d_rows_cfg(262656, 2, 4, 1024) == (32832, 16)
+    assert sm_copy._t2d_rows_cfg(131584, 2, 4, 2112) == (32896, 16)
+    assert sm_copy._t2d_rows_cfg(262656, 2, 4, 1024) == (65664, 16)
     assert sm_copy._t2d_rows_cfg(524800, 2, 4, 1024) == (32800, 8)
     assert sm_copy._t2d_rows_cfg(1048064, 2, 4, 1024) == (65504, 8)
+    # wave289: above the cap cast g = 16 takes m/4 x 16 for n <= 10240,
+    # and m >= 16384 runs it through n = 16384; the 1 MiB window, n >
+    # 65520 and the in-gate m <= 8192 class keep the old cfg
+    assert sm_copy._t2d_rows_cfg(8704, 2, 4, 560) == (2176, 16)
+    assert sm_copy._t2d_rows_cfg(8704, 2, 4, 10240) == (2176, 16)
+    assert sm_copy._t2d_rows_cfg(8704, 2, 4, 11264) == (1088, 16)
+    assert sm_copy._t2d_rows_cfg(8704, 2, 4, 65520) == (1088, 16)
+    assert sm_copy._t2d_rows_cfg(12800, 2, 4, 10240) == (3200, 16)
+    assert sm_copy._t2d_rows_cfg(12800, 2, 4, 11264) == (1600, 16)
+    assert sm_copy._t2d_rows_cfg(16896, 2, 4, 16384) == (4224, 16)
+    assert sm_copy._t2d_rows_cfg(16896, 2, 4, 16385) == (2112, 16)
+    assert sm_copy._t2d_rows_cfg(66048, 2, 4, 16384) == (16512, 16)
+    assert sm_copy._t2d_rows_cfg(66048, 2, 4, 16385) == (8256, 16)
+    assert sm_copy._t2d_rows_cfg(3584, 2, 4, 1088) == (448, 16)
     # wave287: cast g = 32 (m = 1024 * odd) continues above the 8192
     # cap through m = 2^22 for n >= 32 and one slab; n < 32, slabs > 1,
     # m > 2^22 and the other g classes stay on the cast tile
@@ -3188,6 +3202,13 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     (512 1.23, 1024 1.22, 4096 1.11, 8192 1.14, 32752 1.14, 65536
     1.14); n = 8 and m = 2101248 stay tile.  BN 128 alternates 2.8-3.1
     with 3.5-3.6 ns/elem at n = 512/2048 (BN 32 ties 1.00-1.03 there).
+    wave289: cast g = 16 above the cap takes m/4 x 16 for n <= 10240
+    (8704: 560 1.05, 1024 1.15-1.25, 3072 1.27, 8192 1.20, 10240 1.14;
+    12800: 8192 1.28, 10240 1.11; 66048: 8192 1.37, 10240 1.06) and for
+    m >= 16384 through n = 16384 (16896: 12288 1.15, 14336 1.00, 16384
+    1.02; 66048: 12288 1.05); 8704 loses past 10240 (12288 0.92, 14336
+    0.84, 16384 0.72) and keeps m/8 x 16 there, the window keeps
+    m/16 x 8 and n > 65520 keeps BN 256.
     g = 32 takes m/4 x 16 on 1024 <= n <= 10304 (3072x1088 2.31 vs 2.89,
     5120x1088 2.20 vs 2.82, 7168x1088 2.16 vs 2.85) and keeps BN 128 past
     it (11264, 10752) and for g = 64 / g <= 4 / m = 768 / m = 1024.  Both
@@ -3210,9 +3231,9 @@ def test_t2d_rows_16bit_cast_bn16_bits():
         (3072, 11264): (768, 128), (7168, 11264): (1792, 128),
         (10240, 1088): (2560, 128), (10240, 4160): (2560, 128),
         (14336, 2112): (3584, 128), (22528, 2112): (5632, 128),
-        (8704, 560): (1088, 16), (8704, 1024): (1088, 16),
-        (8704, 4160): (1088, 16), (12800, 2112): (1600, 16),
-        (131584, 2112): (16448, 16), (262656, 1024): (32832, 16),
+        (8704, 560): (2176, 16), (8704, 1024): (2176, 16),
+        (8704, 4160): (2176, 16), (12800, 2112): (3200, 16),
+        (131584, 2112): (32896, 16), (262656, 1024): (65664, 16),
         (9216, 64): (2304, 16), (9216, 4160): (1152, 16),
         (11264, 4160): (1408, 16), (9216, 11264): (1152, 16),
         (9216, 32752): (1152, 16), (9216, 32768): (2304, 128),
