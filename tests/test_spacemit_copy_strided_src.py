@@ -1437,28 +1437,48 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(5632, 2, 4, 65524) == (704, 256)
     assert sm_copy._t2d_rows_cfg(4608, 2, 4, 61440) == (576, 16)
     # wave285: cast g = 64 (m = 2048 * odd) continues above the 8192 cap
-    # through m = 100352; n = 1024 is inside, n < 1024 and slabs > 1 stay
-    # tile; g = 8 / 16 / 32 / 128 / 256 stay on the cast tile
+    # through m = 100352; n = 1024 is inside (wave291 later opened
+    # n < 1024 and slabs > 1); g = 8 / 16 / 32 / 128 / 256 stay on the
+    # cast tile
     assert r16c(10240, 1024) and r16c(10240, 1088) and r16c(10240, 32768)
     assert r16c(14336, 2112) and r16c(18432, 8192) and r16c(22528, 2112)
     assert r16c(26624, 2112) and r16c(51200, 8192) and r16c(100352, 2112)
-    assert not r16c(10240, 512)
+    assert r16c(10240, 512)             # wave291
     assert not r16c(2101248, 2112)
     assert not r16c(8448, 4160)
     assert not r16c(2101248, 4160) and not r16c(16384, 4160)
-    assert not sm_copy._t2d_rows16_ok(10240, 2112, 2, 4, 2)
+    assert sm_copy._t2d_rows16_ok(10240, 2112, 2, 4, 2)     # wave291
     assert sm_copy._t2d_rows_cfg(10240, 2, 4, 4160) == (2560, 128)
     assert sm_copy._t2d_rows_cfg(100352, 2, 4, 2112) == (25088, 128)
     # wave290: cast g = 64 continues above 100352 through m = 2^20
-    # (1046528 = 2048 * 511); n = 1024 stays inside, n < 1024 and
-    # slabs > 1 stay tile, 1050624 = 2048 * 513 is past the cap
+    # (1046528 = 2048 * 511); n = 1024 stays inside (wave291 later
+    # opened n < 1024 and slabs > 1), 1050624 = 2048 * 513 is past the
+    # cap
     assert r16c(104448, 2112) and r16c(133120, 2112)
     assert r16c(522240, 1024) and r16c(1046528, 1024)
-    assert not r16c(104448, 1023) and not r16c(1046528, 1023)
+    assert r16c(104448, 1023) and r16c(1046528, 1023)     # wave291
     assert not r16c(1050624, 1024)
-    assert not sm_copy._t2d_rows16_ok(104448, 2112, 2, 4, 2)
+    assert sm_copy._t2d_rows16_ok(104448, 2112, 2, 4, 2)     # wave291
     assert sm_copy._t2d_rows_cfg(104448, 2, 4, 2112) == (26112, 128)
     assert sm_copy._t2d_rows_cfg(1046528, 2, 4, 1024) == (261632, 128)
+    # wave291: cast g = 64 above the cap also opens narrow n (>= 16) and
+    # slabs 1..4; n < 512 takes m/8 x 32, n >= 512 keeps m/4 x 128;
+    # n < 16 and m > 2^20 stay tile, slabbed n = 128 stays tile
+    assert r16c(104448, 16) and r16c(104448, 48) and r16c(104448, 192)
+    assert r16c(104448, 384) and r16c(104448, 511) and r16c(104448, 1023)
+    assert r16c(1046528, 192) and r16c(10240, 512)
+    assert not r16c(104448, 12) and not r16c(104448, 15)
+    assert not r16c(1050624, 192)
+    assert sm_copy._t2d_rows16_ok(104448, 384, 2, 4, 2)
+    assert sm_copy._t2d_rows16_ok(104448, 48, 2, 4, 4)
+    assert sm_copy._t2d_rows16_ok(10240, 2112, 2, 4, 2)
+    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 16) == (13056, 32)
+    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 384) == (13056, 32)
+    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 511) == (13056, 32)
+    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 512) == (26112, 128)
+    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 1023) == (26112, 128)
+    assert sm_copy._t2d_rows_cfg(1046528, 2, 4, 192) == (130816, 32)
+    assert sm_copy._t2d_rows_cfg(10240, 2, 4, 48) == (1280, 32)
     # wave286: cast g = 16 (m = 1024 * k + 512) continues above the 8192
     # cap through m = 2^21 for n >= 560 and one slab; n < 560, slabs > 1,
     # m > 2^21 and the other g classes stay on the cast tile
@@ -3196,6 +3216,11 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     104448x2112 809.4 -> 668.4 ms, 108544x2112 1.25x, 133120x2112 1.23x,
     522240x1024 1.16x, 1046528x1024 1.20x); n < 1024 and slabs > 1 stay
     tile.
+    wave291: cast g = 64 also opens narrow n (>= 16) and slabs 1..4
+    (public entry: 104448x48 43.8 -> 16.6 ms, x64 48.2 -> 21.6, x192
+    97.1 -> 64.0, x384 145.7 -> 127.7, x1023 365.6 -> 313.7, slabbed
+    2x104448x2112 1527.8 -> 1275.9); n < 16 stays tile, n < 512 takes
+    m/8 x 32 and n >= 512 keeps m/4 x 128.
     wave286: cast g = 16 (m = 1024 * k + 512) continues above the cap
     through m = 2^21 for n >= 560 and one slab (public entry: 8704x4160
     104.4 -> 71.4 ms, 12800x2112 154.3 -> 99.8, 131584x2112 1572.0 ->
