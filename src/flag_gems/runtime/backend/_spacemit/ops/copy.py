@@ -745,6 +745,25 @@ _T2D_ROWS16_G8_HIGH_M_MAX = 1 << 21
 # 1.50, 2x104448x192 1.14, 2x104448x384 1.14; slabbed n = 128 stays tile
 # (0.34).  Src side: 104448x48 2.60, x96 1.51, x192 1.49, x384 1.14,
 # x512 1.14, x768 1.20.
+# wave292: below the 8192 cap the cast g = 64 class (m = 2048 / 6144) only
+# opens the narrow band 33 <= n <= 240 and n >= 544; the middle stays on the
+# tile.  Fresh-process public-entry A/B (cast tile -> rows, m/8 x 32 on
+# n < 512, m/4 x 128 above, ms, bit exact): m = 2048: 33 2.59, 36 2.65,
+# 40 2.52, 44 2.43, 48 2.15, 64 1.73, 96 1.34, 128 1.06, 160 1.52, 176
+# 1.45, 192 1.32, 208 1.15, 224 1.11, 232 1.04, 240 0.98-1.03, 244 0.76,
+# 252 0.72; 256 0.95 (m/8 x 32) / 1.18 (m/4 x 128), 320 0.90 / 1.21, 384
+# 0.66 / 0.92, 448 0.77 / 1.30, 480 0.72 / 1.25, 512 0.93-0.96, 513 0.91,
+# 520 0.93, 528 0.98-1.08, 544 1.09, 560 1.12, 576 1.22, 600 1.08, 608
+# 1.11, 624 1.05, 640 1.14, 768 1.20, 896 1.14, 1008 1.14, 1023 1.07;
+# m = 6144: 33 3.27, 36 3.69, 40 3.32, 44 2.69, 48 2.77, 64 2.13, 96 1.57,
+# 128 1.21, 160 1.60, 176 1.33, 192 1.15, 208 1.01, 224 1.06, 232 1.01,
+# 240 0.98, 244 0.86, 256 0.96 (m/8 x 32) / 1.27 (m/4 x 128), 384 1.06,
+# 512 1.06, 513 1.11, 520 1.03, 528 1.14-1.16, 536 1.14, 544 1.20, 560
+# 1.28, 576 0.97 / 1.31, 600 1.22, 608 1.23, 624 1.18, 768 1.16, 1023
+# 1.14.  The 512..543 hole on m = 2048 (m/4 x 128 reads 0.88-1.04 there)
+# and the ragged 244..508 region (the tile's 256 x 32 grid alternates
+# 4.3-7.4 ns/elem and m/4 x 128 alternates 0.92-1.30) stay on the tile.
+# n <= 32 ties (1.01-1.09); NaN/inf/-inf/-0 sources, bit exact.
 _T2D_ROWS16_CAST_G64_M_MAX = 1 << 20
 # wave286: the cast g = 16 class (m = 1024 * k + 512) continues above the
 # 8192 cap through m = 2^21 for n >= 560 and one slab.  Fresh-process
@@ -1674,9 +1693,10 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     plus wave249's g = 8 and g = 16 same-width classes; wave267 adds
     the 2^29 pad-cliff band (g = 16, 1536..3584, single slab) and
     wave268 adds g = 32 at m = 3072 on the same cliff; wave285 adds the
-    cast g = 64 class above the cap, wave290 raises it through m = 2^20
-    and wave291 opens its narrow n (>= 16) and slabbed arms, wave286 the
-    cast g = 16 class, wave287 the cast g = 32 class, wave288 the cast
+    cast g = 64 class above the cap, wave290 raises it through m = 2^20,
+    wave291 opens its narrow n (>= 16) and slabbed arms and wave292 the
+    below-cap g = 64 band (33 <= n <= 240 or n >= 544), wave286 the cast
+    g = 16 class, wave287 the cast g = 32 class, wave288 the cast
     g = 128 class."""
     if m < 96 or m % 32:
         return False
@@ -1758,7 +1778,13 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
         return True
     if m == 768:
         return n >= 1024
-    if g in (32, 64):
+    if g == 64:
+        # wave292: below the cap the cast g = 64 class stays on the tile
+        # in the middle (the tile 256 x 32 grid is as fast there) and
+        # opens only the narrow band and n >= 544 (see the wave292 note
+        # on _T2D_ROWS16_CAST_G64_M_MAX)
+        return (33 <= n <= 240) or n >= 544
+    if g == 32:
         return m > 1024 and n >= 1024
     if g == 16:
         if m <= 1024:
@@ -1919,6 +1945,7 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
 # wave291: the cast g = 64 class above the cap also opens narrow n
 # (>= 16) and slabs 1..4, with m/8 x 32 on n < 512 and m/4 x 128 from
 # n = 512 up (see the wave291 note on _T2D_ROWS16_CAST_G64_M_MAX).
+# wave292: the same n < 512 cfg serves the below-cap g = 64 narrow band.
 def _t2d_rows_cfg(m, esz, desz=None, n=None):
     """(BM, BN) for the rows kernel: keep BN*g/256 at or below 32 lines a set."""
     desz = esz if desz is None else desz
@@ -1945,10 +1972,10 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
                 # wave282: cast g = 32 takes m/4 x 16 (see the note on
                 # _t2d_rows_cfg)
                 return m // 4, 16
-            if (g == 64 and m > _T2D_ROWS16_M_MAX and n is not None
-                    and n < 512):
-                # wave291: cast g = 64 above the cap takes m/8 x 32 on
-                # narrow n (the m/4 x 128 grid is 4 x 1 programs there)
+            if g == 64 and n is not None and n < 512:
+                # wave291: cast g = 64 takes m/8 x 32 on narrow n (the
+                # m/4 x 128 grid is 4 x 1 programs above the cap); wave292
+                # extends the same cfg to the below-cap narrow band
                 return m // 8, 32
             if g in (32, 64):
                 return m // 4, 128

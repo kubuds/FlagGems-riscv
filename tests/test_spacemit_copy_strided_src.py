@@ -1479,6 +1479,21 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(104448, 2, 4, 1023) == (26112, 128)
     assert sm_copy._t2d_rows_cfg(1046528, 2, 4, 192) == (130816, 32)
     assert sm_copy._t2d_rows_cfg(10240, 2, 4, 48) == (1280, 32)
+    # wave292: below the 8192 cap the cast g = 64 class (m = 2048 / 6144)
+    # opens the narrow band 33 <= n <= 240 (m/8 x 32) and n >= 544
+    # (m/4 x 128); n <= 32, 241..543 and g = 32 below the cap keep the tile
+    assert r16c(2048, 33) and r16c(2048, 48) and r16c(2048, 240)
+    assert r16c(2048, 544) and r16c(2048, 1023)
+    assert r16c(6144, 48) and r16c(6144, 192) and r16c(6144, 600)
+    assert not r16c(2048, 32) and not r16c(2048, 244)
+    assert not r16c(2048, 256) and not r16c(2048, 512)
+    assert not r16c(6144, 32) and not r16c(6144, 256)
+    assert r16c(3072, 1024) and not r16c(3072, 96)
+    assert sm_copy._t2d_rows_cfg(2048, 2, 4, 48) == (256, 32)
+    assert sm_copy._t2d_rows_cfg(2048, 2, 4, 240) == (256, 32)
+    assert sm_copy._t2d_rows_cfg(2048, 2, 4, 544) == (512, 128)
+    assert sm_copy._t2d_rows_cfg(6144, 2, 4, 96) == (768, 32)
+    assert sm_copy._t2d_rows_cfg(6144, 2, 4, 600) == (1536, 128)
     # wave286: cast g = 16 (m = 1024 * k + 512) continues above the 8192
     # cap through m = 2^21 for n >= 560 and one slab; n < 560, slabs > 1,
     # m > 2^21 and the other g classes stay on the cast tile
@@ -3221,6 +3236,14 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     97.1 -> 64.0, x384 145.7 -> 127.7, x1023 365.6 -> 313.7, slabbed
     2x104448x2112 1527.8 -> 1275.9); n < 16 stays tile, n < 512 takes
     m/8 x 32 and n >= 512 keeps m/4 x 128.
+    wave292: below the 8192 cap the cast g = 64 class (m = 2048 / 6144)
+    opens the narrow band 33 <= n <= 240 with m/8 x 32 (public entry:
+    2048x33 2.59x, x48 2.15x, x160 1.52x, x240 0.98-1.03; 6144x33
+    3.27x, x48 2.77x, x128 1.21x, x240 0.98) and n >= 544 with
+    m/4 x 128 (2048: 544 1.09, 600 1.08, 1023 1.07; 6144: 544 1.20,
+    600 1.22, 768 1.16); 241..543 stays tile (2048: 256 0.95/1.18,
+    384 0.66/0.92, 448 0.77/1.30, 512 0.93-0.96, 520 0.93; 6144: 256
+    0.96/1.27, 384 1.06), n <= 32 ties.
     wave286: cast g = 16 (m = 1024 * k + 512) continues above the cap
     through m = 2^21 for n >= 560 and one slab (public entry: 8704x4160
     104.4 -> 71.4 ms, 12800x2112 154.3 -> 99.8, 131584x2112 1572.0 ->
