@@ -764,7 +764,35 @@ _T2D_ROWS16_G8_HIGH_M_MAX = 1 << 21
 # and the ragged 244..508 region (the tile's 256 x 32 grid alternates
 # 4.3-7.4 ns/elem and m/4 x 128 alternates 0.92-1.30) stay on the tile.
 # n <= 32 ties (1.01-1.09); NaN/inf/-inf/-0 sources, bit exact.
-_T2D_ROWS16_CAST_G64_M_MAX = 1 << 20
+# wave294: the cast g = 64 class (m = 2048 * odd) cap rises from 2^20 to
+# 2^25, and its narrow cfg (n < 512) takes m/8 x 16 where n < 32 or
+# n % 8 == 0.  Fresh-process public-entry A/B (cast tile -> rows, ms, bit
+# exact, ns/elem in parentheses): m scan at n = 64 with m/8 x 32: 1050624
+# 447.9 -> 209.9 (2.13, 6.66 -> 3.12), 2099200 883.3 -> 419.2 (2.11),
+# 4196352 1783.5 -> 837.1 (2.13), 6146048 2586.1 -> 1224.6 (2.11),
+# 8390656 3599.0 -> 1673.0 (2.15), 16779264 7044.1 -> 3345.6 (2.11),
+# 25167872 10592.0 -> 5011.4 (2.11), 33552384 14089.2 -> 6691.9 (2.11,
+# 6.56 -> 3.12).  The tile stays at 6.56-6.70 ns/elem at every g = 64
+# stride (2 * m is 4096 * odd, never within 2 KiB of a 1 MiB multiple)
+# while rows holds 3.00-3.18.  cfg cross at 1050624x64: m/8 x 16 3.01,
+# m/4 x 16 3.01, m/16 x 16 3.02, m/4 x 32 3.12, m/8 x 32 3.12, m/4 x 128
+# 10.80, m/8 x 64 13.02, m/4 x 64 13.03; m/8 x 8 reads 1.59 but fails bit
+# exactness on 1050624x24..96 (repeated runs) and is rejected (the rows
+# kernel needs BN >= 16).  n scan at m = 1050624 with m/8 x 32: 16 1.01,
+# 32 1.03, 48 2.64, 64 2.13, 192 1.52, 384 1.15, 511 1.12, 512 1.18,
+# 1024 1.20.  With m/8 x 16: 16 221.6 -> 201.4 (1.10, 11.98), 17 2.95,
+# 18 3.17, 19 3.32, 20 3.70, 24 4.89, 32 431.9 -> 101.6 (4.25, 3.02),
+# 48 2.80, 64 3.01, 96 1.51, 128 1.19, 192 1.57, 200 3.10, 384 1.21,
+# 400 3.01, 448 3.01 (BN 32 3.15), 480 3.01 (BN 32 3.15), 500 3.55
+# (BN 32 3.36), 511 3.85 (BN 32 3.46): the non-multiple-of-8 tails lose
+# 3-11% with BN 16 while n < 32 wants BN 16 for the grid (BN 32 launches
+# 8 x 1 programs there).  In-cap follow-up: 104448 16 1.08, 48 1.05,
+# 192 1.03, 384 1.04, 100 0.95; 1046528x192 1.04; 10240x48 1.10; below
+# the 8192 cap 2048 48..240 1.07-1.10 and 6144x48 1.08.  n >= 512 keeps
+# m/4 x 128 (512 1.18, 1024 1.20); n < 16, slabs > 4, m > 2^25 and the
+# first point above the cap, 33556480x64, stay on the cast tile (at
+# n = 32 the above-cap points read 1.00-1.03 with either BN).
+_T2D_ROWS16_CAST_G64_M_MAX = 1 << 25
 # wave286: the cast g = 16 class (m = 1024 * k + 512) continues above the
 # 8192 cap through m = 2^21 for n >= 560 and one slab.  Fresh-process
 # public-entry A/B (cast tile -> rows, m/8 x 16, ms, bit exact, ns/elem in
@@ -1714,8 +1742,10 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     cast g = 64 class above the cap, wave290 raises it through m = 2^20,
     wave291 opens its narrow n (>= 16) and slabbed arms and wave292 the
     below-cap g = 64 band (33 <= n <= 240 or n >= 544), wave286 the cast
-    g = 16 class, wave287 the cast g = 32 class and wave293 raises its
-    cap through m = 2^25, wave288 the cast g = 128 class."""
+    g = 16 class, wave287 the cast g = 32 class, wave293 raises its cap
+    through m = 2^25 and wave294 raises the cast g = 64 cap through
+    m = 2^25 (narrow cfg BN 16 on n < 32 or n % 8 == 0), wave288 the
+    cast g = 128 class."""
     if m < 96 or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
@@ -1727,7 +1757,7 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
             return True
         # wave285: cast g = 64 continues above the cap (see
         # _T2D_ROWS16_CAST_G64_M_MAX); wave291 opens n >= 16 and slabs
-        # 1..4 (see the wave291 note there)
+        # 1..4 and wave294 raises the cap through m = 2^25
         if (desz == 4 and g == 64 and slabs <= 4
                 and m <= _T2D_ROWS16_CAST_G64_M_MAX and n >= 16):
             return True
@@ -1994,8 +2024,11 @@ def _t2d_rows_cfg(m, esz, desz=None, n=None):
             if g == 64 and n is not None and n < 512:
                 # wave291: cast g = 64 takes m/8 x 32 on narrow n (the
                 # m/4 x 128 grid is 4 x 1 programs above the cap); wave292
-                # extends the same cfg to the below-cap narrow band
-                return m // 8, 32
+                # extends the same cfg to the below-cap narrow band;
+                # wave294 takes BN 16 where n < 32 or n % 8 == 0 and
+                # keeps BN 32 on the ragged tails (see the note on
+                # _T2D_ROWS16_CAST_G64_M_MAX)
+                return m // 8, (16 if n < 32 or n % 8 == 0 else 32)
             if g in (32, 64):
                 return m // 4, 128
             if g == 16:

@@ -1452,33 +1452,31 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(100352, 2, 4, 2112) == (25088, 128)
     # wave290: cast g = 64 continues above 100352 through m = 2^20
     # (1046528 = 2048 * 511); n = 1024 stays inside (wave291 later
-    # opened n < 1024 and slabs > 1), 1050624 = 2048 * 513 is past the
-    # cap
+    # opened n < 1024 and slabs > 1); 1050624 = 2048 * 513 is past the
+    # 2^20 cap (wave294 later raises the cap through 2^25)
     assert r16c(104448, 2112) and r16c(133120, 2112)
     assert r16c(522240, 1024) and r16c(1046528, 1024)
     assert r16c(104448, 1023) and r16c(1046528, 1023)     # wave291
-    assert not r16c(1050624, 1024)
     assert sm_copy._t2d_rows16_ok(104448, 2112, 2, 4, 2)     # wave291
     assert sm_copy._t2d_rows_cfg(104448, 2, 4, 2112) == (26112, 128)
     assert sm_copy._t2d_rows_cfg(1046528, 2, 4, 1024) == (261632, 128)
     # wave291: cast g = 64 above the cap also opens narrow n (>= 16) and
-    # slabs 1..4; n < 512 takes m/8 x 32, n >= 512 keeps m/4 x 128;
-    # n < 16 and m > 2^20 stay tile, slabbed n = 128 stays tile
+    # slabs 1..4; n >= 512 keeps m/4 x 128 (the n < 512 cfg from wave294);
+    # n < 16 and (then) m > 2^20 stay tile, slabbed n = 128 stays tile
     assert r16c(104448, 16) and r16c(104448, 48) and r16c(104448, 192)
     assert r16c(104448, 384) and r16c(104448, 511) and r16c(104448, 1023)
     assert r16c(1046528, 192) and r16c(10240, 512)
     assert not r16c(104448, 12) and not r16c(104448, 15)
-    assert not r16c(1050624, 192)
     assert sm_copy._t2d_rows16_ok(104448, 384, 2, 4, 2)
     assert sm_copy._t2d_rows16_ok(104448, 48, 2, 4, 4)
     assert sm_copy._t2d_rows16_ok(10240, 2112, 2, 4, 2)
-    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 16) == (13056, 32)
-    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 384) == (13056, 32)
+    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 16) == (13056, 16)
+    assert sm_copy._t2d_rows_cfg(104448, 2, 4, 384) == (13056, 16)
     assert sm_copy._t2d_rows_cfg(104448, 2, 4, 511) == (13056, 32)
     assert sm_copy._t2d_rows_cfg(104448, 2, 4, 512) == (26112, 128)
     assert sm_copy._t2d_rows_cfg(104448, 2, 4, 1023) == (26112, 128)
-    assert sm_copy._t2d_rows_cfg(1046528, 2, 4, 192) == (130816, 32)
-    assert sm_copy._t2d_rows_cfg(10240, 2, 4, 48) == (1280, 32)
+    assert sm_copy._t2d_rows_cfg(1046528, 2, 4, 192) == (130816, 16)
+    assert sm_copy._t2d_rows_cfg(10240, 2, 4, 48) == (1280, 16)
     # wave292: below the 8192 cap the cast g = 64 class (m = 2048 / 6144)
     # opens the narrow band 33 <= n <= 240 (m/8 x 32) and n >= 544
     # (m/4 x 128); n <= 32, 241..543 and g = 32 below the cap keep the tile
@@ -1489,11 +1487,33 @@ def test_t2d_launch_gates():
     assert not r16c(2048, 256) and not r16c(2048, 512)
     assert not r16c(6144, 32) and not r16c(6144, 256)
     assert r16c(3072, 1024) and not r16c(3072, 96)
-    assert sm_copy._t2d_rows_cfg(2048, 2, 4, 48) == (256, 32)
-    assert sm_copy._t2d_rows_cfg(2048, 2, 4, 240) == (256, 32)
+    assert sm_copy._t2d_rows_cfg(2048, 2, 4, 48) == (256, 16)
+    assert sm_copy._t2d_rows_cfg(2048, 2, 4, 240) == (256, 16)
     assert sm_copy._t2d_rows_cfg(2048, 2, 4, 544) == (512, 128)
-    assert sm_copy._t2d_rows_cfg(6144, 2, 4, 96) == (768, 32)
+    assert sm_copy._t2d_rows_cfg(6144, 2, 4, 96) == (768, 16)
     assert sm_copy._t2d_rows_cfg(6144, 2, 4, 600) == (1536, 128)
+    # wave294: cast g = 64 (m = 2048 * odd) cap rises from 2^20 to 2^25
+    # and the narrow cfg takes m/8 x 16 where n < 32 or n % 8 == 0
+    # (m/8 x 32 keeps the ragged tails, n >= 512 keeps m/4 x 128);
+    # n < 16, slabs > 4 and m > 2^25 stay on the cast tile
+    assert r16c(1050624, 16) and r16c(1050624, 32) and r16c(1050624, 192)
+    assert r16c(1050624, 1024) and r16c(1050624, 511)
+    assert r16c(16779264, 64) and r16c(33552384, 64)
+    assert not r16c(1050624, 12) and not r16c(33556480, 64)
+    assert not r16c(67106816, 64)
+    assert sm_copy._t2d_rows16_ok(1050624, 64, 2, 4, 2)
+    assert not sm_copy._t2d_rows16_ok(1050624, 64, 2, 4, 5)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 16) == (131328, 16)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 17) == (131328, 16)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 20) == (131328, 16)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 32) == (131328, 16)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 64) == (131328, 16)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 100) == (131328, 32)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 500) == (131328, 32)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 511) == (131328, 32)
+    assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 512) == (262656, 128)
+    assert sm_copy._t2d_rows_cfg(16779264, 2, 4, 64) == (2097408, 16)
+    assert sm_copy._t2d_rows_cfg(33552384, 2, 4, 64) == (4194048, 16)
     # wave286: cast g = 16 (m = 1024 * k + 512) continues above the 8192
     # cap through m = 2^21 for n >= 560 and one slab; n < 560, slabs > 1,
     # m > 2^21 and the other g classes stay on the cast tile
@@ -3257,6 +3277,17 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     600 1.22, 768 1.16); 241..543 stays tile (2048: 256 0.95/1.18,
     384 0.66/0.92, 448 0.77/1.30, 512 0.93-0.96, 520 0.93; 6144: 256
     0.96/1.27, 384 1.06), n <= 32 ties.
+    wave294: the cast g = 64 cap rises from 2^20 to 2^25 (public entry:
+    1050624x64 447.9 -> 209.9 ms, 2099200x64 2.11x, 4196352x64 1783.5
+    -> 837.1 (2.13x), 6146048x64 2.11x, 8390656x64 2.15x, 16779264x64
+    7044.1 -> 3345.6 (2.11x), 25167872x64 2.11x, 33552384x64 14089.2 ->
+    6691.9 (2.11x)); the narrow cfg takes m/8 x 16 where n < 32 or
+    n % 8 == 0 (1050624: 16 1.10x, 17 2.95x, 24 4.89x, 32 431.9 -> 101.6
+    (4.25x), 48 2.80x, 64 3.01 vs 3.12 ns/elem, 192 1.57x, 384 1.21x,
+    480 3.01 vs 3.15) and m/8 x 32 keeps the ragged tails (100 3.35 vs
+    3.54, 300 3.34 vs 3.55, 500 3.36 vs 3.55, 511 3.46 vs 3.85); n >= 512
+    keeps m/4 x 128 (512 1.18x, 1024 1.20x); BN 8 reads 1.59 ns/elem but
+    fails bit exactness and is rejected.
     wave286: cast g = 16 (m = 1024 * k + 512) continues above the cap
     through m = 2^21 for n >= 560 and one slab (public entry: 8704x4160
     104.4 -> 71.4 ms, 12800x2112 154.3 -> 99.8, 131584x2112 1572.0 ->
