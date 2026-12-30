@@ -1517,11 +1517,11 @@ def test_t2d_launch_gates():
     # wave295: the cast g = 64 cap rises again from 2^25 to 2^26 (now
     # that the wave294 BN 16 cfg launches 8 x 2 programs at n = 32);
     # the narrow cfg stays m/8 x 16 where n < 32 or n % 8 == 0; m > 2^26,
-    # n < 16 and slabs > 4 stay on the cast tile
+    # n < 16 and slabs > 4 stay on the cast tile (wave296 later raises
+    # the cap through 2^27)
     assert r16c(33556480, 32) and r16c(41945088, 32)
     assert r16c(67106816, 32) and r16c(33556480, 48)
     assert r16c(33556480, 64) and r16c(67106816, 64)
-    assert not r16c(67110912, 32) and not r16c(67110912, 64)
     assert not r16c(33556480, 12)
     assert sm_copy._t2d_rows16_ok(33556480, 64, 2, 4, 2)
     assert not sm_copy._t2d_rows16_ok(33556480, 64, 2, 4, 5)
@@ -1530,6 +1530,28 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(33556480, 2, 4, 100) == (4194560, 32)
     assert sm_copy._t2d_rows_cfg(67106816, 2, 4, 32) == (8388352, 16)
     assert sm_copy._t2d_rows_cfg(67106816, 2, 4, 64) == (8388352, 16)
+    # wave296: the 2-D transpose kernel family computes its offsets in
+    # int64 above 2^31 - 1 elements and the cast g = 64 cap rises from
+    # 2^26 to 2^27; m > 2^27, n < 16 and slabs > 4 stay on the cast tile
+    assert r16c(67110912, 24) and r16c(67110912, 32)
+    assert r16c(67110912, 64) and r16c(83888128, 24)
+    assert r16c(100665344, 24) and r16c(134215680, 16)
+    assert r16c(134215680, 17) and r16c(134215680, 24)
+    assert not r16c(134219776, 24) and not r16c(134219776, 32)
+    assert not r16c(134215680, 12) and not r16c(134215680, 15)
+    assert sm_copy._t2d_rows16_ok(134215680, 24, 2, 4, 2)
+    assert not sm_copy._t2d_rows16_ok(134215680, 24, 2, 4, 5)
+    assert sm_copy._t2d_rows16_ok(67110912, 32, 2, 4, 4)
+    assert sm_copy._t2d_rows_cfg(67110912, 2, 4, 17) == (8388864, 16)
+    assert sm_copy._t2d_rows_cfg(67110912, 2, 4, 24) == (8388864, 16)
+    assert sm_copy._t2d_rows_cfg(67110912, 2, 4, 32) == (8388864, 16)
+    assert sm_copy._t2d_rows_cfg(67110912, 2, 4, 100) == (8388864, 32)
+    assert sm_copy._t2d_rows_cfg(83888128, 2, 4, 24) == (10486016, 16)
+    assert sm_copy._t2d_rows_cfg(100665344, 2, 4, 24) == (12583168, 16)
+    assert sm_copy._t2d_rows_cfg(134215680, 2, 4, 16) == (16776960, 16)
+    assert sm_copy._t2d_rows_cfg(134215680, 2, 4, 17) == (16776960, 16)
+    assert sm_copy._t2d_rows_cfg(134215680, 2, 4, 24) == (16776960, 16)
+    assert sm_copy._t2d_rows_cfg(134215680, 2, 4, 100) == (16776960, 32)
     # wave286: cast g = 16 (m = 1024 * k + 512) continues above the 8192
     # cap through m = 2^21 for n >= 560 and one slab; n < 560, slabs > 1,
     # m > 2^21 and the other g classes stay on the cast tile
@@ -1625,6 +1647,46 @@ def test_t2d_rows_kernel_bits():
         sm_copy.copy_t2d_rows_kernel[(triton.cdiv(m, 32), triton.cdiv(n, 256))](
             src, got, m, n, BM=32, BN=256)
     assert torch.equal(_bits(got), _bits(ref))
+
+
+def test_t2d_kernel_family_i64_offsets():
+    """wave296: the 2-D transpose kernel family takes an I64 constexpr.
+
+    I64=True promotes the runtime strides (M, N, SM) to int64, which is
+    what lets the same kernels address more than 2^31 - 1 elements; on
+    small shapes it must be bit identical to the int32 path.
+    """
+    m, n = 257, 389
+    tm = min(256, triton.next_power_of_2(m))
+    tn = min(32, triton.next_power_of_2(n))
+    mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
+    base = torch.randn(n, m, dtype=torch.float32)
+    ref = torch.empty_strided((n, m), (1, n))
+    ref.copy_(base)
+    got = torch.empty_strided((n, m), (1, n))
+    with flag_gems.use_gems():
+        sm_copy.copy_t2d_kernel[(nt, mt, 1)](
+            base, got, m, n, nt, TM=tm, TN=tn, FOLD=True, I64=True)
+    assert torch.equal(_bits(got), _bits(ref))
+    sm = mt * tm + 16
+    pad = torch.empty((nt * tn, sm), dtype=torch.float32)
+    pad.zero_()
+    pad[:n, :m].copy_(base)
+    got2 = torch.empty_strided((n, m), (1, n))
+    with flag_gems.use_gems():
+        sm_copy.copy_t2d_pad_kernel[(nt, mt, 1)](
+            pad, got2, m, n, sm, TM=tm, TN=tn, I64=True)
+    assert torch.equal(_bits(got2), _bits(ref))
+    m2, n2 = 512, 4096
+    src = _src((n2, m2), F32)
+    ref2 = torch.empty_strided((n2, m2), (1, n2))
+    ref2.copy_(src)
+    got3 = torch.empty_strided((n2, m2), (1, n2))
+    with flag_gems.use_gems():
+        sm_copy.copy_t2d_rows_kernel[
+            (triton.cdiv(m2, 32), triton.cdiv(n2, 256))](
+            src, got3, m2, n2, BM=32, BN=256, I64=True)
+    assert torch.equal(_bits(got3), _bits(ref2))
 
 
 def test_t2d_rows_public_entries():
@@ -3311,6 +3373,16 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     ties 5633.0 -> 5677.5 (tile already 2.62 ns/elem there)); the narrow
     cfg stays m/8 x 16; 67110912 (2048 * 32769) is the first point above
     the cap and stays tile.
+    wave296: the 2-D transpose kernels take an I64 constexpr that
+    promotes M/N/SM to int64 above 2^31 - 1 elements (rows kernel 0.99x:
+    1050624x64 3.31 -> 3.35 ns/elem, 33556480x32 3.25 -> 3.28) and the
+    cast g = 64 cap rises from 2^26 to 2^27 (public entry: 67110912x24
+    21145.3 -> 4381.7 ms (4.83x, 13.13 -> 2.72 ns/elem; repeat 4.75x),
+    67110912x17 2.96x, 83888128x24 4.81x, 134215680x16 1.11x,
+    134215680x17 1.07x; 67110912x32, 100665344x24 and 134215680x24 tie
+    at 0.99-1.00 where their tiles already read 2.53-2.58 ns/elem);
+    134219776 (2048 * 65537) is the first point above the cap and stays
+    tile.
     wave286: cast g = 16 (m = 1024 * k + 512) continues above the cap
     through m = 2^21 for n >= 560 and one slab (public entry: 8704x4160
     104.4 -> 71.4 ms, 12800x2112 154.3 -> 99.8, 131584x2112 1572.0 ->

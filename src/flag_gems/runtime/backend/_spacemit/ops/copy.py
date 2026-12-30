@@ -256,7 +256,7 @@ def copy_rows_kernel(sp, dp, NROW, W, SHAPE: tl.constexpr, DSTR: tl.constexpr,
 @libentry()
 @triton.jit
 def copy_t2d_kernel(sp, dp, M, N, NT, TM: tl.constexpr, TN: tl.constexpr,
-                    FOLD: tl.constexpr):
+                    FOLD: tl.constexpr, I64: tl.constexpr = False):
     """Transpose one dense (M, N) matrix into a (N, M) view of stride (1, N).
 
     The tile is read as (TN, TM) so that on both sides the unit-stride axis is
@@ -285,6 +285,11 @@ def copy_t2d_kernel(sp, dp, M, N, NT, TM: tl.constexpr, TN: tl.constexpr,
     orientation: the contiguous f64 load is 1.5x faster there (1024x1024
     3.68 vs 5.70 ms), while f64 -> f32/f64 gain 1.07-1.10x.
     """
+    # wave296: above 2^31 - 1 elements the int32 offset products
+    # (ps * M * N, ns * M, ms * N) wrap; promote the strides to int64.
+    if I64:
+        M = M.to(tl.int64)
+        N = N.to(tl.int64)
     if FOLD:
         pid = tl.program_id(0)
         pn = pid % NT
@@ -316,7 +321,8 @@ def copy_t2d_kernel(sp, dp, M, N, NT, TM: tl.constexpr, TN: tl.constexpr,
 
 @libentry()
 @triton.jit
-def copy_t2d_pad_kernel(sp, dp, M, N, SM, TM: tl.constexpr, TN: tl.constexpr):
+def copy_t2d_pad_kernel(sp, dp, M, N, SM, TM: tl.constexpr, TN: tl.constexpr,
+                        I64: tl.constexpr = False):
     """Transpose a dense (M, N) destination out of a padded dense source.
 
     Same tile as copy_t2d_kernel, but the source row stride is SM instead of
@@ -335,6 +341,12 @@ def copy_t2d_pad_kernel(sp, dp, M, N, SM, TM: tl.constexpr, TN: tl.constexpr):
     4096x8192 f32 102.3 -> 89.5, 1024x513 f32 2.74 -> 2.06, 4096x8192 f16
     61.0 -> 55.9, 512x8192 f16 5.03 -> 4.35, 1024x8192 f16 14.6 -> 13.4.
     """
+    # wave296: see copy_t2d_kernel; the padded source stride SM is
+    # promoted too.
+    if I64:
+        M = M.to(tl.int64)
+        N = N.to(tl.int64)
+        SM = SM.to(tl.int64)
     pn = tl.program_id(0)
     pm = tl.program_id(1)
     ms = pm * TM + tl.arange(0, TM)
@@ -349,7 +361,8 @@ def copy_t2d_pad_kernel(sp, dp, M, N, SM, TM: tl.constexpr, TN: tl.constexpr):
 
 @libentry()
 @triton.jit
-def copy_t2d_rows_kernel(sp, dp, M, N, BM: tl.constexpr, BN: tl.constexpr):
+def copy_t2d_rows_kernel(sp, dp, M, N, BM: tl.constexpr, BN: tl.constexpr,
+                         I64: tl.constexpr = False):
     """Transpose a dense (M, N) matrix into its (N, M) view, row by row.
 
     sp is the dense source read row-major; dp is the transposed matrix written
@@ -363,6 +376,10 @@ def copy_t2d_rows_kernel(sp, dp, M, N, BM: tl.constexpr, BN: tl.constexpr):
     2-D tile kernel (4096x512 f32 9.8 -> 5.6 ms, 2048x512 8.3 -> 4.2 ms,
     3001x117 2.0 -> 1.6 ms); a wide source keeps the tile kernel.
     """
+    # wave296: see copy_t2d_kernel.
+    if I64:
+        M = M.to(tl.int64)
+        N = N.to(tl.int64)
     pr = tl.program_id(0)
     pc = tl.program_id(1)
     ns = pc * BN + tl.arange(0, BN)
@@ -808,7 +825,29 @@ _T2D_ROWS16_G8_HIGH_M_MAX = 1 << 21
 # plus f32 destination), so the cap stops here and 67110912 = 2048 *
 # 32769 stays on the cast tile.  slabs and n >= 512 above the cap are
 # likewise unmeasured.
-_T2D_ROWS16_CAST_G64_M_MAX = 1 << 26
+# wave296: the 2-D transpose kernel family (tile, pad, rows) computed its
+# offsets in int32, so every shape above 2^31 - 1 elements wrapped its
+# addresses (the wave295 cap 2^26 with n = 32 sat exactly on 2^31).  The
+# three kernels take an I64 constexpr that promotes M/N (and SM) to int64
+# and _t2d_launch sets it when a plane or the slab axis can exceed
+# 0x7fffffff.  I64 = False keeps the old int32 code (direct kernel
+# repeats: 1050624x64 3.31 -> 3.35 ns/elem, 33556480x32 3.25 -> 3.28,
+# 0.99x).  With that in place the cast g = 64 cap rises from 2^26 to
+# 2^27; fresh-process public-entry A/B (cast tile -> rows, ms, bit exact,
+# ns/elem in parentheses): m = 67110912 (2048 * 32769, first point above
+# the old cap) x24 21145.3 -> 4381.7 (4.83, 13.13 -> 2.72; repeat
+# 20809.5 -> 4382.0, 4.75), x17 14702.0 -> 4964.6 (2.96, 12.89 -> 4.35,
+# the masked second column costs the rows kernel), x32 5545.1 -> 5617.1
+# (0.99, the tile is already fast there at 2.58); 83888128x24 26024.1 ->
+# 5410.2 (4.81, 12.93 -> 2.69); 100665344x24 6244.8 -> 6289.3 (0.99,
+# tile 2.58); 134215680 (2048 * 65535, top of the band) x16 28261.0 ->
+# 25443.1 (1.11, the BN 16 grid is 8 x 1 there), x17 2053.6 -> 1919.8
+# (1.07, both arms 0.83-0.90; one earlier process read 0.96), x24
+# 8159.1 -> 8214.6 (0.99, tile 2.53).  The band is mixed like the g = 32
+# deep band (the tile alternates between ~2.5 and ~12.9 ns/elem) while
+# rows holds 2.7-3.0.  134219776 = 2048 * 65537 is the first point above
+# the new cap and stays tile; n < 16 and slabs > 4 are unchanged.
+_T2D_ROWS16_CAST_G64_M_MAX = 1 << 27
 # wave286: the cast g = 16 class (m = 1024 * k + 512) continues above the
 # 8192 cap through m = 2^21 for n >= 560 and one slab.  Fresh-process
 # public-entry A/B (cast tile -> rows, m/8 x 16, ms, bit exact, ns/elem in
@@ -1760,8 +1799,9 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     below-cap g = 64 band (33 <= n <= 240 or n >= 544), wave286 the cast
     g = 16 class, wave287 the cast g = 32 class, wave293 raises its cap
     through m = 2^25, wave294 raises the cast g = 64 cap through m = 2^25
-    (narrow cfg BN 16 on n < 32 or n % 8 == 0) and wave295 raises it
-    again through m = 2^26, wave288 the cast g = 128 class."""
+    (narrow cfg BN 16 on n < 32 or n % 8 == 0), wave295 raises it again
+    through m = 2^26 and wave296 through m = 2^27 (64-bit kernel offsets
+    above 2^31 - 1 elements), wave288 the cast g = 128 class."""
     if m < 96 or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
@@ -1773,8 +1813,8 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
             return True
         # wave285: cast g = 64 continues above the cap (see
         # _T2D_ROWS16_CAST_G64_M_MAX); wave291 opens n >= 16 and slabs
-        # 1..4, wave294 raises the cap through m = 2^25 and wave295
-        # raises it again through m = 2^26
+        # 1..4, wave294 raises the cap through m = 2^25, wave295
+        # raises it again through m = 2^26 and wave296 through m = 2^27
         if (desz == 4 and g == 64 and slabs <= 4
                 and m <= _T2D_ROWS16_CAST_G64_M_MAX and n >= 16):
             return True
@@ -2433,14 +2473,16 @@ def _t2d_launch(sp, dp, slabs, m, n):
         with torch_device_fn.device(dp.device):
             if slabs == 1:
                 copy_t2d_rows_kernel[grid](sp, dp, m, n,
-                                           BM=bm, BN=bn)
+                                           BM=bm, BN=bn,
+                                           I64=(m * n > 0x7fffffff))
             else:
                 # One launch per slab: a 3-D grid that reads program_id(2)
                 # measured up to 15x slower on some shapes, and the slab axis
                 # is exactly the one the row kernel does not need.
                 for k in range(slabs):
                     copy_t2d_rows_kernel[grid](sp[k], dp[k], m, n,
-                                               BM=bm, BN=bn)
+                                               BM=bm, BN=bn,
+                                               I64=(m * n > 0x7fffffff))
         return
     fold = _t2d_fold(slabs, m, n)
     tm, tn = _t2d_tile(m, n, esz, fold, dp.element_size())
@@ -2460,19 +2502,22 @@ def _t2d_launch(sp, dp, slabs, m, n):
             if slabs == 1:
                 pad[:n, :m].copy_(sp.reshape(n, m))
                 copy_t2d_pad_kernel[(nt, mt, 1)](
-                    pad, dp, m, n, sm, TM=ptm, TN=ptn)
+                    pad, dp, m, n, sm, TM=ptm, TN=ptn,
+                    I64=(m * n > 0x7fffffff or n * sm > 0x7fffffff))
             else:
                 # One padded slab buffer, one launch per slab: the plane is
                 # exactly the padded shape and dp[k] already points at slab k.
                 for k in range(slabs):
                     pad[:n, :m].copy_(sp[k])
                     copy_t2d_pad_kernel[(nt, mt, 1)](
-                        pad, dp[k], m, n, sm, TM=ptm, TN=ptn)
+                        pad, dp[k], m, n, sm, TM=ptm, TN=ptn,
+                        I64=(m * n > 0x7fffffff or n * sm > 0x7fffffff))
         return
     mt, nt = triton.cdiv(m, tm), triton.cdiv(n, tn)
     grid = (nt * slabs, mt, 1) if fold else (slabs, mt, nt)
     with torch_device_fn.device(dp.device):
-        copy_t2d_kernel[grid](sp, dp, m, n, nt, TM=tm, TN=tn, FOLD=fold)
+        copy_t2d_kernel[grid](sp, dp, m, n, nt, TM=tm, TN=tn, FOLD=fold,
+                              I64=(slabs * m * n > 0x7fffffff))
 
 
 
