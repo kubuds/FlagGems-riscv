@@ -791,8 +791,24 @@ _T2D_ROWS16_G8_HIGH_M_MAX = 1 << 21
 # the 8192 cap 2048 48..240 1.07-1.10 and 6144x48 1.08.  n >= 512 keeps
 # m/4 x 128 (512 1.18, 1024 1.20); n < 16, slabs > 4, m > 2^25 and the
 # first point above the cap, 33556480x64, stay on the cast tile (at
-# n = 32 the above-cap points read 1.00-1.03 with either BN).
-_T2D_ROWS16_CAST_G64_M_MAX = 1 << 25
+# n = 32 the above-cap points read 1.00-1.03 with either BN; wave295
+# later raises the cap through m = 2^26).
+# wave295: the cast g = 64 cap rises again, from 2^25 to 2^26, now that
+# the wave294 BN 16 narrow cfg gives the rows kernel two program columns
+# at n = 32 (8 x 2 = 16 programs).  Fresh-process public-entry A/B
+# (cast tile -> rows, ms, bit exact, ns/elem in parentheses): 33556480x32
+# 13477.6 -> 3215.7 (4.19, 12.55 -> 2.99), 41945088x32 16994.3 -> 4013.8
+# (4.23, 12.66 -> 2.99), 67106816x32 27043.1 -> 6412.8 (4.22, 12.59 ->
+# 2.99), 33556480x48 13769.3 -> 4818.7 (2.86, 8.55 -> 2.99), 33556480x64
+# 5633.0 -> 5677.5 (0.99, the tile is already fast there at 2.62
+# ns/elem against 6.56 at 33552384x64 just below the old cap, so that
+# stride misses the conflict pattern).  All five cfg outputs are m/8 x
+# 16 (n < 32 or n % 8 == 0).  The band above 2^26 cannot be measured at
+# n = 32 on this board (m * n >= 2^32 elements is 25.8 GB of f16 source
+# plus f32 destination), so the cap stops here and 67110912 = 2048 *
+# 32769 stays on the cast tile.  slabs and n >= 512 above the cap are
+# likewise unmeasured.
+_T2D_ROWS16_CAST_G64_M_MAX = 1 << 26
 # wave286: the cast g = 16 class (m = 1024 * k + 512) continues above the
 # 8192 cap through m = 2^21 for n >= 560 and one slab.  Fresh-process
 # public-entry A/B (cast tile -> rows, m/8 x 16, ms, bit exact, ns/elem in
@@ -1743,9 +1759,9 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
     wave291 opens its narrow n (>= 16) and slabbed arms and wave292 the
     below-cap g = 64 band (33 <= n <= 240 or n >= 544), wave286 the cast
     g = 16 class, wave287 the cast g = 32 class, wave293 raises its cap
-    through m = 2^25 and wave294 raises the cast g = 64 cap through
-    m = 2^25 (narrow cfg BN 16 on n < 32 or n % 8 == 0), wave288 the
-    cast g = 128 class."""
+    through m = 2^25, wave294 raises the cast g = 64 cap through m = 2^25
+    (narrow cfg BN 16 on n < 32 or n % 8 == 0) and wave295 raises it
+    again through m = 2^26, wave288 the cast g = 128 class."""
     if m < 96 or m % 32:
         return False
     g = _t2d_rows_g(m, esz)
@@ -1757,7 +1773,8 @@ def _t2d_rows16_ok(m, n, esz=2, desz=2, slabs=1):
             return True
         # wave285: cast g = 64 continues above the cap (see
         # _T2D_ROWS16_CAST_G64_M_MAX); wave291 opens n >= 16 and slabs
-        # 1..4 and wave294 raises the cap through m = 2^25
+        # 1..4, wave294 raises the cap through m = 2^25 and wave295
+        # raises it again through m = 2^26
         if (desz == 4 and g == 64 and slabs <= 4
                 and m <= _T2D_ROWS16_CAST_G64_M_MAX and n >= 16):
             return True

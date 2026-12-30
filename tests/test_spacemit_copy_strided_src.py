@@ -1495,12 +1495,12 @@ def test_t2d_launch_gates():
     # wave294: cast g = 64 (m = 2048 * odd) cap rises from 2^20 to 2^25
     # and the narrow cfg takes m/8 x 16 where n < 32 or n % 8 == 0
     # (m/8 x 32 keeps the ragged tails, n >= 512 keeps m/4 x 128);
-    # n < 16, slabs > 4 and m > 2^25 stay on the cast tile
+    # n < 16, slabs > 4 and m > 2^25 stay on the cast tile (wave295
+    # later raises the cap through 2^26)
     assert r16c(1050624, 16) and r16c(1050624, 32) and r16c(1050624, 192)
     assert r16c(1050624, 1024) and r16c(1050624, 511)
     assert r16c(16779264, 64) and r16c(33552384, 64)
-    assert not r16c(1050624, 12) and not r16c(33556480, 64)
-    assert not r16c(67106816, 64)
+    assert not r16c(1050624, 12)
     assert sm_copy._t2d_rows16_ok(1050624, 64, 2, 4, 2)
     assert not sm_copy._t2d_rows16_ok(1050624, 64, 2, 4, 5)
     assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 16) == (131328, 16)
@@ -1514,6 +1514,22 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(1050624, 2, 4, 512) == (262656, 128)
     assert sm_copy._t2d_rows_cfg(16779264, 2, 4, 64) == (2097408, 16)
     assert sm_copy._t2d_rows_cfg(33552384, 2, 4, 64) == (4194048, 16)
+    # wave295: the cast g = 64 cap rises again from 2^25 to 2^26 (now
+    # that the wave294 BN 16 cfg launches 8 x 2 programs at n = 32);
+    # the narrow cfg stays m/8 x 16 where n < 32 or n % 8 == 0; m > 2^26,
+    # n < 16 and slabs > 4 stay on the cast tile
+    assert r16c(33556480, 32) and r16c(41945088, 32)
+    assert r16c(67106816, 32) and r16c(33556480, 48)
+    assert r16c(33556480, 64) and r16c(67106816, 64)
+    assert not r16c(67110912, 32) and not r16c(67110912, 64)
+    assert not r16c(33556480, 12)
+    assert sm_copy._t2d_rows16_ok(33556480, 64, 2, 4, 2)
+    assert not sm_copy._t2d_rows16_ok(33556480, 64, 2, 4, 5)
+    assert sm_copy._t2d_rows_cfg(33556480, 2, 4, 32) == (4194560, 16)
+    assert sm_copy._t2d_rows_cfg(33556480, 2, 4, 64) == (4194560, 16)
+    assert sm_copy._t2d_rows_cfg(33556480, 2, 4, 100) == (4194560, 32)
+    assert sm_copy._t2d_rows_cfg(67106816, 2, 4, 32) == (8388352, 16)
+    assert sm_copy._t2d_rows_cfg(67106816, 2, 4, 64) == (8388352, 16)
     # wave286: cast g = 16 (m = 1024 * k + 512) continues above the 8192
     # cap through m = 2^21 for n >= 560 and one slab; n < 560, slabs > 1,
     # m > 2^21 and the other g classes stay on the cast tile
@@ -3288,6 +3304,13 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     3.54, 300 3.34 vs 3.55, 500 3.36 vs 3.55, 511 3.46 vs 3.85); n >= 512
     keeps m/4 x 128 (512 1.18x, 1024 1.20x); BN 8 reads 1.59 ns/elem but
     fails bit exactness and is rejected.
+    wave295: the cast g = 64 cap rises again from 2^25 to 2^26 (public
+    entry: 33556480x32 13477.6 -> 3215.7 ms (4.19x, 12.55 -> 2.99
+    ns/elem), 41945088x32 16994.3 -> 4013.8 (4.23x), 67106816x32 27043.1
+    -> 6412.8 (4.22x), 33556480x48 13769.3 -> 4818.7 (2.86x), 33556480x64
+    ties 5633.0 -> 5677.5 (tile already 2.62 ns/elem there)); the narrow
+    cfg stays m/8 x 16; 67110912 (2048 * 32769) is the first point above
+    the cap and stays tile.
     wave286: cast g = 16 (m = 1024 * k + 512) continues above the cap
     through m = 2^21 for n >= 560 and one slab (public entry: 8704x4160
     104.4 -> 71.4 ms, 12800x2112 154.3 -> 99.8, 131584x2112 1572.0 ->
