@@ -1533,7 +1533,7 @@ def test_t2d_launch_gates():
     assert r16c(9216, 1024) and r16c(9216, 4160) and r16c(11264, 4160)
     assert r16c(9216, 11264) and r16c(9216, 32752) and r16c(9216, 32753)
     assert r16c(263168, 1024) and r16c(4193280, 256)
-    assert not r16c(9216, 16) and not r16c(4195328, 256)
+    assert not r16c(9216, 16)
     assert not r16c(8448, 4160) and not r16c(2101248, 4160)
     assert not r16c(2101248, 4160) and not r16c(16384, 4160)
     assert not sm_copy._t2d_rows16_ok(9216, 2112, 2, 4, 2)
@@ -1545,6 +1545,19 @@ def test_t2d_launch_gates():
     assert sm_copy._t2d_rows_cfg(9216, 2, 4, 32753) == (2304, 128)
     assert sm_copy._t2d_rows_cfg(263168, 2, 4, 1024) == (65792, 16)
     assert sm_copy._t2d_rows_cfg(4193280, 2, 4, 256) == (1048320, 16)
+    # wave293: the cast g = 32 cap rises from 2^22 to 2^25; n >= 32 and
+    # one slab still, m/4 x 16 cfg kept; n = 16, slabs > 1 and m > 2^25
+    # stay on the cast tile
+    assert r16c(4195328, 256) and r16c(4195328, 32)
+    assert r16c(8389632, 128) and r16c(8389632, 32)
+    assert r16c(12583936, 64) and r16c(12583936, 32)
+    assert r16c(16776192, 64) and r16c(16778240, 64)
+    assert r16c(20972544, 64) and r16c(33553408, 64)
+    assert not r16c(33555456, 64) and not r16c(4195328, 16)
+    assert not sm_copy._t2d_rows16_ok(4195328, 256, 2, 4, 2)
+    assert sm_copy._t2d_rows_cfg(4195328, 2, 4, 256) == (1048832, 16)
+    assert sm_copy._t2d_rows_cfg(16776192, 2, 4, 64) == (4194048, 16)
+    assert sm_copy._t2d_rows_cfg(33553408, 2, 4, 64) == (8388352, 16)
     # wave288: cast g = 128 (m = 4096 * odd) continues above the 8192
     # cap through m = 2^21 for n >= 16 and one slab; n < 16, slabs > 1,
     # m > 2^21 and the other g classes stay on the cast tile; n < 512
@@ -3256,6 +3269,15 @@ def test_t2d_rows_16bit_cast_bn16_bits():
     takes m/4 x 16 through n = 4096 (no lower bound: 9216x64 10.4 ->
     2.12 ns/elem) and m/8 x 16 through n = 32752 (9216x11264 2.36,
     32752 2.40); n = 32753 keeps m/4 x 128; 523264/525312 stay 1.45x.
+    wave293: the cast g = 32 cap rises from 2^22 to 2^25 (public entry:
+    4195328x256 3321.1 -> 2165.0 ms, 4197376x256 1.57x, 5243904x256
+    1.51x, 6292480x256 1.55x, 8389632x128 1.60x, 12583936x64 4665.3 ->
+    1590.5 (2.93x), 16776192x64 2.87x, 20972544x64 7748.4 -> 2639.7
+    (2.94x), 25166848x64 2.92x, 33553408x64 12579.3 -> 4275.4 (2.94x));
+    n = 32 at 4195328 1464.2 -> 261.8 (5.59x), 8389632 5.62x, 12583936
+    5.44x; n = 512 ties (1.00, tile 2.55 ns/elem), n = 16 stays tile; m/8
+    x 16 ties m/4 x 16 at 4195328x256 (1.55) and BN 32 loses (1.15);
+    33555456x64, first above the new cap, reads 0.99.
     wave288: cast g = 128 (m = 4096 * odd) continues above the cap
     through m = 2^21 for n >= 16 and one slab (public entry: 20480x4160
     298.2 -> 275.0 ms, 94208x4160 1.20x, 126976x4160 1.17x, 528384x512
